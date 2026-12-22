@@ -1,0 +1,135 @@
+name: Gregg exact EggFetch EggPool status PQC rehearsal
+on:
+  push:
+    branches: [work/pqc-eggpool-client-rehearsal]
+    paths: [.github/workflows/pqc-eggpool-client-rehearsal.yml]
+permissions:
+  contents: read
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: eggstack/eggfetch
+          ref: 4807aa17d3a986ccd43b47821133c9fac01242f2
+          path: upstream
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.89.0"
+      - name: Enable only the candidate PQC feature in this disposable checkout
+        run: |
+          test "$(git -C upstream rev-parse HEAD)" = "4807aa17d3a986ccd43b47821133c9fac01242f2"
+          cp -a upstream "$RUNNER_TEMP/eggfetch-source"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path("crates/gregg/Cargo.toml")
+          s = p.read_text()
+          old = 'eggfetch-core = { version = "0.2", default-features = false, features = ["standard-http1", "tls-rustls"] }'
+          new = 'eggfetch-core = { path = "' + os.environ["RUNNER_TEMP"] + '/eggfetch-source/crates/eggfetch-core", default-features = false, features = ["standard-http1", "tls-rustls", "tls-aws-lc-pqc"] }'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          # Gregg deliberately uses WebPKI roots, not native roots. Inject
+          # an explicit test-only private CA into its actual builder.
+          p = Path("crates/gregg/src/eggpool.rs")
+          s = p.read_text()
+          old = 'let client = eggfetch_core::Client::builder()'
+          new = '''let builder = eggfetch_core::Client::builder();
+              #[cfg(test)]
+              let builder = match std::env::var_os("GREGG_FIXTURE_CA") {
+                  Some(path) => builder.tls_config(eggfetch_core::tls::TlsConfig::builder()
+                      .ca_certificate_path(path).expect("fixture CA").build()),
+                  None => builder,
+              };
+              let client = builder'''
+          assert s.count(old) == 1
+          s = s.replace(old, new)
+          old = "mod tests {"
+          new = """mod tests {
+              #[tokio::test]
+              async fn pqc_rehearsal_eggpool_summary() {
+                  let port: u16 = std::env::var("GREGG_FIXTURE_PORT").unwrap().parse().unwrap();
+                  let mut endpoint = endpoint(port, None);
+                  endpoint.scheme = crate::config::EggpoolScheme::Https;
+                  let result = EggpoolClient::new(Duration::from_secs(5)).fetch(&endpoint, EggpoolPeriod::Hour).await;
+                  if std::env::var_os("GREGG_FIXTURE_CA").is_some() {
+                      match result {
+                          EggpoolFetchOutcome::Online(summary) => assert_eq!(summary.accounted_tokens, 42),
+                          other => panic!("expected valid summary; got {other:?}"),
+                      }
+                  } else {
+                      assert!(!matches!(result, EggpoolFetchOutcome::Online(_)));
+                  }
+              }
+          """
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          # Change only the response of the disposable upstream test peer.
+          p = Path(os.environ["RUNNER_TEMP"]) / "eggfetch-source/crates/eggfetch-cli/examples/pqc_release_peer.rs"
+          s = p.read_text()
+          old = r'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+          body = '{"period":"1h","accounted_tokens":42,"cache_read_ratio":null,"tokens_per_second":1.5,"avg_ttft_ms":12.0,"streamed_requests":0}'
+          new = rf'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n' + body.replace('"', r'\"')
+          assert s.count(old) == 1
+          s = s.replace(old, new)
+          # Make a distinct private CA and an IPv4 SAN leaf; native trust
+          # is deliberately installed into the disposable runner below.
+          old = 'let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;'
+          new = '''let mut ca_params = rcgen::CertificateParams::default();
+              ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+              let ca_key = rcgen::KeyPair::generate()?;
+              let ca = ca_params.self_signed(&ca_key)?;
+              let leaf_key = rcgen::KeyPair::generate()?;
+              let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])?
+                  .signed_by(&leaf_key, &ca, &ca_key)?;'''
+          assert s.count(old) == 1
+          s = s.replace(old, new).replace('certificate.cert.pem()', 'ca.pem()').replace('certificate.cert.der()', 'leaf.der()').replace('certificate.key_pair.serialize_der()', 'leaf_key.serialize_der()')
+          old = 'let Ok(Ok(mut tls)) = timeout(Duration::from_secs(5), acceptor.accept(socket)).await else {\n            continue;\n        };'
+          new = '''let mut tls = match timeout(Duration::from_secs(5), acceptor.accept(socket)).await {
+                      Ok(Ok(tls)) => tls,
+                      other => { eprintln!("fixture handshake refused: {:?}", other.err().map(|e| e.to_string()).unwrap_or_default()); continue; }
+                  };'''
+          # Do not print private material. Log actual handshake refusal reason.
+          new = '''let mut tls = match timeout(Duration::from_secs(5), acceptor.accept(socket)).await {
+                      Ok(Ok(tls)) => tls,
+                      Ok(Err(err)) => { eprintln!("fixture handshake refused: {err:?}"); continue; },
+                      Err(err) => { eprintln!("fixture handshake timeout: {err:?}"); continue; },
+                  };'''
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          PY
+          cargo test -p gregg --lib eggpool::tests::eggfetch_timeout_preserves_whole_request_deadline -- --exact
+          cargo test --locked -p gregg --lib poller::tests -- --test-threads=1
+          cargo tree --locked -p gregg -e features -i eggfetch-core | tee "$RUNNER_TEMP/features.txt"
+          grep -F 'eggfetch-core feature "tls-aws-lc-pqc"' "$RUNNER_TEMP/features.txt"
+          if grep -E 'eggfetch-core feature "(http3|tls-native-roots|redirects)"' "$RUNNER_TEMP/features.txt"; then exit 1; fi
+          cargo build --locked --manifest-path "$RUNNER_TEMP/eggfetch-source/Cargo.toml" -p eggfetch-cli --example pqc_release_peer
+      - name: Verify actual EggPool summary client over private HTTPS peers
+        run: |
+          set -euo pipefail
+          peer="$RUNNER_TEMP/eggfetch-source/target/debug/examples/pqc_release_peer"
+          work="$(mktemp -d)"
+          pid=""
+          trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
+          for mode in mixed classical; do
+            root="$work/$mode"; mkdir -p "$root"
+            "$peer" "$root" "$mode" > "$root/peer.log" 2>&1 &
+            pid=$!
+            for i in $(seq 1 50); do test -s "$root/port" && break; sleep .1; done
+            test -s "$root/port"
+            export GREGG_FIXTURE_PORT="$(cat "$root/port")"
+            env -u GREGG_FIXTURE_CA cargo test --locked -p gregg --lib eggpool::tests::pqc_rehearsal_eggpool_summary -- --exact --nocapture
+            cat "$root/peer.log"
+            grep -Ei 'fixture handshake refused:.*(UnknownCA|BadCertificate|CertificateUnknown|unknown issuer)' "$root/peer.log"
+            if grep -q '^group=' "$root/peer.log"; then exit 1; fi
+            GREGG_FIXTURE_CA="$root/ca.pem" cargo test --locked -p gregg --lib eggpool::tests::pqc_rehearsal_eggpool_summary -- --exact --nocapture || { cat "$root/peer.log"; exit 1; }
+            cat "$root/peer.log"
+            if [ "$mode" = mixed ]; then grep -Fx 'group=X25519MLKEM768' "$root/peer.log"; else grep -Fx 'group=X25519' "$root/peer.log"; fi
+            kill "$pid"; wait "$pid" || true; pid=""
+          done
