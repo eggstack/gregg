@@ -559,7 +559,15 @@ fn dispatch_daemon(
         DaemonCommand::Status => {
             let status = runtime.block_on(crate::clientd::daemon::status(&identity))?;
             println!("{}", status.render());
-            Ok(())
+            if status.running {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!(
+                    "gregg daemon status: no client daemon is running for this config at {}",
+                    status.endpoint.display()
+                ))
+                .into())
+            }
         }
         DaemonCommand::Stop => {
             runtime.block_on(crate::clientd::daemon::stop(&identity, &version_string()))?;
@@ -1407,6 +1415,24 @@ mod tests {
     }
 
     // --- CLI parsing ---
+
+    #[test]
+    fn daemon_status_exits_nonzero_when_no_daemon_is_running() {
+        let dir = tmp_dir("daemon-status-absent");
+        let store = ConfigStore::new(dir.join("gregg.toml"));
+        let error = dispatch(
+            &Command::Daemon {
+                command: DaemonCommand::Status,
+            },
+            &store,
+        )
+        .expect_err("a stopped daemon must not report status success");
+        assert!(
+            error.to_string().contains("gregg daemon status"),
+            "the error must name the failing command: {error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cli_parses_no_command() {

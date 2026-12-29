@@ -178,7 +178,10 @@ async fn run_event_loop(
         Box::pin(tokio::time::sleep(HIGHLIGHT_DORMANT_DEADLINE));
     let mut request_generation = 0_u64;
     let mut last_intent: Option<EggpoolIntentRequest> = None;
-    let mut last_cron_intent: Option<CronIntentRequest> = None;
+    // The daemon initializes every subscriber with the closed cron intent on
+    // handshake, so the frontend starts in agreement and sends nothing until
+    // the pane opens or changes.
+    let mut last_cron_intent: Option<CronIntentRequest> = Some(CronIntentRequest::closed());
 
     // Initial render.
     terminal.draw(|f| ui::render(f, app_state))?;
@@ -452,6 +455,17 @@ struct CronIntentRequest {
     display_history: usize,
 }
 
+impl CronIntentRequest {
+    /// The closed-pane intent the daemon already initializes on handshake.
+    fn closed() -> Self {
+        Self {
+            system_id: None,
+            job: None,
+            display_history: 0,
+        }
+    }
+}
+
 /// Forward the current cron-detail intent when it has changed.
 ///
 /// Only a *change* is sent. An identical re-send would be indistinguishable
@@ -477,18 +491,10 @@ fn forward_cron_intent(
             // Expanded but nothing to show yet: the summary has not arrived, or
             // the daemon does not serve the scheduler routes. Asking for a job
             // that does not exist would be a request the daemon cannot answer.
-            _ => CronIntentRequest {
-                system_id: None,
-                job: None,
-                display_history: 0,
-            },
+            _ => CronIntentRequest::closed(),
         }
     } else {
-        CronIntentRequest {
-            system_id: None,
-            job: None,
-            display_history: 0,
-        }
+        CronIntentRequest::closed()
     };
 
     if *last_sent == Some(intent.clone()) {
@@ -528,7 +534,9 @@ mod tests {
     };
     use gregg::action;
     use gregg::clientd::frontend::FrontError;
-    use gregg::clientd::snapshot::{EggpoolSnapshotDto, FrontendSnapshot, SystemSnapshotDto};
+    use gregg::clientd::snapshot::{
+        EggpoolSnapshotDto, FrontendSnapshot, SystemCronDto, SystemSnapshotDto,
+    };
     use gregg::config::{EggpoolEntry, EggpoolScheme};
     use gregg::eggpool::EggpoolPeriod;
     use gregg::state::{AppState, EggpoolWorkerState, Reachability};
@@ -624,6 +632,131 @@ mod tests {
 
     fn app_with_eggpool() -> AppState {
         AppState::from_snapshot(&snapshot_with_eggpool(EggpoolPeriod::Day))
+    }
+
+    fn snapshot_with_cron_job() -> FrontendSnapshot {
+        let mut snapshot = FrontendSnapshot::empty(vec![SystemSnapshotDto::placeholder(
+            0,
+            Reachability::Pending,
+        )]);
+        snapshot.cron = vec![SystemCronDto {
+            system_id: "system-0".to_owned(),
+            capability: gregg::cron::CronCapability::Supported,
+            summary: Some(gregg_protocol::SchedulerSummaryV2 {
+                schema_version: 2,
+                generated_at_unix_ms: 1_700_000_000_000,
+                epoch: gregg_protocol::SchedulerEpochV2 {
+                    started_at_unix_ms: 1,
+                    nonce: 1,
+                },
+                history_revision: 0,
+                jobs: vec![gregg_protocol::SchedulerJobV2 {
+                    name: "backup".to_owned(),
+                    schedule: "0 3 * * *".to_owned(),
+                    next_due_unix_ms: 0,
+                    state: gregg_protocol::SchedulerJobStateV2::Idle,
+                    load: None,
+                    pending_since_unix_ms: None,
+                    next_retry_unix_ms: None,
+                    running_since_unix_ms: None,
+                    last: None,
+                }],
+            }),
+            epoch: None,
+            history_revision: None,
+            last_attempt_at_unix_ms: None,
+            last_success_at_unix_ms: None,
+            last_error: None,
+            history: Vec::new(),
+        }];
+        snapshot
+    }
+
+    /// The daemon initializes every subscriber closed, so the first document
+    /// of a closed pane must not send a redundant `SetCronIntent`.
+    #[test]
+    fn a_closed_cron_pane_sends_no_intent_on_the_first_document() {
+        let mut app_state = app_with_eggpool();
+        let sink = RefusingSink::accepting();
+        let mut generation = 0_u64;
+        let mut last_intent = None;
+        let mut last_cron_intent = Some(CronIntentRequest::closed());
+
+        let _ = apply_document(
+            &mut app_state,
+            &snapshot_with_eggpool(EggpoolPeriod::Day),
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+
+        assert_eq!(
+            *sink.cron_intents.borrow(),
+            0,
+            "the daemon already holds the closed intent from handshake"
+        );
+        assert_eq!(generation, 0, "no redundant request generation is minted");
+    }
+
+    /// Opening a real cron job from the closed baseline sends exactly one
+    /// intent; an unchanged second document sends nothing.
+    #[test]
+    fn opening_a_cron_job_sends_one_intent_from_the_closed_baseline() {
+        let mut app_state = AppState::from_snapshot(&snapshot_with_cron_job());
+        assert_eq!(app_state.selected_cron_job(), Some("backup"));
+        assert!(!app_state.cron_expanded);
+        let sink = RefusingSink::accepting();
+        let mut generation = 0_u64;
+        let mut last_intent = None;
+        let mut last_cron_intent = Some(CronIntentRequest::closed());
+
+        let _ = apply_document(
+            &mut app_state,
+            &snapshot_with_cron_job(),
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+        assert_eq!(*sink.cron_intents.borrow(), 0);
+
+        app_state.cron_expanded = true;
+        let _ = apply_document(
+            &mut app_state,
+            &snapshot_with_cron_job(),
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+        assert_eq!(
+            *sink.cron_intents.borrow(),
+            1,
+            "opening the pane sends exactly one intent"
+        );
+        assert_eq!(
+            last_cron_intent,
+            Some(CronIntentRequest {
+                system_id: Some("system-0".to_owned()),
+                job: Some("backup".to_owned()),
+                display_history: app_state.cron_display_history,
+            })
+        );
+
+        let _ = apply_document(
+            &mut app_state,
+            &snapshot_with_cron_job(),
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+        assert_eq!(
+            *sink.cron_intents.borrow(),
+            1,
+            "an unchanged open intent is not re-sent"
+        );
     }
 
     /// An intent the daemon accepted is remembered, so an unchanged pane is not

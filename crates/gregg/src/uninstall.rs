@@ -286,6 +286,51 @@ fn purge_empty_dir_for(config_path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Return the directory whose writability must be probed for an owned startup
+/// artifact, or `None` when the artifact is a manager-backed placeholder.
+///
+/// The cron artifact is represented by the non-absolute label
+/// `(user crontab)` because removal rewrites the table through the manager
+/// rather than unlinking a file.
+fn owned_startup_artifact_parent(artifact: &Path) -> Option<&Path> {
+    if !artifact.is_absolute() {
+        return None;
+    }
+    artifact
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+}
+
+/// Preflight every practical permission requirement before any teardown
+/// mutation: the executable location, the `--purge` config directory, and the
+/// parent of an owned file-backed startup artifact.
+fn preflight(plan: &UninstallPlan) -> Result<(), UninstallError> {
+    let operation = if plan.purge {
+        "uninstall --purge"
+    } else {
+        "uninstall"
+    };
+    gregg_update::preflight_uninstall_writable(&plan.exe_path, &plan.exe_path, plan.purge)?;
+    if plan.purge && plan.config_exists {
+        if let Some(parent) = plan
+            .config_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            gregg_update::check_directory_writable_for(parent, &plan.exe_path, operation)?;
+        }
+    }
+    if matches!(
+        plan.clientd_startup.action,
+        crate::clientd::startup::UninstallAction::RemoveOwned
+    ) {
+        if let Some(parent) = owned_startup_artifact_parent(&plan.clientd_startup.artifact) {
+            gregg_update::check_directory_writable_for(parent, &plan.exe_path, operation)?;
+        }
+    }
+    Ok(())
+}
+
 /// Execute a plan. With `dry_run`, performs discovery/planning only and
 /// mutates nothing; the rendered plan is printed by the caller.
 ///
@@ -304,10 +349,11 @@ pub fn execute_plan(plan: &UninstallPlan, dry_run: bool) -> Result<(), Uninstall
     if let Some(error) = cargo_handoff(plan) {
         return Err(error);
     }
-    // Preflight writability before quiescing anything: a read-only executable
-    // or locked path must fail with zero teardown rather than leave the daemon
-    // and startup entry removed with the binary still in place.
-    gregg_update::preflight_uninstall_writable(&plan.exe_path, &plan.exe_path, plan.purge)?;
+    // Preflight writability before quiescing anything: a read-only executable,
+    // config directory, or startup-artifact directory must fail with zero
+    // teardown rather than leave the daemon and startup entry removed with the
+    // binary still in place.
+    preflight(plan)?;
     // The client daemon runs *from* the executable about to be deleted, so it
     // is quiesced first. This is ownership-first: only an identified daemon for
     // this same config is ever asked to stop, and a foreign or unreachable
@@ -641,6 +687,183 @@ mod tests {
         assert_ne!(plan.exe_path, sibling);
         assert!(plan.render().contains(&exe.display().to_string()));
         assert!(!plan.render().contains(&sibling.display().to_string()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn plan_for(
+        exe: &Path,
+        config: &Path,
+        purge: bool,
+        config_exists: bool,
+        artifact: PathBuf,
+        action: crate::clientd::startup::UninstallAction,
+    ) -> UninstallPlan {
+        UninstallPlan {
+            exe_path: exe.to_path_buf(),
+            config_path: config.to_path_buf(),
+            config_exists,
+            purge,
+            cargo: None,
+            clientd_startup: crate::clientd::startup::UninstallStep { artifact, action },
+            clientd_running: false,
+            clientd_id: "test".to_owned(),
+        }
+    }
+
+    #[test]
+    fn manager_backed_startup_placeholders_have_no_directory_to_probe() {
+        assert_eq!(
+            owned_startup_artifact_parent(Path::new("(user crontab)")),
+            None
+        );
+        assert_eq!(
+            owned_startup_artifact_parent(Path::new("(windows startup folder)")),
+            None
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            owned_startup_artifact_parent(Path::new("/home/ann/.config/systemd/user/x.service")),
+            Some(Path::new("/home/ann/.config/systemd/user"))
+        );
+    }
+
+    /// A purge preflight failure must occur before the executable is touched.
+    /// A parent that is a regular file cannot be probed even by root.
+    #[test]
+    fn a_failing_purge_preflight_leaves_the_executable_and_config_in_place() {
+        let dir = tmp_case("preflight_order");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("gregg");
+        fs::write(&exe, b"fake").unwrap();
+        let blocker = dir.join("not-a-directory");
+        fs::write(&blocker, b"blocker").unwrap();
+        let config = blocker.join("gregg.toml");
+        let plan = plan_for(
+            &exe,
+            &config,
+            true,
+            true,
+            PathBuf::from("(user crontab)"),
+            crate::clientd::startup::UninstallAction::AlreadyAbsent,
+        );
+
+        let error = execute_plan(&plan, false)
+            .expect_err("an unprobeable purge parent must fail preflight");
+        assert!(
+            !matches!(error, UninstallError::ClientDaemon { .. }),
+            "preflight failure must come before daemon quiescence: {error}"
+        );
+        assert!(exe.exists(), "preflight failure must leave the executable");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_purge_config_parent_fails_preflight() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_case("preflight_config_perm");
+        let bin = dir.join("bin");
+        let config_dir = dir.join("config");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        let exe = bin.join("gregg");
+        fs::write(&exe, b"fake").unwrap();
+        let config = config_dir.join("gregg.toml");
+        fs::write(
+            &config,
+            b"config_version = 1
+",
+        )
+        .unwrap();
+        let plan = plan_for(
+            &exe,
+            &config,
+            true,
+            true,
+            PathBuf::from("(user crontab)"),
+            crate::clientd::startup::UninstallAction::AlreadyAbsent,
+        );
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = preflight(&plan);
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can still write into a 0555 directory; assert the denial shape
+        // only when the probe actually observed one.
+        if let Err(error) = result {
+            assert!(
+                matches!(error, UninstallError::Permission { .. }),
+                "unexpected preflight error: {error}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_owned_startup_parent_fails_preflight() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_case("preflight_startup_perm");
+        let bin = dir.join("bin");
+        let startup_dir = dir.join("startup");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&startup_dir).unwrap();
+        let exe = bin.join("gregg");
+        fs::write(&exe, b"fake").unwrap();
+        let config = dir.join("gregg.toml");
+        fs::write(
+            &config,
+            b"config_version = 1
+",
+        )
+        .unwrap();
+        let artifact = startup_dir.join("gregg-client.service");
+        fs::write(
+            &artifact,
+            b"[Service]
+",
+        )
+        .unwrap();
+        let plan = plan_for(
+            &exe,
+            &config,
+            false,
+            true,
+            artifact,
+            crate::clientd::startup::UninstallAction::RemoveOwned,
+        );
+        fs::set_permissions(&startup_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = preflight(&plan);
+        fs::set_permissions(&startup_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if let Err(error) = result {
+            assert!(
+                matches!(error, UninstallError::Permission { .. }),
+                "unexpected preflight error: {error}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserving_config_does_not_probe_the_config_parent() {
+        let dir = tmp_case("preflight_preserve");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("gregg");
+        fs::write(&exe, b"fake").unwrap();
+        // A regular file where the config directory would be cannot be probed
+        // even by root, so this proves the preserve path never attempts it.
+        let blocker = dir.join("not-a-directory");
+        fs::write(&blocker, b"blocker").unwrap();
+        let config = blocker.join("gregg.toml");
+        let plan = plan_for(
+            &exe,
+            &config,
+            false,
+            true,
+            PathBuf::from("(user crontab)"),
+            crate::clientd::startup::UninstallAction::RemoveOwned,
+        );
+        preflight(&plan).expect("preserve mode removes nothing from the config directory");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1267,15 +1267,31 @@ pub enum AttachError {
     Refused(String),
 }
 
+/// Whether a connect error kind means "nothing is serving this endpoint".
+///
+/// Only plain absence authorizes a spawn or lets `status` report "not
+/// running". Permission errors, descriptor exhaustion, and an endpoint already
+/// held are live failures, not absence.
+fn is_absence_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
 impl AttachError {
     /// Whether the endpoint is simply not there.
     ///
-    /// Only a connect-level failure counts as "absent". A version mismatch, an
-    /// identity mismatch, or a malformed peer is a *live* endpoint that must
+    /// Only a connect-level absence (`NotFound` or `ConnectionRefused`)
+    /// counts as "absent". A version mismatch, an identity mismatch, a
+    /// permission error, or a malformed peer is a *live* endpoint that must
     /// never authorize a competing daemon.
     #[must_use]
     pub fn is_absent(&self) -> bool {
-        matches!(self, Self::Transport(_))
+        matches!(
+            self,
+            Self::Transport(TransportError::Io(error)) if is_absence_kind(error.kind())
+        )
     }
 }
 
@@ -1295,6 +1311,134 @@ pub struct Attachment {
     pub endpoint: PathBuf,
 }
 
+/// The outcome of one attach attempt, preserving the endpoint that answered.
+enum AttachAttempt {
+    /// A compatible daemon answered.
+    Ready(Attachment),
+    /// A positively identified daemon for this config speaks another protocol.
+    Mismatch {
+        daemon: u16,
+        frontend: u16,
+        endpoint: PathBuf,
+    },
+    /// No usable answer; the endpoint is retained for diagnostics.
+    Failed {
+        error: AttachError,
+        endpoint: PathBuf,
+    },
+}
+
+async fn attach_attempt(identity: &ClientDaemonIdentity, version: &str) -> AttachAttempt {
+    attach_at(identity, version, PROTOCOL_VERSION, None).await
+}
+
+/// Connect to the candidates (or one exact endpoint), handshake at
+/// `protocol_version`, and classify the first terminal frame while preserving
+/// which endpoint answered.
+async fn attach_at(
+    identity: &ClientDaemonIdentity,
+    version: &str,
+    protocol_version: u16,
+    only_endpoint: Option<&Path>,
+) -> AttachAttempt {
+    let candidates = match only_endpoint {
+        Some(endpoint) => vec![endpoint.to_path_buf()],
+        None => identity.candidates(),
+    };
+    let primary = candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("<unresolved>"));
+    let mut link = match crate::clientd::frontend::FrontendLink::connect(&candidates) {
+        Ok(link) => link,
+        Err(error) => {
+            return AttachAttempt::Failed {
+                error: AttachError::Transport(error),
+                endpoint: primary,
+            };
+        }
+    };
+    let endpoint = link.endpoint().map_or(primary, Path::to_path_buf);
+    if let Err(error) = link.handshake_with_protocol(identity, version, protocol_version) {
+        return AttachAttempt::Failed {
+            error: AttachError::Transport(error),
+            endpoint,
+        };
+    }
+    let (sender, mut stream) = link.split();
+
+    // Wait for the daemon to identify itself before trusting anything else.
+    let first = match stream.next_terminal().await {
+        Ok(frame) => frame,
+        Err(error) => {
+            let error = match error {
+                crate::clientd::frontend::FrontError::Timeout => AttachError::HandshakeTimeout,
+                crate::clientd::frontend::FrontError::Disconnected => AttachError::Disconnected,
+                other => AttachError::Refused(other.to_string()),
+            };
+            return AttachAttempt::Failed { error, endpoint };
+        }
+    };
+    match first {
+        FrontendFrame::Hello(hello) => {
+            // A peer that calls itself something else must never be treated as
+            // this config's daemon, even if it accepted the handshake.
+            if hello.daemon_id != identity.id() {
+                return AttachAttempt::Failed {
+                    error: AttachError::Refused(format!(
+                        "the endpoint answered as client daemon {} instead of {}",
+                        hello.daemon_id,
+                        identity.id()
+                    )),
+                    endpoint,
+                };
+            }
+            if hello.protocol_version != protocol_version {
+                return AttachAttempt::Mismatch {
+                    daemon: hello.protocol_version,
+                    frontend: protocol_version,
+                    endpoint,
+                };
+            }
+            AttachAttempt::Ready(Attachment {
+                frontend: sender,
+                frames: stream,
+                hello: *hello,
+                endpoint,
+            })
+        }
+        FrontendFrame::VersionMismatch(payload) => {
+            // The daemon rejects a version disagreement before the identity
+            // check, so the payload's `daemon_id` is the only proof of whose
+            // daemon this is. A different config's mismatched daemon is
+            // foreign, never an owned daemon to rotate or stop.
+            if payload.daemon_id != identity.id() {
+                return AttachAttempt::Failed {
+                    error: AttachError::Refused(format!(
+                        "the endpoint is client daemon {} for another config (expected {})",
+                        payload.daemon_id,
+                        identity.id()
+                    )),
+                    endpoint,
+                };
+            }
+            AttachAttempt::Mismatch {
+                daemon: payload.daemon,
+                frontend: payload.frontend,
+                endpoint,
+            }
+        }
+        FrontendFrame::ProtocolError { message } => AttachAttempt::Failed {
+            error: AttachError::Refused(message),
+            endpoint,
+        },
+        other => AttachAttempt::Failed {
+            error: AttachError::Refused(format!("expected a hello frame, got {other:?}")),
+            endpoint,
+        },
+    }
+}
+
 /// Attach to the client daemon for one configuration.
 ///
 /// The contract is narrow on purpose. A frontend that cannot reach a
@@ -1307,38 +1451,12 @@ pub async fn attach(
     identity: &ClientDaemonIdentity,
     version: &str,
 ) -> Result<Attachment, AttachError> {
-    let candidates = identity.candidates();
-    let mut link = crate::clientd::frontend::FrontendLink::connect(&candidates)
-        .map_err(AttachError::Transport)?;
-    link.handshake(identity, version)
-        .map_err(AttachError::Transport)?;
-    let endpoint = link.endpoint().map_or_else(
-        || candidates.first().cloned().unwrap_or_default(),
-        Path::to_path_buf,
-    );
-    let (sender, mut stream) = link.split();
-
-    // Wait for the daemon to identify itself before trusting anything else.
-    let first = stream.next_terminal().await.map_err(|error| match error {
-        crate::clientd::frontend::FrontError::Timeout => AttachError::HandshakeTimeout,
-        crate::clientd::frontend::FrontError::Disconnected => AttachError::Disconnected,
-        other => AttachError::Refused(other.to_string()),
-    })?;
-    match first {
-        FrontendFrame::Hello(hello) => Ok(Attachment {
-            frontend: sender,
-            frames: stream,
-            hello: *hello,
-            endpoint,
-        }),
-        FrontendFrame::VersionMismatch(payload) => Err(AttachError::VersionMismatch {
-            daemon: payload.daemon,
-            frontend: payload.frontend,
-        }),
-        FrontendFrame::ProtocolError { message } => Err(AttachError::Refused(message)),
-        other => Err(AttachError::Refused(format!(
-            "expected a hello frame, got {other:?}"
-        ))),
+    match attach_attempt(identity, version).await {
+        AttachAttempt::Ready(attachment) => Ok(attachment),
+        AttachAttempt::Mismatch {
+            daemon, frontend, ..
+        } => Err(AttachError::VersionMismatch { daemon, frontend }),
+        AttachAttempt::Failed { error, .. } => Err(error),
     }
 }
 
@@ -1347,15 +1465,19 @@ pub async fn attach(
 pub struct DaemonStatus {
     /// The config identity the answer is about.
     pub daemon_id: String,
-    /// Whether a compatible daemon answered the handshake.
+    /// Whether an identified daemon for this config is running.
+    ///
+    /// A daemon that announced a different local protocol version is still
+    /// this config's running daemon: its identity was verified, and `stop`
+    /// can still quiesce it.
     pub running: bool,
-    /// The daemon's workspace version, when it answered.
+    /// The daemon's workspace version, when a compatible handshake supplied it.
     pub version: Option<String>,
     /// The local protocol version the daemon speaks.
     pub protocol_version: Option<u16>,
-    /// The endpoint a client would dial, for diagnostics.
+    /// The endpoint a client would dial, or the candidate that answered.
     pub endpoint: PathBuf,
-    /// Why the daemon is not usable, when it is not running.
+    /// Why the daemon is not usable (not running, or a protocol mismatch).
     pub detail: Option<String>,
 }
 
@@ -1364,13 +1486,18 @@ impl DaemonStatus {
     #[must_use]
     pub fn render(&self) -> String {
         if self.running {
-            format!(
+            let mut line = format!(
                 "client daemon {} running (protocol {}, version {}) at {}",
                 self.daemon_id,
                 self.protocol_version.unwrap_or_default(),
                 self.version.as_deref().unwrap_or("unknown"),
                 self.endpoint.display()
-            )
+            );
+            if let Some(detail) = &self.detail {
+                line.push_str(": ");
+                line.push_str(detail);
+            }
+            line
         } else {
             format!(
                 "client daemon {} not running at {}: {}",
@@ -1390,17 +1517,15 @@ impl DaemonStatus {
 /// from the protocol handshake, never from a process name or a PID file, so the
 /// answer cannot be a guess about an unrelated process that happens to share a
 /// name.
+///
+/// Only definite absence (`NotFound`/`ConnectionRefused`) is reported as
+/// `Ok(running: false)`. A live endpoint that could not be identified — a
+/// foreign peer, a malformed frame, a handshake timeout, or a permission-denied
+/// connect — returns `Err` so callers such as uninstall planning do not
+/// mistake "could not determine" for "not running".
 pub async fn status(identity: &ClientDaemonIdentity) -> Result<DaemonStatus, AttachError> {
-    // The endpoint a client would dial is only the right answer to "where is
-    // it" when nothing is running; a live daemon reports the candidate it
-    // actually answered on.
-    let primary = identity
-        .candidates()
-        .first()
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from("<unresolved>"));
-    match attach(identity, env!("CARGO_PKG_VERSION")).await {
-        Ok(attachment) => Ok(DaemonStatus {
+    match attach_attempt(identity, env!("CARGO_PKG_VERSION")).await {
+        AttachAttempt::Ready(attachment) => Ok(DaemonStatus {
             daemon_id: attachment.hello.daemon_id.clone(),
             running: true,
             version: Some(attachment.hello.version.clone()),
@@ -1408,26 +1533,81 @@ pub async fn status(identity: &ClientDaemonIdentity) -> Result<DaemonStatus, Att
             endpoint: attachment.endpoint,
             detail: None,
         }),
-        Err(error) => Ok(DaemonStatus {
+        AttachAttempt::Mismatch {
+            daemon,
+            frontend,
+            endpoint,
+        } => Ok(DaemonStatus {
             daemon_id: identity.id().to_owned(),
-            running: false,
+            running: true,
             version: None,
-            protocol_version: None,
-            endpoint: primary,
-            detail: Some(error.to_string()),
+            protocol_version: Some(daemon),
+            endpoint,
+            detail: Some(format!(
+                "speaks local protocol {daemon}, but this gregg speaks {frontend}; stop it with `gregg daemon stop` and start it again with the current binary"
+            )),
         }),
+        AttachAttempt::Failed { error, endpoint } => {
+            if error.is_absent() {
+                Ok(DaemonStatus {
+                    daemon_id: identity.id().to_owned(),
+                    running: false,
+                    version: None,
+                    protocol_version: None,
+                    endpoint,
+                    detail: Some(error.to_string()),
+                })
+            } else {
+                Err(error)
+            }
+        }
     }
 }
 
 /// Stop the matching client daemon.
 ///
 /// Only a positively identified daemon serving this same configuration is
-/// asked to stop. A foreign endpoint, a different config's daemon, and a
-/// protocol mismatch are all reported rather than forced: killing something
-/// that merely looks similar is exactly the failure mode ownership checks
-/// exist to prevent.
+/// asked to stop. A foreign endpoint or a different config's daemon (including
+/// one whose mismatch frame names another config) is reported rather than
+/// forced: killing something that merely looks similar is exactly the failure
+/// mode ownership checks exist to prevent. A daemon that announced a different
+/// protocol version over this config's endpoint is reconnected at the
+/// daemon's own protocol version so the stop request can be delivered, and its
+/// identity is re-verified on that handshake.
 pub async fn stop(identity: &ClientDaemonIdentity, version: &str) -> Result<(), AttachError> {
-    let mut attachment = attach(identity, version).await?;
+    let attachment = match attach_attempt(identity, version).await {
+        AttachAttempt::Ready(attachment) => attachment,
+        AttachAttempt::Mismatch {
+            daemon, endpoint, ..
+        } => stop_attachment_after_mismatch(identity, version, daemon, &endpoint).await?,
+        AttachAttempt::Failed { error, .. } => return Err(error),
+    };
+    request_shutdown(identity, attachment).await
+}
+
+/// Reconnect at the daemon's announced protocol version and require a matching
+/// `Hello` before trusting the attachment with a stop request.
+async fn stop_attachment_after_mismatch(
+    identity: &ClientDaemonIdentity,
+    version: &str,
+    protocol_version: u16,
+    endpoint: &Path,
+) -> Result<Attachment, AttachError> {
+    match attach_at(identity, version, protocol_version, Some(endpoint)).await {
+        AttachAttempt::Ready(attachment) => Ok(attachment),
+        AttachAttempt::Mismatch {
+            daemon, frontend, ..
+        } => Err(AttachError::VersionMismatch { daemon, frontend }),
+        AttachAttempt::Failed { error, .. } => Err(error),
+    }
+}
+
+/// Send `Shutdown` over an identified attachment and wait for the endpoint to
+/// go away.
+async fn request_shutdown(
+    identity: &ClientDaemonIdentity,
+    mut attachment: Attachment,
+) -> Result<(), AttachError> {
     attachment
         .frontend
         .request_shutdown(1)
@@ -1512,7 +1692,7 @@ pub fn empty_document() -> FrontendSnapshot {
 /// platform-neutral and drives the real `ipc` layer, so on Windows it drives
 /// the real `\\.\pipe\gregg-client-<id>` transport.
 #[cfg(test)]
-mod test_support {
+pub(crate) mod test_support {
     use super::*;
     use crate::clientd::snapshot::FrontendSnapshot;
     use crate::config::{Config, SystemEntry};
@@ -1891,13 +2071,160 @@ mod test_support {
         .expect("history serializes");
         (summary, history)
     }
+
+    /// A fake owned daemon speaking a chosen protocol version on this config's
+    /// first candidate endpoint: mismatched handshakes receive a
+    /// `VersionMismatch` naming `reported_daemon_id`, matching handshakes
+    /// receive `Hello`, and one `Shutdown` is acknowledged before the endpoint
+    /// is released.
+    #[cfg(unix)]
+    pub(crate) struct MockOldDaemon {
+        pub(crate) endpoint: PathBuf,
+        pub(crate) shutdowns: Arc<std::sync::atomic::AtomicUsize>,
+        pub(crate) connections: Arc<std::sync::atomic::AtomicUsize>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    impl MockOldDaemon {
+        pub(crate) fn spawn(
+            identity: &ClientDaemonIdentity,
+            protocol_version: u16,
+            reported_daemon_id: String,
+        ) -> Self {
+            let endpoint = identity
+                .candidates()
+                .into_iter()
+                .next()
+                .expect("identity has a candidate endpoint");
+            let mut listener =
+                ipc::bind(std::slice::from_ref(&endpoint)).expect("mock daemon binds its endpoint");
+            let shutdowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let shutdowns_task = Arc::clone(&shutdowns);
+            let connections_task = Arc::clone(&connections);
+            let endpoint_task = endpoint.clone();
+            let handle = tokio::spawn(async move {
+                while let Some(mut connection) = accept_one(&mut listener).await {
+                    connections_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(DaemonRequest::Handshake {
+                        protocol_version: sent,
+                        ..
+                    }) = read_daemon_request(&mut connection).await
+                    else {
+                        continue;
+                    };
+                    if sent != protocol_version {
+                        let _ = connection.write_frame(&FrontendFrame::VersionMismatch(
+                            VersionMismatchPayload {
+                                frontend: sent,
+                                daemon: protocol_version,
+                                daemon_id: reported_daemon_id.clone(),
+                            },
+                        ));
+                        continue;
+                    }
+                    if connection
+                        .write_frame(&FrontendFrame::Hello(Box::new(HelloPayload {
+                            protocol_version,
+                            version: "mock-old".to_owned(),
+                            daemon_id: reported_daemon_id.clone(),
+                            current_generation: 0,
+                        })))
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let Some(DaemonRequest::Shutdown { generation }) =
+                        read_daemon_request(&mut connection).await
+                    else {
+                        continue;
+                    };
+                    let _ = connection.write_frame(&FrontendFrame::ControlAck {
+                        generation,
+                        accepted: true,
+                        detail: None,
+                    });
+                    shutdowns_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ipc::cleanup(&endpoint_task);
+                    break;
+                }
+            });
+            Self {
+                endpoint,
+                shutdowns,
+                connections,
+                handle,
+            }
+        }
+
+        pub(crate) async fn finish(self) -> (usize, usize) {
+            let Self {
+                handle,
+                shutdowns,
+                connections,
+                endpoint: _,
+            } = self;
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+            (
+                shutdowns.load(std::sync::atomic::Ordering::SeqCst),
+                connections.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+
+        pub(crate) async fn abort(self) {
+            let Self {
+                handle, endpoint, ..
+            } = self;
+            handle.abort();
+            let _ = handle.await;
+            ipc::cleanup(&endpoint);
+        }
+    }
+
+    #[cfg(unix)]
+    async fn accept_one(listener: &mut ipc::Listener) -> Option<Connection> {
+        for _ in 0..2000 {
+            match listener.accept().await {
+                Ok(connection) => return Some(connection),
+                Err(TransportError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    async fn read_daemon_request(connection: &mut Connection) -> Option<DaemonRequest> {
+        let mut buffer = [0_u8; 4096];
+        for _ in 0..400 {
+            match connection.try_read_frame::<DaemonRequest>() {
+                Ok(Some(frame)) => return Some(frame),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            match connection.read_available(&mut buffer) {
+                Ok(count) => {
+                    if connection.push_bytes(&buffer[..count]).is_err() {
+                        return None;
+                    }
+                }
+                Err(TransportError::WouldBlock) => {}
+                Err(_) => return None,
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        None
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::test_support::{
         await_documents, next_snapshot_within, spawn_counting_greggd, write_empty_config,
-        write_single_system_config, Running, TempDir, DOCUMENT_BUDGET,
+        write_single_system_config, MockOldDaemon, Running, TempDir, DOCUMENT_BUDGET,
     };
     use super::*;
     use crate::clientd::frontend::FrontendLink;
@@ -3120,6 +3447,145 @@ mod tests {
         assert_eq!(payload.daemon_id, running.identity.id().to_owned());
 
         running.shutdown().await;
+    }
+
+    /// Only a connect-level absence authorizes a spawn or reports "not
+    /// running". A permission failure is a live endpoint with something wrong.
+    #[test]
+    fn only_not_found_or_refused_counts_as_absence() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [ErrorKind::NotFound, ErrorKind::ConnectionRefused] {
+            let error = AttachError::Transport(TransportError::Io(Error::new(kind, "absent")));
+            assert!(error.is_absent(), "{kind:?} is plain absence");
+        }
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::ConnectionReset,
+            ErrorKind::TimedOut,
+            ErrorKind::Other,
+        ] {
+            let error = AttachError::Transport(TransportError::Io(Error::new(kind, "live")));
+            assert!(!error.is_absent(), "{kind:?} must not authorize a spawn");
+        }
+        assert!(!AttachError::Refused("foreign".to_owned()).is_absent());
+        assert!(!AttachError::VersionMismatch {
+            daemon: PROTOCOL_VERSION - 1,
+            frontend: PROTOCOL_VERSION,
+        }
+        .is_absent());
+    }
+
+    /// An owned daemon that speaks an older protocol is still running, reports
+    /// itself as such, and can be stopped by reconnecting at its own protocol.
+    #[tokio::test]
+    async fn an_owned_protocol_mismatch_is_reported_and_stopped_through_its_own_protocol() {
+        let dir = TempDir::new("owned-mismatch-stop");
+        let identity = ClientDaemonIdentity::for_path(&dir.config_path());
+        let mock = MockOldDaemon::spawn(&identity, PROTOCOL_VERSION - 1, identity.id().to_owned());
+        let endpoint = mock.endpoint.clone();
+
+        let observed = status(&identity)
+            .await
+            .expect("an owned mismatch is an answered status");
+        assert!(observed.running, "the owned daemon is still running");
+        assert_eq!(observed.protocol_version, Some(PROTOCOL_VERSION - 1));
+        assert_eq!(
+            observed.version, None,
+            "the mismatch frame carries no version"
+        );
+        assert_eq!(observed.endpoint, endpoint);
+        assert_eq!(observed.daemon_id, identity.id());
+        let rendered = observed.render();
+        assert!(rendered.contains("running"), "{rendered}");
+        assert!(
+            rendered.contains("speaks local protocol"),
+            "the operator must be told why it is incompatible: {rendered}"
+        );
+        assert_eq!(mock.shutdowns.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        stop(&identity, "test")
+            .await
+            .expect("stop must reach the owned daemon across the protocol mismatch");
+        let (shutdowns, connections) = mock.finish().await;
+        assert_eq!(shutdowns, 1, "the reconnected stop must deliver Shutdown");
+        assert_eq!(
+            connections, 3,
+            "status mismatch, stop mismatch, then the reconnect handshake"
+        );
+        assert!(
+            !ipc::endpoint_is_live(&endpoint),
+            "the stopped daemon releases its endpoint"
+        );
+
+        let after = status(&identity)
+            .await
+            .expect("status answers after the daemon is gone");
+        assert!(!after.running, "absence after a stop is not-running");
+    }
+
+    /// A mismatch frame naming another configuration is not proof of ownership:
+    /// status fails loudly and stop leaves it alone.
+    #[tokio::test]
+    async fn a_mismatch_frame_naming_another_config_is_refused_not_stopped() {
+        let dir = TempDir::new("foreign-mismatch");
+        let identity = ClientDaemonIdentity::for_path(&dir.config_path());
+        let other = TempDir::new("foreign-mismatch-other");
+        let other_identity = ClientDaemonIdentity::for_path(&other.config_path());
+        let mock = MockOldDaemon::spawn(
+            &identity,
+            PROTOCOL_VERSION - 1,
+            other_identity.id().to_owned(),
+        );
+        let endpoint = mock.endpoint.clone();
+
+        let status_error = status(&identity)
+            .await
+            .expect_err("a foreign mismatch must not be reported as this config's daemon");
+        assert!(
+            matches!(status_error, AttachError::Refused(_)),
+            "unexpected status error: {status_error:?}"
+        );
+        let stop_error = stop(&identity, "test")
+            .await
+            .expect_err("a foreign mismatch must not be stopped");
+        assert!(
+            matches!(stop_error, AttachError::Refused(_)),
+            "unexpected stop error: {stop_error:?}"
+        );
+        assert_eq!(
+            mock.shutdowns.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no stop request may reach a daemon for another config"
+        );
+        assert_eq!(
+            mock.connections.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "only the two rejected mismatch handshakes were attempted"
+        );
+        assert!(ipc::endpoint_is_live(&endpoint));
+        mock.abort().await;
+    }
+
+    /// A compatible handshake whose Hello names another configuration is still
+    /// a foreign peer, not an attachment.
+    #[tokio::test]
+    async fn a_hello_naming_another_config_is_refused() {
+        let dir = TempDir::new("foreign-hello");
+        let identity = ClientDaemonIdentity::for_path(&dir.config_path());
+        let other = TempDir::new("foreign-hello-other");
+        let other_identity = ClientDaemonIdentity::for_path(&other.config_path());
+        let mock =
+            MockOldDaemon::spawn(&identity, PROTOCOL_VERSION, other_identity.id().to_owned());
+
+        let error = status(&identity)
+            .await
+            .expect_err("a Hello for another config must be refused");
+        assert!(
+            matches!(error, AttachError::Refused(_)),
+            "unexpected error: {error:?}"
+        );
+        mock.abort().await;
     }
 
     #[tokio::test]

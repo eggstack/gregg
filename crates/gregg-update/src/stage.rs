@@ -181,17 +181,18 @@ pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
 /// `self-replace`, which requires parent-directory write permission.
 /// Opening the existing file with `append(true)` would test a different
 /// operation and remains TOCTOU either way, so it is not probed.
-pub fn check_write_permission_for(
-    exe_path: &Path,
+/// Probe whether `dir` accepts a temporary file, failing with the exact
+/// elevated rerun hint when it does not.
+///
+/// Shared by executable replacement/uninstall and by callers that must prove
+/// a config or startup-artifact directory is writable before tearing anything
+/// down. `original_exe` and `operation` only shape the rerun hint
+/// (`update`, `uninstall`, `uninstall --purge`).
+pub fn check_directory_writable_for(
+    dir: &Path,
     original_exe: &Path,
     operation: &str,
 ) -> Result<(), UpdateError> {
-    let parent = exe_path.parent().ok_or_else(|| {
-        UpdateError::Io(format!(
-            "executable has no parent directory: {}",
-            exe_path.display()
-        ))
-    })?;
     // Retry on `AlreadyExists`: mix timestamp, per-process sequence, and
     // attempt index so a pre-epoch clock (timestamp `0`) or same-nanosecond
     // probes never collide deterministically.
@@ -201,7 +202,7 @@ pub fn check_write_permission_for(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let probe = parent.join(format!(
+        let probe = dir.join(format!(
             ".gregg-update-perm-{pid}-{nanos}-{seq}-{attempt}.tmp",
         ));
         match fs::OpenOptions::new()
@@ -216,22 +217,36 @@ pub fn check_write_permission_for(
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 return Err(UpdateError::PermissionDenied {
-                    message: format!("permission denied writing to {}", parent.display()),
+                    message: format!("permission denied writing to {}", dir.display()),
                     elevated: elevated_rerun_hint(original_exe, operation),
                 });
             }
             Err(e) => {
                 return Err(UpdateError::Io(format!(
                     "permission probe failed for {}: {e}",
-                    parent.display()
+                    dir.display()
                 )));
             }
         }
     }
     Err(UpdateError::Io(format!(
         "permission probe collided for {}",
-        parent.display()
+        dir.display()
     )))
+}
+
+pub fn check_write_permission_for(
+    exe_path: &Path,
+    original_exe: &Path,
+    operation: &str,
+) -> Result<(), UpdateError> {
+    let parent = exe_path.parent().ok_or_else(|| {
+        UpdateError::Io(format!(
+            "executable has no parent directory: {}",
+            exe_path.display()
+        ))
+    })?;
+    check_directory_writable_for(parent, original_exe, operation)
 }
 
 /// Probe whether the install location is writable, with the elevated
@@ -304,6 +319,57 @@ mod tests {
             assert!(msg.contains("Administrator"));
             assert!(msg.contains("update"));
             assert!(!msg.contains("sudo"));
+        }
+    }
+
+    #[test]
+    fn directory_probe_succeeds_and_rejects_a_non_directory_path() {
+        let dir = create_temp_dir("gregg-update-test-probe").unwrap();
+        check_directory_writable_for(
+            dir.path(),
+            Path::new("/usr/local/bin/gregg"),
+            "uninstall --purge",
+        )
+        .expect("a fresh private directory is writable");
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "the probe must remove its temporary file"
+        );
+
+        let blocker = dir.path().join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+        let error =
+            check_directory_writable_for(&blocker, Path::new("/usr/local/bin/gregg"), "uninstall")
+                .expect_err("a regular file is not a writable directory");
+        assert!(
+            matches!(error, UpdateError::Io(_)),
+            "unexpected probe error: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_probe_permission_failure_carries_the_uninstall_hint() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = create_temp_dir("gregg-update-test-probe-perm").unwrap();
+        let dir = parent.path().join("locked");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = check_directory_writable_for(
+            &dir,
+            Path::new("/usr/local/bin/gregg"),
+            "uninstall --purge",
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can still write into a 0555 directory; assert the denial shape
+        // only when the probe actually observed one.
+        if let Err(UpdateError::PermissionDenied { message, elevated }) = result {
+            assert!(message.contains("permission denied writing to"));
+            assert!(elevated.contains("uninstall --purge"));
+            assert!(elevated.contains("sudo '/usr/local/bin/gregg'"));
+        } else if let Err(other) = result {
+            panic!("unexpected probe error: {other}");
         }
     }
 

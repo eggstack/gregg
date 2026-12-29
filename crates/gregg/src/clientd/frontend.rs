@@ -61,8 +61,26 @@ impl FrontendLink {
         identity: &ClientDaemonIdentity,
         version: &str,
     ) -> Result<(), TransportError> {
+        self.handshake_with_protocol(identity, version, PROTOCOL_VERSION)
+    }
+
+    /// Send the handshake claiming an explicit local protocol version.
+    ///
+    /// Used to stop an owned daemon that reported a different protocol
+    /// version: reconnecting at the daemon's own version is the only way to
+    /// get past its handshake check and deliver the stop request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TransportError`] when the frame cannot be written.
+    pub fn handshake_with_protocol(
+        &mut self,
+        identity: &ClientDaemonIdentity,
+        version: &str,
+        protocol_version: u16,
+    ) -> Result<(), TransportError> {
         self.connection.write_frame(&DaemonRequest::Handshake {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version,
             version: version.to_owned(),
             daemon_id: identity.id().to_owned(),
         })

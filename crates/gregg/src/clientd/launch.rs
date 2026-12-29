@@ -238,35 +238,17 @@ enum Classification {
 }
 
 fn classify(error: &AttachError) -> Classification {
+    // Plain absence has exactly two shapes: the socket file is not there, or
+    // it is there and nobody is listening. Only those authorize a spawn.
+    if error.is_absent() {
+        return Classification::Absent;
+    }
     match error {
-        // "Nothing is serving this endpoint" has exactly two shapes: the socket
-        // file is not there, or it is there and nobody is listening. Only these
-        // authorize a spawn. A connect can fail for other reasons — `EMFILE`/
-        // `ENFILE` fd exhaustion, `EACCES` on the socket, an already-in-use
-        // endpoint reported by `remove_stale_socket` — and none of those is
-        // absence: spawning there would add a daemon the operator never asked
-        // for on top of a failure they still have to fix.
-        AttachError::Transport(TransportError::Io(io)) => {
-            if matches!(
-                io.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) {
-                Classification::Absent
-            } else {
-                Classification::Foreign
-            }
-        }
-        // The peer completed enough of a handshake to report its protocol
-        // version, and the identity it reported is this config's — the
-        // daemon's own error path only emits this frame after
-        // `verify_daemon_id` passed, so it is positively identified.
-        //
-        // That makes replacing it *possible*; it does not automatically make it
-        // *right*. A daemon older than this frontend is stale by definition
-        // and is replaced. A daemon **newer** than this frontend is somebody's
-        // current binary, possibly serving a newer frontend elsewhere, and
-        // killing it would downgrade their whole session because this one
-        // window is old. So the newer case fails with guidance instead.
+        // A mismatch frame is identity-verified by `daemon::attach` (the
+        // payload names this config's daemon) before it reaches here, so the
+        // peer is positively identified as this config's daemon. Replacing it
+        // is possible, but a daemon **newer** than this frontend is somebody's
+        // current binary and is reported with guidance instead of killed.
         AttachError::VersionMismatch { daemon, .. } => {
             if *daemon > crate::clientd::protocol::PROTOCOL_VERSION {
                 Classification::Incompatible
@@ -279,17 +261,18 @@ fn classify(error: &AttachError) -> Classification {
         // somebody already holds. None of it is absence: spawning over a peer
         // that answered is how you end up with two daemons and no idea which
         // one the TUI is showing.
-        AttachError::Refused(_)
-        | AttachError::Disconnected
-        | AttachError::HandshakeTimeout
-        | AttachError::Transport(
-            TransportError::Disconnected
+        AttachError::Transport(
+            TransportError::Io(_)
+            | TransportError::Disconnected
             | TransportError::WouldBlock
             | TransportError::Decode(_)
             | TransportError::Protocol(_)
             | TransportError::ConfigMismatch { .. }
             | TransportError::VersionMismatch { .. },
-        ) => Classification::Foreign,
+        )
+        | AttachError::Refused(_)
+        | AttachError::Disconnected
+        | AttachError::HandshakeTimeout => Classification::Foreign,
     }
 }
 
@@ -1026,6 +1009,32 @@ mod tests {
                 "a refused launch must leave the foreign endpoint untouched"
             );
             squatter_task.abort();
+        });
+    }
+
+    /// Rotation stops an owned older-protocol daemon through the mismatch
+    /// reconnect instead of failing at the handshake.
+    #[test]
+    fn rotation_stops_an_owned_older_protocol_daemon_end_to_end() {
+        let dir = TempDir::new("rotate-mismatch");
+        let store = store_for(&dir);
+        let identity = ClientDaemonIdentity::for_path(store.path());
+        runtime().block_on(async {
+            let mock = crate::clientd::daemon::test_support::MockOldDaemon::spawn(
+                &identity,
+                crate::clientd::protocol::PROTOCOL_VERSION - 1,
+                identity.id().to_owned(),
+            );
+            let endpoint = mock.endpoint.clone();
+            rotate(&identity, "test")
+                .await
+                .expect("rotation must stop the owned older-protocol daemon");
+            let (shutdowns, _) = mock.finish().await;
+            assert_eq!(shutdowns, 1, "the daemon received one Shutdown");
+            assert!(
+                !ipc::endpoint_is_live(&endpoint),
+                "the rotated endpoint must be gone before the launcher spawns"
+            );
         });
     }
 }

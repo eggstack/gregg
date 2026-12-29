@@ -53,6 +53,22 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Client-daemon identity, status, stop, uninstall, and cron-intent defects**
+  (`gregg`, `crates/gregg/src/clientd/`, `uninstall.rs`, `main.rs`): the
+  local-protocol handshake now verifies `daemon_id` on both `Hello` and
+  `VersionMismatch`, so another config's daemon is refused rather than treated
+  as owned, and `gregg daemon status`/`stop` retain the endpoint that actually
+  answered. `daemon status` reports an owned daemon that speaks an older
+  protocol as running, returns an error for uncertain or foreign endpoints
+  instead of flattening them to "not running", and the CLI exits nonzero when
+  no client daemon is running; `daemon stop` reconnects at the daemon's
+  protocol version and re-verifies identity, so rotation, `gregg update`, and
+  `gregg uninstall` can stop and quiesce a mismatched owned daemon. `gregg
+  uninstall` now preflights the configuration directory under `--purge` and
+  the owned startup artifact's directory along with the executable directory
+  before any teardown. A frontend now starts from the daemon's closed cron
+  intent rather than sending a redundant closed intent on the first document.
+
 - **Stacked mounts and unbounded native telemetry could produce an invalid v2
   payload** (`gregg-host`, `crates/gregg-host/src/`): Linux selected one record
   per device and could emit two drives with the same mount point when one mount

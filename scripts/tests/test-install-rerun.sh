@@ -50,6 +50,8 @@ FAKE_VERSION="9.9.9"
 FAKE_CURL_MODE="ok"
 ACTIVATION_FAIL=""
 FAKE_DAEMON_RUNNING="0"
+# Whether the fake `gregg daemon status` reports a running client daemon.
+FAKE_CLIENTD_RUNNING="0"
 # Log of fake-cargo invocations.
 CARGO_LOG="${SANDBOX}/cargo.log"
 : > "$CARGO_LOG"
@@ -82,6 +84,9 @@ fi
 # body sits in an unquoted heredoc, so either would be interpreted.
 if [[ "\${1:-}" == "daemon" ]]; then
   echo "${program} \${*}" >> "\${DAEMON_LOG:?}"
+  if [[ "\${2:-}" == "status" && "${program}" == "gregg" && "\${FAKE_CLIENTD_RUNNING:-0}" != "1" ]]; then
+    exit 1
+  fi
   exit 0
 fi
 if [[ "\${1:-}" == "status" ]]; then
@@ -155,6 +160,9 @@ fi
 # body sits in an unquoted heredoc, so either would be interpreted.
 if [[ "\${1:-}" == "daemon" ]]; then
   echo "${program} \${*}" >> "\${DAEMON_LOG:?}"
+  if [[ "\${2:-}" == "status" && "${program}" == "gregg" && "\${FAKE_CLIENTD_RUNNING:-0}" != "1" ]]; then
+    exit 1
+  fi
   exit 0
 fi
 if [[ "\${1:-}" == "status" ]]; then
@@ -207,6 +215,9 @@ fi
 # body sits in an unquoted heredoc, so either would be interpreted.
 if [[ "\${1:-}" == "daemon" ]]; then
   echo "${program} \${*}" >> "\${DAEMON_LOG:?}"
+  if [[ "\${2:-}" == "status" && "${program}" == "gregg" && "\${FAKE_CLIENTD_RUNNING:-0}" != "1" ]]; then
+    exit 1
+  fi
   exit 0
 fi
 if [[ "\${1:-}" == "status" ]]; then
@@ -294,6 +305,9 @@ fi
 # body sits in an unquoted heredoc, so either would be interpreted.
 if [[ "\${1:-}" == "daemon" ]]; then
   echo "${program} \${*}" >> "\${DAEMON_LOG:?}"
+  if [[ "\${2:-}" == "status" && "${program}" == "gregg" && "\${FAKE_CLIENTD_RUNNING:-0}" != "1" ]]; then
+    exit 1
+  fi
   exit 0
 fi
 if [[ "\${1:-}" == "status" ]]; then
@@ -333,7 +347,7 @@ EOF
 chmod +x "${FAKEBIN}/cargo"
 
 export PATH="${FAKEBIN}:${PATH}"
-export FAKE_VERSION FAKE_CURL_MODE ACTIVATION_FAIL FAKE_DAEMON_RUNNING CARGO_LOG STARTUP_LOG DAEMON_LOG RUNNING_MARKER
+export FAKE_VERSION FAKE_CURL_MODE ACTIVATION_FAIL FAKE_DAEMON_RUNNING FAKE_CLIENTD_RUNNING CARGO_LOG STARTUP_LOG DAEMON_LOG RUNNING_MARKER
 
 run_install() {
   # run_install <args...> — runs install.sh, captures output+status.
@@ -583,6 +597,8 @@ fi
 # The daemon assertion above already covers the `greggd` side of this branch;
 # without a client counterpart the branch silently skipped `gregg` entirely,
 # leaving a running client daemon executing the replaced-out image on Unix.
+FAKE_CLIENTD_RUNNING="1"
+export FAKE_CLIENTD_RUNNING
 : > "$DAEMON_LOG"
 run_install gregg
 if [[ $STATUS -eq 0 ]]; then
@@ -601,6 +617,27 @@ if grep -q '^gregg daemon startup install$' "$DAEMON_LOG"; then
   ok "staged Cargo client replacement registers its client-daemon startup entry"
 else
   fail "staged Cargo client startup registration (daemon log: $(tr '\n' ';' < "$DAEMON_LOG"))"
+fi
+
+# A stopped client daemon must stay stopped. The installer still asks status
+# (its exit code is the identity handshake), but must not stop/restart an
+# absent daemon; the startup entry is still registered afterwards.
+FAKE_CLIENTD_RUNNING="0"
+export FAKE_CLIENTD_RUNNING
+: > "$DAEMON_LOG"
+run_install gregg
+if [[ $STATUS -eq 0 ]] \
+  && grep -q '^gregg daemon status$' "$DAEMON_LOG" \
+  && ! grep -q '^gregg daemon stop$' "$DAEMON_LOG" \
+  && ! grep -q '^gregg daemon restart$' "$DAEMON_LOG"; then
+  ok "staged Cargo client replacement leaves a stopped client daemon stopped"
+else
+  fail "staged Cargo client stopped replacement (status=$STATUS, daemon log: $(tr '\n' ';' < "$DAEMON_LOG"))"
+fi
+if grep -q '^gregg daemon startup install$' "$DAEMON_LOG"; then
+  ok "stopped client replacement still registers its startup entry"
+else
+  fail "stopped client startup registration (daemon log: $(tr '\n' ';' < "$DAEMON_LOG"))"
 fi
 
 # --- 8. Plan 130 user-local PATH activation ---------------------------------------
@@ -640,11 +677,12 @@ count_occurrences() {
 FAKE_CURL_MODE="ok"
 FAKE_VERSION="9.9.9"
 FAKE_DAEMON_RUNNING="0"
+FAKE_CLIENTD_RUNNING="0"
 unset ACTIVATION_FAIL || true
 unset GREGG_TEST_OS || true
 unset GREGG_TEST_FORCE_SYSTEM || true
 unset ZDOTDIR || true
-export FAKE_CURL_MODE FAKE_VERSION FAKE_DAEMON_RUNNING
+export FAKE_CURL_MODE FAKE_VERSION FAKE_DAEMON_RUNNING FAKE_CLIENTD_RUNNING
 
 # 8.1 zsh: absent PATH -> bounded profile entry added.
 fresh_path_home "zsh"

@@ -52,7 +52,10 @@ gregg
 | `Ctrl-R` | Reload the Systems config or refresh the active pane |
 
 The client daemon starts on demand and continues polling after the last TUI
-window closes. It does not fall back to polling directly if it cannot connect.
+window closes. `gregg daemon status` exits zero only when this config's daemon
+is identified as running, and `gregg daemon stop` handles an owned older-protocol
+daemon across the mismatch while refusing another config's daemon. It does not
+fall back to polling directly if it cannot connect.
 See the [client guide](https://github.com/eggstack/gregg/blob/main/docs/client.md)
 for configuration, EggPool, and daemon management.
 

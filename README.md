@@ -121,7 +121,10 @@ greggd uninstall --dry-run         Preview removal
 
 `gregg update` and `greggd update` replace the exact executable that was invoked.
 `uninstall --dry-run` previews the executable, daemon, and startup entry that
-would be removed.
+would be removed, and preflights the executable, `--purge` configuration, and
+owned startup-entry directories before stopping anything. `gregg daemon status`
+exits zero only when this config's client daemon is running; a foreign or
+unreadable endpoint is reported as an error rather than as stopped.
 
 The client daemon starts automatically when you run `gregg`. To keep it running
 when no TUI is open, use `gregg daemon startup install`. Client startup is

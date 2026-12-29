@@ -20,7 +20,7 @@ Use this when modifying the client's TUI, polling pipeline, state engine, action
 | `main` | `src/main.rs` | Entry point, event loop (`tokio::select!` biased + 10-second selection-highlight deadline), TUI wiring (update is synchronous, before Tokio) |
 | `cli` | `src/cli.rs` | Clap CLI: `add`, `list`, `remove`, `refresh`, `edit`, `update` (thin adapter over `gregg-update`), `uninstall` (exact-exe removal, `--dry-run`/`--purge`), `version`, `eggpool` |
 | `update` | `src/update.rs` | Thin CLI adapter over the shared `gregg-update` mechanism (binds program identity, preserves exact outcome strings) |
-| `uninstall` | `src/uninstall.rs` | Component-safe client uninstall: exact-exe plan/render/execute, default config preservation, Unix Cargo-owned package removal followed by post-success purge (Windows handoff remains zero-mutation) via shared `gregg-update` primitives; never inits the TUI |
+| `uninstall` | `src/uninstall.rs` | Component-safe client uninstall: exact-exe plan/render/execute, default config preservation, preflight of the executable/config/owned-startup directories before teardown, Unix Cargo-owned package removal followed by post-success purge (Windows handoff remains zero-mutation) via shared `gregg-update` primitives; never inits the TUI |
 | `config/*` | `src/config/*.rs` | Config ownership split (façade `src/config.rs` re-exports `crate::config::X`): model entries/limits/primitives, store coordination + atomic persistence + errors, violation kinds, cross-process locking |
 | `state` | `src/state.rs` | `AppState` reducer, fleet-aware mixed-height viewport logic, display order, independent drive/network expansions, transient selection highlight, and offline provenance |
 | `action` | `src/action.rs` | `Action` enum including `ToggleDrives`, `ToggleNetwork`, and Plan 087's `ClearSelectionHighlight` |
@@ -78,8 +78,16 @@ reads no config file and opens no network connection.
   owner-only SDDL and `PIPE_REJECT_REMOTE_CLIENTS`. One daemon per config; two
   configs never share one.
 - **Handshake:** carries `PROTOCOL_VERSION` *and* the expected config identity.
-  A mismatch is refused, so a TUI is never fed another config's fleet and
-  `daemon status`/`stop` identify their target without a PID file.
+  Both terminal frames (`Hello` and `VersionMismatch`) are checked against the
+  expected `daemon_id`; a foreign identity is refused, never rotated or
+  stopped, so a TUI is never fed another config's fleet and `daemon status`/
+  `stop` identify their target without a PID file. An owned protocol mismatch
+  reports `VersionMismatch` with the answering endpoint; `daemon stop`
+  reconnects at the daemon's protocol version and re-verifies `Hello.daemon_id`
+  before sending shutdown. `daemon status` reports compatible and owned
+  mismatched daemons as running, definite absence as not running, and every
+  uncertain or foreign outcome as an error; the CLI exits zero only when
+  running.
 - **Fan-out:** `watch` slot, serialized **once** per publication. A slow
   frontend skips to the newest generation (documents are complete). Control
   acks ride a small per-connection channel. A frontend serializes its own

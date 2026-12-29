@@ -82,6 +82,13 @@ gregg daemon stop      Stop it
 gregg daemon restart   Restart it and check readiness
 ```
 
+`gregg daemon status` exits zero only when an identified daemon for this
+config is running, including an owned daemon that speaks an older local
+protocol; it prints a diagnostic and returns nonzero when no daemon is running
+or when the endpoint cannot be identified. `gregg daemon stop` also stops an
+owned daemon across a local-protocol mismatch, but refuses a daemon that
+belongs to another config.
+
 To keep the client daemon running when no TUI is open, register a user startup
 entry:
 
@@ -108,9 +115,10 @@ command.
 that would be removed. Uninstall preserves configuration by default. Add
 `--purge` to remove the client configuration as well. It removes only the
 invoked client executable and does not remove a sibling `greggd` binary.
-Before stopping the daemon or removing startup entries it checks that the
-required paths are writable, so a permission failure leaves the running
-installation untouched.
+Before stopping the daemon or removing startup entries it probes the
+executable directory, the configuration directory when `--purge` would remove
+the config, and the owned startup entry's directory; a permission failure
+leaves the running installation untouched.
 
 ## EggPool
 

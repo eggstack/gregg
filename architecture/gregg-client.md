@@ -151,7 +151,16 @@ Frontend B ─┴─────────────────────
   daemon (replaceable) and a *newer* one (reported with upgrade guidance, and
   left running), and a generic error loses that distinction — the frontend
   then treats the peer as foreign and refuses to rotate a daemon it could
-  have replaced.
+  have replaced. Both terminal frames carry identity and are checked before
+  ownership is attributed: a `Hello` or `VersionMismatch` payload naming a
+  different `daemon_id` is `Refused` (foreign, never rotated or stopped),
+  while a `Hello` naming this config with an unexpected protocol reports
+  `VersionMismatch`. The answering candidate endpoint is retained so status
+  and cross-protocol stop reconnect to the peer that actually answered.
+  `daemon::stop` stops a positively identified owned daemon even when the
+  first handshake disagrees on protocol: it reconnects to that endpoint at the
+  daemon's protocol version, re-verifies `Hello.daemon_id`, sends
+  `Shutdown`, and requires the endpoint to release.
 - **Fan-out.** `watch`, not a queue: a frontend that cannot keep up observes a
   newer generation and skips the ones it missed, which is safe because every
   document is complete. Each document is serialized **once** and every frontend
@@ -351,6 +360,18 @@ gregg
   `PermissionDenied` or an over-long path) is reported ahead of a later
   candidate's absence, so a blocked primary socket is never misread as an absent
   daemon that authorizes a competing spawn.
+- **Status is honest about uncertainty, and the CLI exit reflects it.**
+  `daemon::status` reports compatible and owned protocol-mismatched daemons as
+  running (the latter with `version: None`, the daemon's protocol, and a
+  mismatch detail), definite absence as `running: false`, and every uncertain
+  outcome — foreign peer, handshake timeout, disconnect, permission-denied
+  connect, malformed frame — as `Err`. Only `NotFound` and
+  `ConnectionRefused` count as absence; `AttachError::is_absent` is the single
+  predicate shared with launch classification. `gregg daemon status` exits
+  zero only for a running identified daemon and returns an operational error
+  otherwise, so installers and operators can rely on the exit code. Rotation
+  and lifecycle callers consume that same fallible status, so a foreign
+  endpoint fails uninstall planning instead of being mistaken for empty.
 - **Rotation is directional.** A daemon *older* than this frontend is stopped and
   relaunched on the current binary. A daemon *newer* than this frontend is
   reported with upgrade guidance and left running — it may be serving a newer
@@ -902,7 +923,7 @@ instead of surfacing later as a `NetworkError` or an unrenderable
 | `edit` | Open config in editor |
 | `version` | Print client version |
 | `update` | Thin CLI adapter over the shared `gregg-update` mechanism (binds program identity, preserves variant structure with program-prefixed `Display`); full flow (`run_simple_update`) lives in `gregg-update` |
-| `uninstall [--dry-run] [--purge]` | Remove only the exact invoked client executable (sibling `greggd` survives; no directory recursion); config preserved by default, `--purge` removes only the resolved config file after successful Unix Cargo package removal, `--dry-run` shows Cargo plus config intent without mutation; Windows Cargo-owned installs print the zero-mutation handoff; never inits the TUI runtime |
+| `uninstall [--dry-run] [--purge]` | Remove only the exact invoked client executable (sibling `greggd` survives; no directory recursion); config preserved by default, `--purge` removes only the resolved config file after successful Unix Cargo package removal, `--dry-run` shows Cargo plus config intent without mutation; preflights the executable directory, the configuration directory when `--purge` removes it, and the owned startup artifact's directory before stopping the daemon or removing startup entries; Windows Cargo-owned installs print the zero-mutation handoff; never inits the TUI runtime |
 | `eggpool add/list/remove` | Manage the single EggPool endpoint; adding another requires `--replace` and reports a configuration conflict otherwise. `list` is read-only and is not classified as a config mutation, so it does not trigger a daemon reload |
 
 ## EggPool
