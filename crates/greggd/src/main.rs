@@ -81,21 +81,23 @@ fn run_main() -> Result<(), Box<dyn Error>> {
             greggd::service::windows::start_service_dispatcher(config_path)
         }
         #[cfg(target_os = "windows")]
-        command @ (greggd::cli::Command::Start | greggd::cli::Command::Restart) => {
-            let service = greggd::service::platform_service_manager();
-            match command {
-                greggd::cli::Command::Start => service.start().map_err(Into::into),
-                greggd::cli::Command::Restart => service.restart().map_err(Into::into),
-                _ => Err(Box::new(std::io::Error::other(
-                    "command is handled at the binary boundary",
-                )) as Box<dyn std::error::Error>),
-            }
+        greggd::cli::Command::Start => {
+            let exe = std::env::current_exe()?;
+            greggd::startup::start_daemon(&exe).map_err(Into::into)
         }
         #[cfg(target_os = "windows")]
-        command @ (greggd::cli::Command::Host { .. } | greggd::cli::Command::Port { .. }) => {
-            greggd::cli::dispatch_with_config_intent(&command, &config_path, config_was_explicit)?;
-            greggd::service::platform_service_manager()
-                .restart()
+        command @ (greggd::cli::Command::Restart
+        | greggd::cli::Command::Host { .. }
+        | greggd::cli::Command::Port { .. }) => {
+            let exe = std::env::current_exe()?;
+            if !matches!(command, greggd::cli::Command::Restart) {
+                greggd::cli::dispatch_with_config_intent(
+                    &command,
+                    &config_path,
+                    config_was_explicit,
+                )?;
+            }
+            greggd::startup::restart_daemon(&exe, &config_path, config_was_explicit)
                 .map_err(Into::into)
         }
         command => {

@@ -85,6 +85,7 @@ gregg
 
 `gregg add` requires an explicit port and accepts `host:port`, `[ipv6]:port`,
 `nickname@host:port`, or `http://host:port/`. HTTPS is not supported.
+`gregg remove` accepts a host without a port, including bracketed IPv6.
 
 ## Navigation
 
@@ -117,6 +118,10 @@ greggd restart                     Restart the daemon
 greggd update                      Update the daemon
 greggd uninstall --dry-run         Preview removal
 ```
+
+`gregg update` and `greggd update` replace the exact executable that was invoked.
+`uninstall --dry-run` previews the executable, daemon, and startup entry that
+would be removed.
 
 The client daemon starts automatically when you run `gregg`. To keep it running
 when no TUI is open, use `gregg daemon startup install`. Client startup is

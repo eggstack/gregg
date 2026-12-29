@@ -161,8 +161,8 @@ pub fn collect_with_limits(
     limits: &CollectionLimits,
 ) -> Result<Vec<DriveMetrics>, CollectError> {
     let raw = source.read_mountinfo()?;
-    let mut selected: HashMap<String, MountRecord> = HashMap::new();
-    for line in raw.lines() {
+    let mut selected: HashMap<String, (usize, MountRecord)> = HashMap::new();
+    for (index, line) in raw.lines().enumerate() {
         let Some(record) = parse_mountinfo_line(line) else {
             continue;
         };
@@ -171,15 +171,32 @@ pub fn collect_with_limits(
         }
         let key = identity(&record);
         match selected.get(&key) {
-            Some(current) if !preferred(&record, current) => {}
+            Some((_, current)) if !preferred(&record, current) => {}
             _ => {
-                selected.insert(key, record);
+                selected.insert(key, (index, record));
             }
         }
     }
 
+    // A mount point can be covered by stacked mounts from different devices;
+    // both survive identity selection, but the wire requires one drive per
+    // name. mountinfo lists lower mounts before the mount that covers them, so
+    // the highest index for a mount point is the visible (topmost) one.
+    let mut selected: Vec<(usize, String, MountRecord)> = selected
+        .into_iter()
+        .map(|(key, (index, record))| (index, key, record))
+        .collect();
+    selected.sort_by_key(|(index, _, _)| *index);
+    let mut topmost_by_mount = HashMap::new();
+    for (position, (_, _, record)) in selected.iter().enumerate() {
+        topmost_by_mount.insert(record.mount_point.clone(), position);
+    }
+
     let mut candidates = Vec::new();
-    for (key, record) in selected {
+    for (position, (_, key, record)) in selected.into_iter().enumerate() {
+        if topmost_by_mount.get(&record.mount_point) != Some(&position) {
+            continue;
+        }
         let path = Path::new(&record.mount_point);
         let Ok(stats) = source.statvfs(path) else {
             continue;
@@ -245,6 +262,30 @@ mod tests {
             ["/", "/home"]
         );
         assert_eq!(drives[0].used_bytes, 700);
+    }
+
+    #[test]
+    fn stacked_mounts_emit_only_the_topmost_mount_point() {
+        let source = MemorySource::new()
+            .with_file(
+                "/proc/self/mountinfo",
+                "42 1 0:20 / / rw - overlay overlay rw\n43 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            )
+            .with_logical_cores(1);
+        let mut source = ProcSource::for_source(Arc::new(source));
+        source.memory_source_mut().unwrap().add_statvfs(
+            "/",
+            RawStatvfs {
+                blocks: 100,
+                free_blocks: 40,
+                available_blocks: 25,
+                fragment_size: 1,
+                block_size: 1,
+            },
+        );
+        let drives = collect_with_limits(&source, &CollectionLimits::gregg_defaults()).unwrap();
+        assert_eq!(drives.len(), 1);
+        assert_eq!(drives[0].name, "/");
     }
 
     #[test]

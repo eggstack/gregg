@@ -960,37 +960,36 @@ fn execute_plan(plan: &UninstallPlan) -> Result<(), UninstallError> {
     }
     // Re-probe the endpoint immediately before deletion (TOCTOU gate): a
     // daemon that started after discovery must block deletion rather than
-    // have its executable unlinked from under it. Only a provably absent
-    // endpoint (`Unreachable`) permits deletion; any valid Gregg answer,
-    // a foreign peer (`NotGregg`), or an unreadable config fails closed.
-    if !plan.direct_stop {
-        let still_present = match crate::cli::load_config(&plan.config_path, plan.explicit_config) {
-            Ok(config) => {
-                let target = crate::cli::croncheck_target(&config);
-                !matches!(
-                    crate::cli::probe_health(target),
-                    crate::cli::HealthProbe::Unreachable
-                )
-            }
-            // Fail closed: an unreadable or removed config means the endpoint
-            // cannot be probed at all. Assuming "stopped" here would unlink
-            // the executable while a daemon may still be bound to it.
-            Err(error) => {
-                return Err(UninstallError::UncertainStop {
-                    message: format!(
-                        "cannot verify the daemon stopped: failed to load {}: {error}",
-                        plan.config_path.display()
-                    ),
-                });
-            }
-        };
-        if still_present {
+    // have its executable unlinked from under it. This also covers a direct
+    // stop, whose earlier probe could be bypassed by a relaunch race. Only a
+    // provably absent endpoint (`Unreachable`) permits deletion; any valid
+    // Gregg answer, a foreign peer (`NotGregg`), or an unreadable config
+    // fails closed.
+    let still_present = match crate::cli::load_config(&plan.config_path, plan.explicit_config) {
+        Ok(config) => {
+            let target = crate::cli::croncheck_target(&config);
+            !matches!(
+                crate::cli::probe_health(target),
+                crate::cli::HealthProbe::Unreachable
+            )
+        }
+        // Fail closed: an unreadable or removed config means the endpoint
+        // cannot be probed at all. Assuming "stopped" here would unlink
+        // the executable while a daemon may still be bound to it.
+        Err(error) => {
             return Err(UninstallError::UncertainStop {
-                message:
-                    "the daemon endpoint still answers before deletion; it may still be running"
-                        .to_string(),
+                message: format!(
+                    "cannot verify the daemon stopped: failed to load {}: {error}",
+                    plan.config_path.display()
+                ),
             });
         }
+    };
+    if still_present {
+        return Err(UninstallError::UncertainStop {
+            message: "the daemon endpoint still answers before deletion; it may still be running"
+                .to_string(),
+        });
     }
 
     #[cfg(unix)]

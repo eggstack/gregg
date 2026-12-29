@@ -433,7 +433,6 @@ fn compose(parts: &[String], width: usize) -> String {
 /// verbatim where it fits and compacted to its weekday/time form where it does
 /// not, rather than being replaced by a summary that hides the configuration.
 fn schedule_label(schedule: &str) -> String {
-    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let clean = inert(schedule);
     let fields: Vec<&str> = clean.split_whitespace().collect();
     if fields.len() != 5 {
@@ -446,7 +445,20 @@ fn schedule_label(schedule: &str) -> String {
         return clean;
     }
     let daily = dom == "*" && month == "*" && dow == "*";
-    let weekly = dom == "*" && month == "*" && dow.len() == 1 && dow.as_bytes()[0].is_ascii_digit();
+    let weekday = if dom == "*" && month == "*" {
+        match dow {
+            "0" | "7" => Some("Sun"),
+            "1" => Some("Mon"),
+            "2" => Some("Tue"),
+            "3" => Some("Wed"),
+            "4" => Some("Thu"),
+            "5" => Some("Fri"),
+            "6" => Some("Sat"),
+            _ => None,
+        }
+    } else {
+        None
+    };
     // Parsed numerically: a width spec pads integers, not `&str`, so
     // `format!("{hour:0>2}")` on the raw field would print `3` and produce
     // the visibly wrong `3:0`. Both fields must parse: an all-digit string can
@@ -460,9 +472,8 @@ fn schedule_label(schedule: &str) -> String {
     let when = format!("{hour_value:02}:{minute_value:02}");
     if daily {
         when
-    } else if weekly {
-        let index = dow.parse::<usize>().unwrap_or(0).min(6);
-        format!("weekly {} {when}", WEEKDAYS[index])
+    } else if let Some(weekday) = weekday {
+        format!("weekly {weekday} {when}")
     } else {
         clean
     }
@@ -1358,6 +1369,11 @@ mod tests {
         // Ordinary values are unaffected.
         assert_eq!(schedule_label("0 3 * * *"), "03:00");
         assert_eq!(schedule_label("5 23 * * 0"), "weekly Sun 23:05");
+        assert_eq!(schedule_label("5 23 * * 7"), "weekly Sun 23:05");
+        assert_eq!(schedule_label("5 23 * * 3"), "weekly Wed 23:05");
+        assert_eq!(schedule_label("5 23 * * 6"), "weekly Sat 23:05");
+        assert_eq!(schedule_label("5 23 * * 8"), "5 23 * * 8");
+        assert_eq!(schedule_label("5 23 * * 9"), "5 23 * * 9");
     }
 
     #[test]

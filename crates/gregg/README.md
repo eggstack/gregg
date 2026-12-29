@@ -37,6 +37,7 @@ gregg
 
 `gregg add` requires an explicit port. It accepts `host:port`, `[ipv6]:port`,
 `nickname@host:port`, and `http://host:port/`. HTTPS is not supported.
+`gregg remove` accepts a host without a port, including bracketed IPv6.
 
 ## Navigation
 

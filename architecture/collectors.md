@@ -40,7 +40,15 @@ Optional live telemetry uses the shared `gregg-host/src/rate.rs` baseline helper
 Cumulative two-direction counters are keyed by native identity and divided by
 actual monotonic elapsed time. First observations, counter decreases, zero or
 backward elapsed time, and identity disappearance/reappearance all establish a
-fresh baseline. Rates never use the nominal sampler interval.
+fresh baseline. Rates never use the nominal sampler interval. Per-device and per-interface
+rates and capacities are clamped into the wire bounds (`MAX_RATE_BYTES_PER_SEC`,
+`MAX_CAPACITY_BITS_PER_SEC`), and a zero capacity is unknown (`None`) rather
+than a measured zero.
+
+Identity fields are never empty: Linux treats empty or whitespace-only
+`/proc/sys/kernel/*` and architecture content as absent and falls back to the
+documented defaults (`Linux`, `unknown`), and macOS substitutes non-empty
+fallbacks for empty native hostname, OS, kernel, and architecture fields.
 
 ### CollectError taxonomy
 
@@ -76,7 +84,7 @@ files under `crates/greggd/src/collector/test_fixtures/` for the facade freeze
 suite; 39 tests in `greggd` facade `linux/tests.rs`, 12 in `gregg-host`
 `linux/tests.rs`, plus source/drive helpers):
 - Validate candidates (non-empty identity/name, name ≤512 bytes, positive total, `free ≤ total`, `available ≤ total`)
-- Deduplicate by identity (`sort_by(identity,name)` → `dedup_by(identity)`, keeping the smallest name)
+- Deduplicate by identity (`sort_by(identity,name)` → `dedup_by(identity)`, keeping the smallest name), then deduplicate trimmed names at the shared boundary; Linux mount selection keeps the topmost mount when stacked mounts share a mount point
 
 Capacity candidates retain total filesystem free space and caller-available
 space separately. Linux and macOS use `f_bfree`/`f_bavail`; Windows retains

@@ -302,6 +302,17 @@ impl Connection {
         self.buffer.len()
     }
 
+    /// Whether no outbound frame bytes remain to be written.
+    ///
+    /// Callers that must not overwrite a queued request only enqueue another
+    /// request once this is true: a frame in flight cannot carry a second frame
+    /// appended behind it, and the single queued slot is latest-state storage
+    /// for documents rather than an ordered request queue.
+    #[must_use]
+    pub fn outbound_clear(&self) -> bool {
+        self.inflight.is_empty() && self.queued.is_none()
+    }
+
     /// Take the read buffer, leaving it empty.
     #[must_use]
     pub fn take_buffer(&mut self) -> Vec<u8> {
@@ -613,9 +624,23 @@ fn restore_read_blocking(
 
 // ===== Unix =====
 
+/// Whether a Unix connect failure means "nothing is serving this candidate".
+///
+/// Only a missing socket or an unlistening one is plain absence. Everything
+/// else (permission denied, a path that is not a socket, descriptor exhaustion)
+/// is a live failure the operator must see rather than a silent fallback to an
+/// absent second candidate.
+#[cfg(unix)]
+fn connect_error_is_absence(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
 #[cfg(unix)]
 mod imp {
-    use super::{Connection, Stream, TransportError};
+    use super::{connect_error_is_absence, Connection, Stream, TransportError};
     use crate::clientd::ipc::BoundEndpoint;
     use std::io;
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -750,8 +775,14 @@ mod imp {
     }
 
     /// Connect to the first candidate that answers.
+    ///
+    /// A non-absence failure on an earlier candidate (for example permission
+    /// denied on the primary) is reported instead of being masked by a later
+    /// candidate's ordinary absence, because that failure would classify the
+    /// daemon as foreign rather than authorize a competing spawn.
     pub fn connect(candidates: &[PathBuf]) -> Result<Connection, TransportError> {
-        let mut last: Option<TransportError> = None;
+        let mut primary_failure: Option<TransportError> = None;
+        let mut absence: Option<TransportError> = None;
         for path in candidates {
             match UnixStream::connect(path) {
                 Ok(stream) => {
@@ -761,11 +792,15 @@ mod imp {
                     return Ok(connection);
                 }
                 Err(error) => {
-                    last = Some(TransportError::Io(error));
+                    if connect_error_is_absence(&error) {
+                        absence = Some(TransportError::Io(error));
+                    } else if primary_failure.is_none() {
+                        primary_failure = Some(TransportError::Io(error));
+                    }
                 }
             }
         }
-        Err(last.unwrap_or_else(|| {
+        Err(primary_failure.or(absence).unwrap_or_else(|| {
             TransportError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no client-daemon socket location exists for this config",
@@ -1678,6 +1713,44 @@ mod tests {
         let missing = candidates[0].with_extension("absent");
         let error = connect(&[missing]).expect_err("must refuse");
         assert!(matches!(error, TransportError::Io(_)), "got {error}");
+    }
+
+    #[test]
+    fn only_missing_or_unlistening_sockets_are_absence() {
+        use std::io;
+        assert!(super::connect_error_is_absence(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(super::connect_error_is_absence(&io::Error::from(
+            io::ErrorKind::ConnectionRefused
+        )));
+        assert!(!super::connect_error_is_absence(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!super::connect_error_is_absence(&io::Error::from(
+            io::ErrorKind::Other
+        )));
+    }
+
+    #[test]
+    fn a_primary_connect_failure_is_not_masked_by_a_later_absent_candidate() {
+        // A path with an over-long component fails with ENAMETOOLONG, which is
+        // a non-absence failure on the primary candidate.
+        let long = PathBuf::from(format!("/tmp/{}/sock", "x".repeat(300)));
+        let dir = std::env::temp_dir().join(format!("gregg-ipc-mask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("absent.sock");
+        let error = connect(&[long, missing]).expect_err("nothing is listening");
+        let TransportError::Io(io) = error else {
+            panic!("expected an IO error, got {error}");
+        };
+        assert_ne!(
+            io.kind(),
+            std::io::ErrorKind::NotFound,
+            "the primary non-absence failure must not be replaced by the fallback's absence: {io}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

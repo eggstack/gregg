@@ -126,7 +126,11 @@ pub fn run_update_lifecycle(
     store: &crate::config::ConfigStore,
 ) -> Result<UpdateReport, UpdateError> {
     let identity = crate::clientd::ClientDaemonIdentity::for_path(store.path());
-    let version = crate::clientd::protocol::PROTOCOL_VERSION_STR;
+    // Capture the executable before replacement: on some platforms
+    // `current_exe` keeps resolving to the old running image after
+    // `self-replace`, so the relaunch must use the exact path captured here.
+    let executable = std::env::current_exe()
+        .map_err(|error| UpdateError::Io(format!("could not locate this executable: {error}")))?;
 
     let was_running = runtime()?
         .block_on(crate::clientd::daemon::status(&identity))
@@ -152,13 +156,12 @@ pub fn run_update_lifecycle(
 
     let id = identity.id().to_owned();
     // This process is the *old* binary and the executable it just replaced is
-    // the new one, so the relaunch must go through the exact new path rather
-    // than through `current_exe`, which still resolves to the running image on
-    // some platforms.
-    let relaunch = runtime()?.block_on(async {
-        crate::clientd::daemon::stop(&identity, version).await?;
-        crate::clientd::launch::restart(store).await
-    });
+    // the new one, so the relaunch goes through the exact path captured before
+    // replacement, with the stop/relaunch decision made under the launch lock.
+    let relaunch = runtime()?.block_on(crate::clientd::launch::restart_with_executable(
+        store,
+        &executable,
+    ));
 
     Ok(UpdateReport {
         outcome,

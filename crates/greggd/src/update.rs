@@ -302,6 +302,36 @@ fn restart_after_update(
     }
 }
 
+fn rerun_restart_command(exe: &Path, config_path: &Path, explicit: bool) -> String {
+    #[cfg(not(windows))]
+    {
+        let exe = gregg_update::stage::unix_shell_quote(exe);
+        if explicit {
+            format!(
+                "{exe} restart --config {}",
+                gregg_update::stage::unix_shell_quote(config_path)
+            )
+        } else {
+            format!("{exe} restart")
+        }
+    }
+    #[cfg(windows)]
+    {
+        if explicit {
+            format!(
+                "run from an Administrator terminal/PowerShell: \"{}\" restart --config \"{}\"",
+                exe.display(),
+                config_path.display()
+            )
+        } else {
+            format!(
+                "run from an Administrator terminal/PowerShell: \"{}\" restart",
+                exe.display()
+            )
+        }
+    }
+}
+
 // ── Main entry ──────────────────────────────────────────────────────────────
 
 /// Run the full `greggd update` flow synchronously.
@@ -395,7 +425,10 @@ pub fn run_update(config_path: &Path, explicit: bool) -> Result<UpdateOutcome, U
             eprintln!(
                 "Updated {PROGRAM} {current} -> {new_version} on disk but restart failed: {msg}"
             );
-            eprintln!("Rerun: {} restart", original_exe.display());
+            eprintln!(
+                "Rerun: {}",
+                rerun_restart_command(&original_exe, config_path, explicit)
+            );
             if matches!(lifecycle, UpdateLifecycle::ManagedRunning) {
                 #[cfg(all(unix, target_os = "linux"))]
                 eprintln!("Or: sudo systemctl restart greggd");
@@ -648,13 +681,50 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
-    fn restart_decision_for_stopped_service_is_no_restart() {
-        // Pure helper: installed but stopped should not restart.
-        let state = crate::startup::StartupState::SystemdInstalledStopped;
-        // The actual restart function would not be called directly in unit test to avoid systemctl.
-        // We just assert the enum distinction is correct.
-        assert_ne!(state, crate::startup::StartupState::SystemdActive);
+    fn rerun_hint_quotes_executable_and_explicit_config() {
+        let exe = Path::new("/opt/My Tools/it's greggd");
+        let cfg = Path::new("/opt/My Tools/it's greggd.toml");
+        assert_eq!(
+            rerun_restart_command(exe, cfg, false),
+            r"'/opt/My Tools/it'\''s greggd' restart"
+        );
+        assert_eq!(
+            rerun_restart_command(exe, cfg, true),
+            r"'/opt/My Tools/it'\''s greggd' restart --config '/opt/My Tools/it'\''s greggd.toml'"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rerun_hint_names_administrator_and_quotes_windows_paths() {
+        let exe = Path::new(r"C:\Program Files\greggd.exe");
+        let cfg = Path::new(r"C:\Program Data\greggd.toml");
+        assert_eq!(
+            rerun_restart_command(exe, cfg, false),
+            r#"run from an Administrator terminal/PowerShell: "C:\Program Files\greggd.exe" restart"#
+        );
+        assert_eq!(
+            rerun_restart_command(exe, cfg, true),
+            r#"run from an Administrator terminal/PowerShell: "C:\Program Files\greggd.exe" restart --config "C:\Program Data\greggd.toml""#
+        );
+    }
+
+    #[test]
+    fn stopped_lifecycles_do_not_restart_or_mutate_the_host() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let config = selected();
+        for lifecycle in [
+            UpdateLifecycle::ManagedStopped,
+            UpdateLifecycle::Stopped,
+            UpdateLifecycle::ForeignPreserved,
+        ] {
+            assert!(
+                restart_after_update(lifecycle, exe, &config, false).is_ok(),
+                "{lifecycle} must complete without manager mutation"
+            );
+        }
     }
 
     #[test]

@@ -29,7 +29,7 @@ renders a Ratatui-based terminal UI.
 | `clientd/frontend` | `src/clientd/frontend.rs` | The TUI's side: dial, handshake, request sender (`ControlSink`), and the single socket-owning frame reader |
 | `clientd/launch` | `src/clientd/launch.rs` | Lazy activation, the config-specific launch lock, endpoint classification, version rotation, `restart` |
 | `clientd/startup` | `src/clientd/startup.rs` | User-scoped startup render/parse/ownership plus the thin install/uninstall execution |
-| `startup_support` | `src/startup_support.rs` | The only place a startup manager is executed: a fixed allowlist, no shell, bounded wait |
+| `startup_support` | `src/startup_support.rs` | The only place a startup manager is executed: a fixed allowlist, no shell, bounded wait and bounded post-exit pipe settle (a writer left open by a descendant cannot hang the caller) |
 | `cli` | `src/cli.rs` | Clap CLI: `add`, `list`, `remove`, `refresh`, `edit`, `version`, `update` (thin adapter over `gregg-update`), `uninstall` (exact-exe removal, dry-run/purge), `eggpool` |
 | `update` | `src/update.rs` | Thin `run_simple_update` adapter binding the client identity |
 | `uninstall` | `src/uninstall.rs` | Exact-exe client removal plan/execution (`purge_empty_dir_for` only the standard parent) |
@@ -99,7 +99,7 @@ The main event loop in `main.rs` uses `tokio::select!` biased in this source
 order:
 
 1. Shutdown (`CancellationToken`)
-2. **User input events** from crossterm → translate to actions → apply to presentation state, and forward anything that crosses the process boundary to the daemon (input before frames so a flood of state documents cannot starve `Quit`)
+2. **User input events** from crossterm → translate to actions → apply to presentation state, and forward anything that crosses the process boundary to the daemon (input before frames so a flood of state documents cannot starve `Quit`). Crossterm `Release` key events are ignored so platforms that report release do not fire every action twice. The event stream is created before raw-terminal initialization, so an input-init failure cannot leave the terminal raw without its restore path.
 3. **Daemon frames** → `FrontendFrame::Snapshot` is adopted into the render model; `Hello` and `ControlAck` are not render-visible; `ShuttingDown`, `VersionMismatch`, and `ProtocolError` exit with the daemon's own reason
 4. **Highlight deadline** (`tokio::time::Sleep` arm, parked far-future while dormant) — when armed, the loop dispatches `Action::ClearSelectionHighlight` and re-renders so the reverse-video styling disappears even when no other event fires
 
@@ -159,7 +159,11 @@ Frontend B ─┴─────────────────────
   windows — the same discipline `greggd` uses for its scheduler cell. Control
   acknowledgements are the one non-latest-state message and ride a small
   per-connection channel, so one frontend's request cannot displace another's
-  state.
+  state. A frontend serializes its own requests against the connection's single
+  queued slot: `FrameStream` flushes queued outbound bytes on every iteration,
+  pulls a request only when the outbound buffer is clear, and writes it before
+  pulling the next, so a backpressured request cannot be overwritten. Documents
+  on the daemon side still coalesce to the newest state.
 - **`Hello` is always the first frame.** A frontend identifies its daemon by the
   first frame it receives, so a document may never be written before the
   handshake is answered — doing so makes a healthy daemon indistinguishable
@@ -318,15 +322,18 @@ gregg
   └─ launch
        ├─ acquire the config-specific launch lock   (spawn_blocking)
        ├─ re-probe *and re-classify* under the lock
-       ├─ rotate (stop + wait gone), *or* detached spawn
-       └─ bounded readiness wait, then attach
+       ├─ rotate an older owned daemon (stop + wait gone), then spawn
+       └─ bounded readiness wait under the lock, then attach
 ```
 
 - **The lock is an advisory OS lock**, held only across
   probe/rotate/spawn/readiness and never for the daemon's lifetime. Its file is
   never unlinked and is never read as a signal, so a crashed launcher cannot
   leave behind something that makes the next launch believe a daemon is
-  starting. There is no PID file and no registry.
+  starting. There is no PID file and no registry. On Unix the lock sits beside
+  the endpoint; on Windows the endpoint is a `\\.\pipe\` name rather than a
+  filesystem path, so the lock is a per-user temporary file carrying the config
+  identity.
 - **The lock wait runs on `spawn_blocking`.** It is a blocking sleep loop, and
   the TUI runs on a current-thread runtime, so waiting inline would starve the
   tasks that make the winner's daemon reach readiness.
@@ -339,7 +346,11 @@ gregg
   a second launcher tear down the current daemon the winner had just installed,
   because it was still acting on a stale `Replaceable`. So `probe` never stops a
   daemon; `rotate` runs only after the lock is held and the classification has
-  been redone.
+  been redone. Only `NotFound` and `ConnectionRefused` are plain absence on
+  Unix; a non-absence failure on an earlier candidate (for example
+  `PermissionDenied` or an over-long path) is reported ahead of a later
+  candidate's absence, so a blocked primary socket is never misread as an absent
+  daemon that authorizes a competing spawn.
 - **Rotation is directional.** A daemon *older* than this frontend is stopped and
   relaunched on the current binary. A daemon *newer* than this frontend is
   reported with upgrade guidance and left running — it may be serving a newer
@@ -348,19 +359,32 @@ gregg
   the endpoint asks the transport, never the filesystem: a Windows named pipe is
   never a path that exists, so a path-existence check reports the endpoint as
   already free and the replacement races a daemon that is still unwinding.
+  After a successful rotation the launcher spawns a fresh daemon and confirms
+  readiness **under the same lock**; attaching to the endpoint it just stopped
+  would fail, and releasing the lock before the spawn would let a second launcher
+  race the replacement.
 - **User-scoped startup only.** A `systemctl --user` unit, a
   `~/Library/LaunchAgents` agent, a current-user Startup-folder entry, or a
   managed user crontab watchdog. Never a system unit, never `LocalService` SCM,
   never `sudo`; all manager execution goes through one allowlist with no shell
   and a bounded wait. A root install registers nothing, because there is no
-  honest way to choose which human a shared binary should watch for.
+  honest way to choose which human a shared binary should watch for. The
+  generated systemd user unit places `Restart=always`/`RestartSec=5` inside
+  `[Service]` (never `[Unit]`) and quotes `%`/`$` as `%%`/`$$` in `ExecStart`
+  so systemd does not expand them; the `ExecStart` ownership parser decodes
+  both.
 - **Ownership is proven by parsing what would be written**, then re-read after
   writing as a self-check. `Unknown` (unreadable) is treated exactly like
   `Foreign`: "I could not read it" is not a licence to delete it. Ownership is
-  also *bounded*: removing a managed crontab block consumes the marker and the
-  one command line it announced, because that is all the block contains. Scanning
-  forward to a blank line instead would eat whatever the operator appended after
-  it with `crontab -e` — silent, unrecoverable loss of a job Gregg never owned.
+  also *bounded*: a marker owns only the one command line it announced, and only
+  when that line still has the managed `@reboot … daemon run` shape; an edited
+  or orphaned marker does not swallow the operator's next job. Marker identity
+  is matched exactly, so a different config whose identity is a prefix of ours
+  is not mistaken for this block. An unmarked line is owned only when it is
+  exactly one of the command forms this target renders, and uninstall removes
+  that exact unmarked line too. Scanning forward to a blank line instead would
+  eat whatever the operator appended after it with `crontab -e` — silent,
+  unrecoverable loss of a job Gregg never owned.
   A crontab is also **never rewritten from an unverified read**: `crontab -`
   replaces the whole table, so a manager failure must not be mistaken for "you
   have no jobs". A timeout, a spawn failure, or output that is not valid UTF-8
@@ -373,13 +397,16 @@ gregg
   land in full is an error rather than a silent success: a manager that exits
   successfully without reading its input has installed nothing.
 - **Update is prepare-then-quiesce.** The daemon is identified first, the
-  candidate is fully prepared and verified, and only then is the daemon stopped,
-  the executable replaced, and the daemon relaunched. A failed relaunch is
-  reported as partial success with the retry command — including a relaunch that
-  started but never became ready, because readiness is the result of a restart.
+  candidate is fully prepared and verified, the invoked executable path is
+  captured before replacement, and only then is the daemon stopped, the
+  executable replaced, and the daemon relaunched *by that exact new path* under
+  the launch lock. A failed relaunch is reported as partial success with the
+  retry command — including a relaunch that started but never became ready,
+  because readiness is the result of a restart.
 - **Uninstall is ownership-first.** `--dry-run` names the startup entry and the
-  running daemon; execution stops only an identified owned daemon, removes only
-  a provably owned entry, and blocks the executable deletion when it cannot
+  running daemon; execution checks write permissions before stopping the daemon
+  or removing any startup entry, stops only an identified owned daemon, removes
+  only a provably owned entry, and blocks the executable deletion when it cannot
   confidently stop a running daemon. There is still no idle shutdown: losing the
   last TUI is not a reason to stop.
 
@@ -466,10 +493,13 @@ its poll task for an immediate poll through the bounded scheduler command
 channel. That ask is a `try_send` and never a blocking send. The engine is the
 single task that owns the fleet, applies cron and EggPool results, and writes
 every frontend's document, so parking it would freeze every attached TUI for the
-rest of the generation and leave a `Shutdown` request unread. A refused ask
-costs only the early poll, which the fixed cadence provides anyway. Failed
-config loads retain the last-known-good fleet, publish a reload diagnostic, and
-still ask for a poll.
+rest of the generation and leave a `Shutdown` request unread. A refused
+`Refresh` costs only the early poll, which the fixed cadence provides anyway,
+but endpoint replacement is durable state: a refused `ReplaceEndpoints` is
+retained once (newest supersedes older) and retried on every engine turn until
+the bounded channel accepts it or the scheduler task ends. Failed config loads
+retain the last-known-good fleet, publish a reload diagnostic, and still ask for
+a poll.
 
 A reload may also add, remove, or repoint the `[eggpool]` entry, so the worker
 is wired from the *current* config rather than from the startup config. Removing
@@ -606,7 +636,8 @@ reappear when the operator comes back.
 ### Terminal lifecycle
 
 - `terminal.rs` — raw mode, alternate screen, cursor hiding, panic hook
-- `input.rs` — dedicated thread reading crossterm events, bounded channel
+- `input.rs` — dedicated thread reading crossterm events, bounded channel; only Press/Repeat actuations become actions
+- The event stream is initialized before raw mode is entered
 - Restore on normal quit, error, signal, and panic paths
 
 ### Key bindings (Vim-style)
@@ -678,7 +709,8 @@ by exactly four spaces. The disk aggregate suffix is rendered as
 percentage calculation; explicit caller-available capacity remains
 preserved by the normalized model and is surfaced only through the
 expanded drive detail rows. Unavailable metrics render `—` rather than
-fabricating a `0.0%`. Plan 086 threads the fleet `MetricFleetLayout`
+fabricating a `0.0%`, and any non-finite percentage input (`NaN` or infinity)
+renders the same unavailable marker. Plan 086 threads the fleet `MetricFleetLayout`
 through `resolve_system_suffixes` (via the shared `metric_prefix_width`
 helper) so mixed `SWP`/`COMMIT` fleets budget and render suffixes
 against the same structural prefix width.
@@ -772,7 +804,9 @@ memoized row. The stable failure category is **not** condensed away: an offline
 status row appends the same ` (refused)` / ` (http) HTTP 503` suffix the normal
 view renders, inside the same width budget, because the compact view is the
 same operator surface and must not drop the only statement of *why* a system is
-offline. A pending row has no poll result and so never carries a reason.
+offline. A pending row has no poll result and so never carries a reason. The
+composed status suffix is truncated to the row width before the name budget is
+computed, so the row never overflows and the offline-kind prefix stays visible.
 
 Condensed tiers add `NET` between `DISK` and `LOAD` where the tier fits:
 Wide includes `NET` and `IOWAIT`, Medium includes `NET` and `LOAD`, Narrow
@@ -815,6 +849,10 @@ Platform defaults:
 - macOS: `~/Library/Application Support/gregg/gregg.toml`
 - Windows: `%APPDATA%\gregg\gregg.toml`
 
+A relative explicit `--config` path is absolutized before the config store,
+client-daemon identity, and startup target are constructed, so changing the
+process working directory cannot select a different daemon or artifact.
+
 ### Cross-process locking
 
 - Unix: `flock(2)` advisory lock on `<config>.lock`
@@ -825,8 +863,9 @@ Only contention is retried. The Unix path inspects `errno` and accepts
 `EWOULDBLOCK`/`EAGAIN` as "someone else holds the lock"; anything else
 (`EBADF`, `EINVAL`, `ENOLCK`, `ENOTSUP`) is surfaced immediately as
 `ConfigError::Io` instead of being misreported as a 5-second
-`LockTimeout`. The Windows branch makes the same distinction between
-`LOCK_VIOLATION`/`ERROR_IO_INCOMPLETE` and other errors.
+`LockTimeout`. The Windows branch reads `GetLastError` and retries only
+`ERROR_LOCK_VIOLATION` (`0x21`) and `ERROR_IO_INCOMPLETE` (`0x3E4`), surfacing
+every other failure as `ConfigError::Io` with the raw OS error.
 
 Every persistence path — `mutate`, `mutate_with_result`, `edit_transaction`,
 and the public `ConfigStore::write` — takes the same in-process mutex and
@@ -864,7 +903,7 @@ instead of surfacing later as a `NetworkError` or an unrenderable
 | `version` | Print client version |
 | `update` | Thin CLI adapter over the shared `gregg-update` mechanism (binds program identity, preserves variant structure with program-prefixed `Display`); full flow (`run_simple_update`) lives in `gregg-update` |
 | `uninstall [--dry-run] [--purge]` | Remove only the exact invoked client executable (sibling `greggd` survives; no directory recursion); config preserved by default, `--purge` removes only the resolved config file after successful Unix Cargo package removal, `--dry-run` shows Cargo plus config intent without mutation; Windows Cargo-owned installs print the zero-mutation handoff; never inits the TUI runtime |
-| `eggpool add/list/remove` | Manage the single EggPool endpoint; adding another requires `--replace` and reports a configuration conflict otherwise |
+| `eggpool add/list/remove` | Manage the single EggPool endpoint; adding another requires `--replace` and reports a configuration conflict otherwise. `list` is read-only and is not classified as a config mutation, so it does not trigger a daemon reload |
 
 ## EggPool
 
@@ -1234,7 +1273,9 @@ and retires on disconnect.
 
 **The intent governs transmission and never fetching.** This is the load-bearing
 distinction: the daemon polls with no TUI attached, so opening the pane in ten
-windows costs the fleet exactly what zero windows cost.
+windows costs the fleet exactly what zero windows cost. A cron intent the
+control channel refused is re-offered when a document arrives, matching the
+EggPool retry drain, so a transient refusal cannot strand the pane.
 
 ### Capability is not reachability
 
@@ -1330,7 +1371,9 @@ The renderer enforces truthfulness rules that are easy to get wrong:
   fabricated `0ms`;
 - **the schedule column is compacted only when it fits.** `schedule_label` renders
   `03:00` for `0 3 * * *` and `weekly Wed 02:30` for `30 2 * * 3`, and keeps the
-  operator's own text verbatim everywhere else. "Compacted in shape" is not
+  operator's own text verbatim everywhere else. Weekday `0` and `7` both map to
+  `Sun`, `1..=6` map to `Mon..=Sat`, and any other single digit stays verbatim
+  rather than being silently folded to a weekday. "Compacted in shape" is not
   permission to rewrite: an all-digit field can still overflow `u32`, and
   defaulting it to `0` rendered `99999999999999999999` as a confident `00:00` —
   a fabricated midnight on a pane whose whole purpose is to say when a job runs. A

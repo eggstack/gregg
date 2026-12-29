@@ -11,6 +11,15 @@ use crate::macos::normalize::clip_identifier;
 /// on a valid UTF-8 boundary.
 const MAX_IDENTITY_LEN: usize = 128;
 
+fn identity_field(value: &str, fallback: &str) -> String {
+    let clipped = clip_identifier(value, MAX_IDENTITY_LEN);
+    if clipped.is_empty() {
+        fallback.to_string()
+    } else {
+        clipped
+    }
+}
+
 /// Collect identity from a [`MacNativeQueries`] source.
 ///
 /// `display_name`, when provided, overrides the user-facing `name` field.
@@ -20,19 +29,20 @@ pub fn collect_identity(
 ) -> Result<HostIdentity, CollectError> {
     let raw = source.identity()?;
 
-    let name = match display_name {
-        Some(value) => clip_identifier(value, MAX_IDENTITY_LEN),
-        None => clip_identifier(&raw.hostname, MAX_IDENTITY_LEN),
-    };
+    let hostname = identity_field(&raw.hostname, "unknown");
+    let name = display_name
+        .map(|value| clip_identifier(value, MAX_IDENTITY_LEN))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| hostname.clone());
 
     Ok(HostIdentity {
         name,
-        hostname: clip_identifier(&raw.hostname, MAX_IDENTITY_LEN),
-        os_name: clip_identifier(&raw.os_name, MAX_IDENTITY_LEN),
-        os_version: clip_identifier(&raw.os_version, MAX_IDENTITY_LEN),
-        kernel_name: clip_identifier(&raw.kernel_name, MAX_IDENTITY_LEN),
-        kernel_release: clip_identifier(&raw.kernel_release, MAX_IDENTITY_LEN),
-        architecture: clip_identifier(&raw.architecture, MAX_IDENTITY_LEN),
+        hostname,
+        os_name: identity_field(&raw.os_name, "macos"),
+        os_version: identity_field(&raw.os_version, "unknown"),
+        kernel_name: identity_field(&raw.kernel_name, "Darwin"),
+        kernel_release: identity_field(&raw.kernel_release, "unknown"),
+        architecture: identity_field(&raw.architecture, "unknown"),
     })
 }
 
@@ -64,6 +74,25 @@ mod tests {
         let mock = MockNativeQueries::success();
         let identity = collect_identity(&mock, None).expect("identity");
         assert_eq!(identity.name, identity.hostname);
+    }
+
+    #[test]
+    fn empty_native_fields_use_non_empty_fallbacks() {
+        let mut mock = MockNativeQueries::success();
+        mock.identity.hostname = "  ".to_string();
+        mock.identity.os_name = String::new();
+        mock.identity.os_version = "\t".to_string();
+        mock.identity.kernel_name = String::new();
+        mock.identity.kernel_release = String::new();
+        mock.identity.architecture = "   ".to_string();
+        let identity = collect_identity(&mock, Some(" ")).expect("identity");
+        assert_eq!(identity.name, "unknown");
+        assert_eq!(identity.hostname, "unknown");
+        assert_eq!(identity.os_name, "macos");
+        assert_eq!(identity.os_version, "unknown");
+        assert_eq!(identity.kernel_name, "Darwin");
+        assert_eq!(identity.kernel_release, "unknown");
+        assert_eq!(identity.architecture, "unknown");
     }
 
     #[test]

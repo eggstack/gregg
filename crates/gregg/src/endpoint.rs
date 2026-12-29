@@ -350,6 +350,19 @@ impl EndpointSpec {
     /// Returns [`EndpointError`] if the input is malformed.
     pub fn parse_host_only(input: &str) -> Result<Self, EndpointError> {
         let trimmed = input.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            if inner.parse::<IpAddr>().is_ok() || is_ipv6_with_zone_id(inner) {
+                return Ok(Self {
+                    host: normalize_host(inner)?,
+                    port: DEFAULT_PORT,
+                    port_was_explicit: false,
+                    name: None,
+                });
+            }
+        }
         if trimmed.parse::<IpAddr>().is_ok() || is_ipv6_with_zone_id(trimmed) {
             return Ok(Self {
                 host: normalize_host(trimmed)?,
@@ -692,6 +705,18 @@ mod tests {
         assert_eq!(spec.port, DEFAULT_PORT);
         assert!(!spec.port_was_explicit);
         assert!(spec.name.is_none());
+    }
+
+    #[test]
+    fn host_only_accepts_bracketed_ipv6_forms() {
+        let loopback = EndpointSpec::parse_host_only("[::1]").unwrap();
+        assert_eq!(loopback.host, "::1");
+        assert_eq!(loopback.port, DEFAULT_PORT);
+        assert!(!loopback.port_was_explicit);
+
+        let zoned = EndpointSpec::parse_host_only("[fe80::1%25eth0]").unwrap();
+        assert_eq!(zoned.host, "fe80::1%25eth0");
+        assert_eq!(zoned.port, DEFAULT_PORT);
     }
 
     #[test]

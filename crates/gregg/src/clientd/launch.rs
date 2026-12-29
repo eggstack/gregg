@@ -43,8 +43,18 @@ const ROTATE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// configs can never contend and two configs can never share a daemon.
 #[must_use]
 pub fn launch_lock_path(identity: &ClientDaemonIdentity) -> PathBuf {
-    let primary = identity.candidates().first().cloned().unwrap_or_default();
-    primary.with_extension("launch.lock")
+    #[cfg(windows)]
+    {
+        // The endpoint candidates are named-pipe names under `\\.\pipe\`,
+        // which is not a filesystem path a lock file can live in. Use the
+        // per-user temp directory with the config identity in the file name.
+        std::env::temp_dir().join(format!("gregg-client-{}.launch.lock", identity.id()))
+    }
+    #[cfg(not(windows))]
+    {
+        let primary = identity.candidates().first().cloned().unwrap_or_default();
+        primary.with_extension("launch.lock")
+    }
 }
 
 /// Why a client daemon could not be ensured.
@@ -120,8 +130,11 @@ pub async fn ensure_running(store: &ConfigStore) -> Result<Attachment, EnsureErr
     // for the lock, and re-probing alone would classify that as "still absent"
     // and spawn over it — which is exactly the outcome the classification above
     // exists to prevent.
-    let attachment = match probe(&identity, version).await? {
-        Probe::Ready(attachment) => *attachment,
+    match probe(&identity, version).await? {
+        Probe::Ready(attachment) => {
+            drop(lock);
+            return Ok(*attachment);
+        }
         // The destructive branch lives here, under the lock, on a
         // classification this process just made. Rotating on the stale
         // classification from the unlocked probe above would let a launcher
@@ -129,22 +142,17 @@ pub async fn ensure_running(store: &ConfigStore) -> Result<Attachment, EnsureErr
         // already installed.
         Probe::Replaceable => {
             rotate(&identity, version).await?;
-            daemon::attach(&identity, version)
-                .await
-                .map_err(EnsureError::Transport)?
         }
-        Probe::Absent => {
-            spawn_daemon(store.path())?;
-            let ready = wait_ready(&identity, version, READY_TIMEOUT).await;
-            // The lock is released before attaching so a slow client never
-            // blocks another launch; readiness has already been established at
-            // this point.
-            drop(lock);
-            return ready;
-        }
-    };
+        Probe::Absent => {}
+    }
+    // Both remaining outcomes need a fresh daemon: an absent endpoint and an
+    // older owned daemon that was just stopped. Spawn and confirm readiness
+    // while the lock is still held, then release it before handing back the
+    // attachment so a slow consumer never blocks another launch.
+    spawn_daemon(store.path())?;
+    let ready = wait_ready(&identity, version, READY_TIMEOUT).await;
     drop(lock);
-    Ok(attachment)
+    ready
 }
 
 /// What one attach attempt resolved to, with no side effects.
@@ -362,11 +370,20 @@ async fn wait_ready(
 /// The exact executable is used rather than a name from `PATH`, so a stale or
 /// shadowing `gregg` earlier in the path can never become the daemon this
 /// frontend then attaches to.
-fn spawn_daemon(config_path: &std::path::Path) -> Result<(), EnsureError> {
-    let executable = std::env::current_exe().map_err(|error| {
-        EnsureError::Spawn(format!("could not locate this executable: {error}"))
-    })?;
+fn current_executable() -> Result<PathBuf, EnsureError> {
+    std::env::current_exe()
+        .map_err(|error| EnsureError::Spawn(format!("could not locate this executable: {error}")))
+}
 
+fn spawn_daemon(config_path: &std::path::Path) -> Result<(), EnsureError> {
+    let executable = current_executable()?;
+    spawn_daemon_at(&executable, config_path)
+}
+
+fn spawn_daemon_at(
+    executable: &std::path::Path,
+    config_path: &std::path::Path,
+) -> Result<(), EnsureError> {
     let mut command = std::process::Command::new(executable);
     command
         .arg("--config")
@@ -411,6 +428,21 @@ fn spawn_daemon(config_path: &std::path::Path) -> Result<(), EnsureError> {
 /// simply started, which is the useful half of the behavior for a manager that
 /// wants to guarantee liveness.
 pub async fn restart(store: &ConfigStore) -> Result<(), EnsureError> {
+    let executable = current_executable()?;
+    restart_with_executable(store, &executable).await
+}
+
+/// Restart the client daemon using an exact executable path.
+///
+/// Used by `gregg update`: this process is the old image and the binary on
+/// disk is the new one, so relaunching through `current_exe` can start the old
+/// image again on platforms where it still resolves to the running file.
+/// Stopping an existing daemon and starting the replacement both happen under
+/// the launch lock.
+pub async fn restart_with_executable(
+    store: &ConfigStore,
+    executable: &std::path::Path,
+) -> Result<(), EnsureError> {
     let identity = ClientDaemonIdentity::for_path(store.path());
     let version = env!("CARGO_PKG_VERSION");
 
@@ -438,7 +470,8 @@ pub async fn restart(store: &ConfigStore) -> Result<(), EnsureError> {
     // not a reason to skip the spawn either: `bind` refuses an endpoint it
     // cannot claim, so the collision surfaces as a real error instead of as a
     // silent success.
-    let ready = spawn_and_confirm(store.path(), &identity, version, READY_TIMEOUT).await;
+    let ready =
+        spawn_and_confirm_at(executable, store.path(), &identity, version, READY_TIMEOUT).await;
     drop(lock);
     ready
 }
@@ -449,18 +482,28 @@ pub async fn restart(store: &ConfigStore) -> Result<(), EnsureError> {
 /// is a failed launch, and the caller must be able to tell that apart from a
 /// successful one. `ready_timeout` is a parameter so the wait can be exercised
 /// without spending the production budget.
+#[cfg(test)]
 async fn spawn_and_confirm(
     config_path: &std::path::Path,
     identity: &ClientDaemonIdentity,
     version: &str,
     ready_timeout: Duration,
 ) -> Result<(), EnsureError> {
-    match spawn_daemon(config_path) {
-        Ok(()) => wait_ready(identity, version, ready_timeout)
-            .await
-            .map(|_| ()),
-        Err(error) => Err(error),
-    }
+    let executable = current_executable()?;
+    spawn_and_confirm_at(&executable, config_path, identity, version, ready_timeout).await
+}
+
+async fn spawn_and_confirm_at(
+    executable: &std::path::Path,
+    config_path: &std::path::Path,
+    identity: &ClientDaemonIdentity,
+    version: &str,
+    ready_timeout: Duration,
+) -> Result<(), EnsureError> {
+    spawn_daemon_at(executable, config_path)?;
+    wait_ready(identity, version, ready_timeout)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(all(test, unix))]
@@ -525,6 +568,24 @@ mod tests {
         // must not make a TUI launch wait, or vice versa.
         let store = ConfigStore::new(PathBuf::from("/home/ann/a/gregg.toml"));
         assert_ne!(launch_lock_path(&first), store.lock_path());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_lock_path_is_a_filesystem_path_not_a_named_pipe() {
+        let identity = ClientDaemonIdentity::for_path(Path::new(r"C:\data\gregg.toml"));
+        let path = launch_lock_path(&identity);
+        assert!(
+            !path.to_string_lossy().starts_with(r"\\.\pipe\"),
+            "launch lock must not live in the named-pipe namespace: {}",
+            path.display()
+        );
+        assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(path
+            .file_name()
+            .expect("lock file name")
+            .to_string_lossy()
+            .contains(identity.id()));
     }
 
     #[test]

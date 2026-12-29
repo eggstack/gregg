@@ -590,7 +590,10 @@ impl ProcSource {
     /// `/proc/cpuinfo`. Falls back to "unknown" when neither is present.
     pub fn architecture(&self) -> String {
         if let Ok(Some(arch)) = self.read_optional("/proc/sys/kernel/arch") {
-            return arch.trim().to_string();
+            let arch = arch.trim();
+            if !arch.is_empty() {
+                return arch.to_string();
+            }
         }
         if let Ok(raw) = self.read_path(Path::new("/proc/cpuinfo")) {
             for line in raw.lines() {
@@ -670,7 +673,14 @@ impl ProcSource {
 
     fn read_optional(&self, path: &str) -> Result<Option<String>, CollectError> {
         match self.inner.read_to_string(Path::new(path)) {
-            Ok(s) => Ok(Some(s)),
+            Ok(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed.to_string()))
+                }
+            }
             Err(err) if err.kind == CollectErrorKind::SourceUnavailable => Ok(None),
             Err(err) => Err(err),
         }
@@ -1077,6 +1087,19 @@ mod tests {
             source.add_file(*path, *content);
         }
         ProcSource::for_memory(source)
+    }
+
+    #[test]
+    fn empty_kernel_identity_files_use_non_empty_fallbacks() {
+        let source = source_with(&[
+            ("/proc/sys/kernel/ostype", "\n"),
+            ("/proc/sys/kernel/osrelease", "   "),
+            ("/proc/sys/kernel/arch", "\t\n"),
+        ]);
+        let identity = source.kernel_identity().expect("identity");
+        assert_eq!(identity.sysname, "Linux");
+        assert_eq!(identity.release, "unknown");
+        assert_eq!(source.architecture(), "unknown");
     }
 
     #[test]

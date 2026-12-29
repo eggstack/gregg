@@ -27,7 +27,8 @@ used by `gregg add`.
 
 Bracketed endpoint syntax is reserved for IPv6 literals. IPv6 link-local zone
 identifiers are supported. `gregg remove` accepts a host without a port,
-including a bare IPv6 literal, and removes the matching configured host.
+including bare or bracketed IPv6 literals, and removes the matching configured
+host.
 
 Other useful commands:
 
@@ -53,7 +54,9 @@ The client configuration is stored at:
 - Windows: `%APPDATA%\gregg\gregg.toml`
 
 `request_timeout_ms` must be between 100 and 60,000. Use `--config PATH` to
-select another file where supported by the command.
+select another file where supported by the command. A relative `--config` path
+is resolved against the current directory before the daemon identity and
+startup paths are computed.
 
 In the Systems pane, `Ctrl-R` is the config reload boundary. The client daemon
 re-reads the file and polls immediately. If the file is missing or invalid, it
@@ -97,13 +100,17 @@ the daemon on demand.
 
 `gregg update` updates the exact executable you invoked. It prepares and
 verifies the replacement before stopping a running client daemon, replaces the
-binary, and relaunches it. If relaunch fails, it reports that the binary was
-updated and gives a retry command.
+binary, and relaunches that exact new executable under the launch lock. If
+relaunch fails, it reports that the binary was updated and gives a retry
+command.
 
 `gregg uninstall --dry-run` previews the executable, daemon, and startup entry
 that would be removed. Uninstall preserves configuration by default. Add
 `--purge` to remove the client configuration as well. It removes only the
 invoked client executable and does not remove a sibling `greggd` binary.
+Before stopping the daemon or removing startup entries it checks that the
+required paths are writable, so a permission failure leaves the running
+installation untouched.
 
 ## EggPool
 
@@ -117,6 +124,8 @@ gregg eggpool add pool.local:11300 --api-key-env EGGPOOL_API_KEY
 Use `--https` for TLS and `--replace` to change an existing endpoint. The
 configuration stores the environment variable name, not the API key. Omit the
 `[eggpool]` configuration to disable the pane and its network activity.
+`gregg eggpool list` is read-only; only `add` and `remove` are treated as
+configuration mutations that notify a running client daemon.
 
 The pane reads periodized metrics from `/api/stats/summary` and service health
 separately from EggPool's schema-version-1 `/api/status`. Statistics include

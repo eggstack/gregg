@@ -1808,30 +1808,43 @@ mod tests {
         std::mem::drop(rx_one);
     }
 
-    #[test]
-    fn worker_handoff_structure_is_documented() {
-        // Structural evidence (synthetic near-zero-cost collector, so native
-        // I/O does not hide handoff cost):
-        // - baseline: one `spawn_blocking` task + two mutex locks per sample
-        //   (sample + identity/capability conversion), no channels;
-        // - candidate: zero `spawn_blocking` tasks, one thread total, two
-        //   channel operations per sample (request + response), zero mutexes,
-        //   but an extra worker/channel/shutdown state machine plus
-        //   `sample_once` ownership transfer machinery.
-        //
-        // The candidate removes per-tick task creation at the cost of a
-        // persistent thread, bounded request/response channels, panic
-        // containment, identity bundling, and bounded-shutdown/detach logic.
-        // After native I/O dominates per-sample cost, so the
-        // handoff saving is not meaningful enough to justify the additional
-        // lifecycle state. RETAIN SPAWN_BLOCKING.
-        let baseline_spawn_blocking_per_sample = 1;
-        let baseline_mutex_locks_per_sample = 2;
-        let candidate_threads_total = 1;
-        let candidate_channel_ops_per_sample = 2;
-        assert_eq!(baseline_spawn_blocking_per_sample, 1);
-        assert_eq!(baseline_mutex_locks_per_sample, 2);
-        assert_eq!(candidate_threads_total, 1);
-        assert_eq!(candidate_channel_ops_per_sample, 2);
+    #[tokio::test]
+    async fn sample_cycle_runs_off_the_async_thread() {
+        struct ThreadRecordingCollector {
+            sampled_on: Arc<Mutex<Option<std::thread::ThreadId>>>,
+        }
+
+        impl SystemCollector for ThreadRecordingCollector {
+            fn identity(&self) -> Result<SystemIdentity, CollectError> {
+                Ok(test_identity())
+            }
+
+            fn sample(&mut self) -> Result<CollectedMetrics, CollectError> {
+                *self.sampled_on.lock().expect("record lock") = Some(std::thread::current().id());
+                Ok(successful_metrics())
+            }
+
+            fn capabilities(&self) -> MetricCapabilities {
+                MetricCapabilities { cpu_iowait: false }
+            }
+        }
+
+        let async_thread = std::thread::current().id();
+        let sampled_on = Arc::new(Mutex::new(None));
+        let collector = ThreadRecordingCollector {
+            sampled_on: Arc::clone(&sampled_on),
+        };
+        let mut sampler = Sampler::new(collector, SyntheticClock::new(1_700_000_000_000));
+        sampler
+            .sample_on_blocking_pool()
+            .await
+            .expect("sample succeeds");
+        let observed = *sampled_on.lock().expect("record lock");
+        assert!(observed.is_some(), "sample must have run");
+        assert_ne!(
+            observed,
+            Some(async_thread),
+            "sample must be offloaded to the blocking pool, not run on the async thread"
+        );
     }
 }

@@ -4,6 +4,7 @@
 //! instead of `gregg-protocol` constants.
 
 use crate::model::{CollectionLimits, DriveMetrics};
+use std::collections::HashSet;
 
 /// An owned, platform-neutral candidate before wire normalization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +51,11 @@ pub fn normalize_with_limits(
     });
     candidates.dedup_by(|left, right| left.identity == right.identity);
     candidates.sort_by(|left, right| left.name.cmp(&right.name));
+    // The v2 validator requires unique trimmed drive names. Selection on each
+    // platform should already resolve stacked mounts, but this is the shared
+    // wire boundary and must not emit a payload validation would reject.
+    let mut seen_names = HashSet::new();
+    candidates.retain(|candidate| seen_names.insert(candidate.name.trim().to_owned()));
     candidates.truncate(limits.max_drive_entries);
 
     candidates
@@ -110,5 +116,28 @@ mod tests {
             .iter()
             .all(|drive| drive.used_bytes <= drive.total_bytes));
         assert!(!normalized.iter().any(|drive| drive.name == "/bad"));
+    }
+
+    #[test]
+    fn normalization_keeps_unique_trimmed_names() {
+        let candidates = vec![
+            DriveCandidate {
+                identity: "first".to_string(),
+                name: "/shared".to_string(),
+                total_bytes: 10,
+                total_free_bytes: 2,
+                available_bytes: 2,
+            },
+            DriveCandidate {
+                identity: "second".to_string(),
+                name: " /shared ".to_string(),
+                total_bytes: 10,
+                total_free_bytes: 5,
+                available_bytes: 5,
+            },
+        ];
+        let normalized = normalize(candidates);
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].name.trim(), "/shared");
     }
 }

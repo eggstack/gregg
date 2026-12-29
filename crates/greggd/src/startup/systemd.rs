@@ -541,7 +541,7 @@ fn systemd_manager_error_for(exe: &Path, args: &[&str], error: io::Error) -> Ins
             message: format!(
                 "systemctl {} was denied; rerun as root: sudo {} uninstall",
                 args.join(" "),
-                exe.display()
+                gregg_update::stage::unix_shell_quote(exe)
             ),
         }
     } else {
@@ -626,6 +626,23 @@ mod tests {
         // A manager-reported active service without the canonical file
         // still gets stop/disable; there is nothing to remove or reload.
         assert_eq!(systemd_uninstall_steps(false, true), vec![Stop, Disable]);
+    }
+
+    #[test]
+    fn permission_hint_quotes_the_executable() {
+        let error = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let err = systemd_manager_error_for(
+            Path::new("/opt/My Tools/it's greggd"),
+            &["stop", "greggd"],
+            error,
+        );
+        match err {
+            InstallError::Permission { message } => assert_eq!(
+                message,
+                "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' uninstall"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

@@ -52,6 +52,12 @@ error on every backend. Three Linux edges this crate holds that line on:
   or an absent `SwapFree`, which would fabricate full usage — is a parse error,
   matching what `compute_memory` already does for `MemTotal`. A genuine
   `SwapTotal: 0` is a real reading and still yields the zero sample.
+- **Zero link capacity and empty identity fields are absent, not values.** A
+  zero native capacity is `None` rather than a measured zero, and raw rates and
+  capacities are clamped into the validated wire bounds. Empty or whitespace
+  kernel identity/architecture fields fall back to documented non-empty defaults
+  on Linux and macOS. Stacked mounts on one Linux mount point keep only the
+  topmost mount, and shared normalization deduplicates trimmed drive names.
 
 ## Platform support
 

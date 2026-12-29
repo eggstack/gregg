@@ -34,7 +34,8 @@ restarted.
 ## Scheduled maintenance
 
 Scheduled jobs are optional. They use five-field local cron schedules and run
-commands as direct argv arrays, without an implicit shell. For example:
+commands as direct argv arrays, without an implicit shell. Job names are limited
+to 128 characters and 128 UTF-8 bytes. For example:
 
 ```toml
 allow_privileged_jobs = false
@@ -143,7 +144,9 @@ On Linux, the default is systemd when it is running and cron otherwise. macOS
 uses launchd. Systemd and launchd registration require elevated privileges and
 the binary at `/usr/local/bin/greggd`; they do not fall back to cron on a
 permission error. Cron registration can run without root and preserves
-unrelated crontab entries. Use `greggd startup instructions` to see the
+unrelated crontab entries; a managed cron entry is matched by exact marker and
+command, and paths containing spaces or single quotes round-trip safely. Use
+`greggd startup instructions` to see the
 commands for your host. On Windows, the PowerShell installer registers the SCM
 service when run as Administrator. `greggd startup install` on Windows reports
 service state and does not create the registration. Gregg does not invoke
@@ -155,14 +158,17 @@ service state and does not create the registration. Gregg does not invoke
 candidate before replacing the binary and restarts only a daemon that was
 running under an owned startup registration or direct run. A stopped daemon
 remains stopped. If activation fails after replacement, the command reports
-that state and prints a retry command.
+that state and prints a retry command that quotes the executable and any
+explicit config path (naming an Administrator terminal on Windows).
 
 Use `greggd uninstall --dry-run` to preview the executable and startup
 integration that would be removed. Uninstall preserves configuration by
 default. Add `--purge` to remove the resolved daemon configuration and, on
 macOS, the daemon log. Only startup entries that target the exact executable
-are removed; foreign or ambiguous entries are preserved. If a running daemon
-cannot be confidently stopped, uninstall refuses to delete its executable.
+are removed; foreign or ambiguous entries are preserved. Uninstall checks
+permissions before teardown and re-probes the endpoint immediately before
+deleting the executable, even after a direct stop. If a running daemon cannot
+be confidently stopped, uninstall refuses to delete its executable.
 
 ## Network and telemetry
 

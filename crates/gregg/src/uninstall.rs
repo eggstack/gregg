@@ -289,10 +289,10 @@ fn purge_empty_dir_for(config_path: &Path) -> Option<PathBuf> {
 /// Execute a plan. With `dry_run`, performs discovery/planning only and
 /// mutates nothing; the rendered plan is printed by the caller.
 ///
-/// Real execution order: preflight writability, Cargo handoff/delegation,
-/// optional config purge, then self-deletion of the exact executable.
-/// Only the exact executable file is removed; sibling binaries and
-/// install directories are never touched.
+/// Real execution order: Cargo handoff/delegation, preflight writability,
+/// client-daemon quiesce and startup-artifact removal, optional config purge,
+/// then self-deletion of the exact executable. Only the exact executable file
+/// is removed; sibling binaries and install directories are never touched.
 pub fn execute_plan(plan: &UninstallPlan, dry_run: bool) -> Result<(), UninstallError> {
     if dry_run {
         return Ok(());
@@ -304,6 +304,10 @@ pub fn execute_plan(plan: &UninstallPlan, dry_run: bool) -> Result<(), Uninstall
     if let Some(error) = cargo_handoff(plan) {
         return Err(error);
     }
+    // Preflight writability before quiescing anything: a read-only executable
+    // or locked path must fail with zero teardown rather than leave the daemon
+    // and startup entry removed with the binary still in place.
+    gregg_update::preflight_uninstall_writable(&plan.exe_path, &plan.exe_path, plan.purge)?;
     // The client daemon runs *from* the executable about to be deleted, so it
     // is quiesced first. This is ownership-first: only an identified daemon for
     // this same config is ever asked to stop, and a foreign or unreachable
@@ -315,7 +319,6 @@ pub fn execute_plan(plan: &UninstallPlan, dry_run: bool) -> Result<(), Uninstall
     // peer it cannot identify.
     quiesce_clientd(plan)?;
     remove_clientd_startup(plan)?;
-    gregg_update::preflight_uninstall_writable(&plan.exe_path, &plan.exe_path, plan.purge)?;
     #[cfg(unix)]
     if let Some(ownership) = &plan.cargo {
         gregg_update::uninstall::cargo_uninstall(ownership)
@@ -905,33 +908,38 @@ mod lifecycle_tests {
     #[test]
     fn the_update_order_is_prepare_before_quiesce() {
         // The transaction's safety property is an ordering, so it is asserted
-        // from the source rather than from a comment: the daemon probe and the
-        // replacement both happen before the stop, and the stop happens before
-        // the relaunch.
+        // from the source rather than from a comment: the executable path and
+        // daemon status are captured before replacement, the candidate is
+        // prepared before the daemon is stopped, and the protected relaunch
+        // happens after replacement with the captured executable path.
         let source = include_str!("update.rs");
+        let capture = source
+            .find("std::env::current_exe()")
+            .expect("captures the executable path before replacement");
         let probe = source
             .find("daemon::status(&identity)")
             .expect("probes the daemon");
         let replace = source
             .find("let outcome = run_update()?")
             .expect("replaces");
-        let stop = source
-            .find("daemon::stop(&identity, version)")
-            .expect("stops the daemon");
         let relaunch = source
-            .find("launch::restart(store)")
+            .find("launch::restart_with_executable(")
             .expect("relaunches the daemon");
+        assert!(
+            capture < replace,
+            "the exact executable must be captured before replacement"
+        );
         assert!(
             probe < replace,
             "the daemon must be identified before anything is replaced"
         );
         assert!(
-            replace < stop,
-            "the candidate must be prepared and verified before the daemon is stopped"
+            replace < relaunch,
+            "the candidate must be prepared and verified before the daemon is touched"
         );
         assert!(
-            stop < relaunch,
-            "the daemon must be stopped before it is relaunched"
+            !source.contains("daemon::stop(&identity, version)"),
+            "the stop must live inside the launch-locked relaunch, not in update.rs"
         );
     }
 

@@ -53,6 +53,77 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Stacked mounts and unbounded native telemetry could produce an invalid v2
+  payload** (`gregg-host`, `crates/gregg-host/src/`): Linux selected one record
+  per device and could emit two drives with the same mount point when one mount
+  covered another; mount selection now keeps the topmost mount for a shared
+  mount point and shared normalization defensively deduplicates trimmed drive
+  names. Native per-device and per-interface rates and capacities are clamped
+  into the wire bounds (`MAX_RATE_BYTES_PER_SEC`,
+  `MAX_CAPACITY_BITS_PER_SEC`), and a zero capacity is unknown (`None`) rather
+  than a measured zero on Linux, macOS, Windows, and FreeBSD.
+
+- **Empty identity fields and oversized multibyte job names violated wire
+  contracts** (`gregg-host`, `greggd`): Linux treated an empty or whitespace
+  `/proc/sys/kernel/*` or architecture file as a present identity value, and
+  macOS could publish empty hostname/OS/kernel/architecture strings; both now
+  use documented non-empty fallbacks. `greggd` enforces the protocol's 128-byte
+  job-name bound in addition to the character bound, so a multibyte name can no
+  longer pass config validation and fail at publication.
+
+- **Quoted paths broke cron/systemd ownership and permission commands**
+  (`greggd`, `crates/greggd/src/startup/` and `update.rs`): managed cron parsing
+  now decodes POSIX single-quoted words so a path containing `'` round-trips
+  through rendering, ownership, and uninstall. Systemd and launchd uninstall
+  permission hints quote the executable, and the update restart-failure rerun
+  command quotes the executable and any explicit `--config` path through the
+  shared shell quoting helper, naming an Administrator terminal/PowerShell on
+  Windows instead of `sudo`.
+
+- **Startup and lifecycle operations could swallow failures or mutate the wrong
+  service** (`greggd`): a launchd `bootstrap` failure is now an error even when
+  the service was previously loaded. Windows `start`, `restart`, `host`, and
+  `port` route through exact-executable SCM ownership checks, with a new
+  ownership-checked `start_daemon`, so they cannot mutate another installation's
+  service. Uninstall always re-probes the endpoint immediately before deleting
+  the executable, including after a direct stop that reported `NotRunning`. The
+  stopped-service restart decision and sampler offload now have real assertions
+  instead of vacuous tests.
+
+- **Client daemon launch, update, IPC, and scheduler defects** (`gregg`,
+  `crates/gregg/src/clientd/` and `update.rs`): `gregg update` captures the
+  invoked executable before replacement and relaunches that exact path under
+  the launch lock; rotating an older daemon now spawns and confirms readiness
+  under the same lock instead of attaching to the stopped endpoint. The Windows
+  launch lock moved out of the `\\.\pipe\` namespace to a per-user filesystem
+  path, and non-contention `LockFileEx` errors surface as `ConfigError::Io`
+  rather than a five-second `LockTimeout`. `FrameStream` flushes queued bytes
+  and serializes requests so a backpressured request cannot be overwritten.
+  Unix `ipc::connect` reports a primary non-absence failure ahead of a fallback
+  socket's plain absence. A refused cron intent is re-offered when a document
+  arrives, and scheduler endpoint replacement is retained and retried when the
+  bounded command channel is full (`Refresh` stays lossy; newest replacement
+  wins).
+
+- **Client CLI, startup artifacts, and terminal lifecycle fixes** (`gregg`):
+  uninstall checks writability before stopping the daemon or removing startup
+  entries; relative `--config` paths are absolutized before daemon identity and
+  startup target construction; `gregg remove` accepts bracketed host-only IPv6;
+  `eggpool list` is no longer treated as a config mutation that notifies a
+  daemon. The TUI creates its event stream before entering raw mode and ignores
+  crossterm key `Release` events. The manager-pipe post-exit settle is bounded
+  at 250 ms with fail-closed lossiness reporting. The generated client systemd
+  user unit places `Restart=always`/`RestartSec=5` inside `[Service]` and
+  escapes `%`/`$` as `%%`/`$$` in `ExecStart`; client cron ownership matches
+  exact markers and managed command lines, removes exact unmarked owned lines,
+  and preserves a job that follows an orphaned or edited marker.
+
+- **TUI formatting defects** (`gregg`): non-finite percentages render as `—`
+  rather than a numeric string; cron weekday `0` and `7` both display as Sunday
+  (and invalid single digits remain verbatim instead of being folded to a
+  weekday); condensed offline status text is truncated to the row width before
+  the host budget, keeping the failure kind visible without overflowing.
+
 - **The client daemon could stop accepting frontends while it kept running**
   (`gregg`, `crates/gregg/src/clientd/daemon.rs`): the accept loop returned on
   *any* accept error, so a transient one — descriptor exhaustion

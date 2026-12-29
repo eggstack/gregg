@@ -160,6 +160,17 @@ impl FileLockGuard {
                         path: path.to_path_buf(),
                     });
                 }
+                // Only lock contention is worth retrying; any other failure
+                // (for example an invalid handle or an unsupported filesystem)
+                // must surface as `Io`, not as a timeout that hides the cause.
+                let last_error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                if last_error != 0x21 && last_error != 0x3E4 {
+                    #[allow(clippy::cast_possible_wrap)]
+                    return Err(ConfigError::Io {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::from_raw_os_error(last_error as i32),
+                    });
+                }
                 if std::time::Instant::now() >= deadline {
                     return Err(ConfigError::LockTimeout {
                         path: path.to_path_buf(),

@@ -659,9 +659,9 @@ fn status_line(system: &SystemState, layout: &CondensedTableLayout, status: &str
     // the online HOST numeric-table cell. The online table header
     // already drives the HOST column width, so this branch must not
     // erase device identity when the online fleet has shorter names.
-    let status_suffix = format!("  {status}{reason_suffix}");
-    let status_width = cell_width(&status_suffix);
     let row_width = layout.total_width;
+    let status_suffix = text::truncate_width(&format!("  {status}{reason_suffix}"), row_width);
+    let status_width = cell_width(&status_suffix);
     let name_budget = row_width.saturating_sub(status_width);
     let truncated = text::truncate_width(name, name_budget);
     format!("{truncated}{status_suffix}")
@@ -983,5 +983,19 @@ mod tests {
         let width = UnicodeWidthStr::width(line.as_str());
         assert!(width <= 24, "line must fit width: {line:?} ({width} cells)");
         assert!(line.contains("offline"), "{line:?}");
+    }
+
+    #[test]
+    fn an_offline_reason_suffix_is_truncated_rather_than_overflowing_the_row() {
+        let mut sys = offline_system(Some("deadpool"), "192.168.182.146");
+        sys.offline_reason = Some(OfflineReason::with_detail(OfflineKind::Http, "HTTP 503"));
+        let layout = compute_condensed_table_layout(std::slice::from_ref(&sys), 24);
+        let line = status_line(&sys, &layout, "offline");
+        let width = UnicodeWidthStr::width(line.as_str());
+        assert!(width <= 24, "line must fit width: {line:?} ({width} cells)");
+        assert!(
+            line.contains("offline (http)"),
+            "the failure kind must survive truncation: {line:?}"
+        );
     }
 }

@@ -298,7 +298,7 @@ pub fn install_launchd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
             path: PathBuf::from("launchctl bootstrap"),
             source,
         })?;
-    if !bootstrap.status.success() && !loaded {
+    if !bootstrap.status.success() {
         let detail = String::from_utf8_lossy(&bootstrap.stderr)
             .trim()
             .to_string();
@@ -419,6 +419,13 @@ pub fn launchd_uninstall_steps(plist_exists: bool, loaded: bool) -> Vec<LaunchdU
 /// Missing/unloaded state is idempotent success. Daemon configuration
 /// and logs are preserved here; `--purge` removal of those files is
 /// owned by the uninstall command, not this primitive.
+fn launchd_uninstall_hint(exe: &Path) -> String {
+    format!(
+        "sudo {} uninstall",
+        gregg_update::stage::unix_shell_quote(exe)
+    )
+}
+
 pub fn uninstall_launchd(exe: &Path) -> Result<(), InstallError> {
     let plist_path = standard_launchd_plist_path();
     let plist_exists = plist_path.exists();
@@ -446,8 +453,8 @@ pub fn uninstall_launchd(exe: &Path) -> Result<(), InstallError> {
                     if manager_error_is_permission(&detail) {
                         return Err(InstallError::Permission {
                             message: format!(
-                                "launchctl bootout failed: {detail}; rerun as root: sudo {} uninstall",
-                                exe.display()
+                                "launchctl bootout failed: {detail}; rerun as root: {}",
+                                launchd_uninstall_hint(exe)
                             ),
                         });
                     }
@@ -464,9 +471,9 @@ pub fn uninstall_launchd(exe: &Path) -> Result<(), InstallError> {
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                     return Err(InstallError::Permission {
                         message: format!(
-                            "permission denied removing {}: rerun as root: sudo {} uninstall",
+                            "permission denied removing {}: rerun as root: {}",
                             plist_path.display(),
-                            exe.display()
+                            launchd_uninstall_hint(exe)
                         ),
                     });
                 }
@@ -518,6 +525,14 @@ mod tests {
                 "embedded launchd plist must stay synchronized with packaging/launchd/com.eggstack.greggd.plist"
             );
         }
+    }
+
+    #[test]
+    fn uninstall_hint_quotes_the_executable() {
+        assert_eq!(
+            launchd_uninstall_hint(Path::new("/opt/My Tools/it's greggd")),
+            "sudo '/opt/My Tools/it'\\''s greggd' uninstall"
+        );
     }
 
     #[test]

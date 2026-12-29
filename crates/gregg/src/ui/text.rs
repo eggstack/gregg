@@ -114,7 +114,7 @@ fn format_directional_capacity(rx: Option<u64>, tx: Option<u64>) -> String {
 /// Non-finite input renders as the unavailable marker `—` rather than
 /// a numeric string.
 pub fn format_pct(pct: f32) -> String {
-    if pct.is_nan() {
+    if !pct.is_finite() {
         return "\u{2014}".to_string();
     }
     let clamped = pct.clamp(0.0, 100.0);
@@ -781,8 +781,10 @@ mod tests {
     }
 
     #[test]
-    fn format_pct_renders_unavailable_marker_for_nan() {
+    fn format_pct_renders_unavailable_marker_for_non_finite_values() {
         assert_eq!(format_pct(f32::NAN), "\u{2014}");
+        assert_eq!(format_pct(f32::INFINITY), "\u{2014}");
+        assert_eq!(format_pct(f32::NEG_INFINITY), "\u{2014}");
     }
 
     #[test]

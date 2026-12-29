@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use crate::error::{CollectError, CollectErrorKind};
-use crate::model::MAX_RATE_BYTES_PER_SEC;
+use crate::model::{bounded_capacity, MAX_CAPACITY_BITS_PER_SEC, MAX_RATE_BYTES_PER_SEC};
 use crate::model::{
     CollectionLimits, DiskIoMetrics, DiskIoPayload, HostCapabilities, HostIdentity, HostSample,
     LoadAverage, NetworkInterfaceMetrics, NetworkPayload,
@@ -153,18 +153,20 @@ impl LinuxCollector {
             else {
                 continue;
             };
+            let read_rate = rate.first_per_sec.min(MAX_RATE_BYTES_PER_SEC);
+            let write_rate = rate.second_per_sec.min(MAX_RATE_BYTES_PER_SEC);
             aggregate_read = aggregate_read
-                .saturating_add(rate.first_per_sec)
+                .saturating_add(read_rate)
                 .min(MAX_RATE_BYTES_PER_SEC);
             aggregate_write = aggregate_write
-                .saturating_add(rate.second_per_sec)
+                .saturating_add(write_rate)
                 .min(MAX_RATE_BYTES_PER_SEC);
             if devices.len() < self.limits.max_disk_io_entries {
                 devices.push(DiskIoMetrics {
                     id: record.id,
                     name: record.name,
-                    read_bytes_per_sec: rate.first_per_sec,
-                    write_bytes_per_sec: rate.second_per_sec,
+                    read_bytes_per_sec: read_rate,
+                    write_bytes_per_sec: write_rate,
                     drive_name: None,
                 });
             }
@@ -203,21 +205,33 @@ impl LinuxCollector {
                 continue;
             };
             let aggregate_member = record.aggregate_member && !record.is_loopback;
+            let rx_rate = rate.first_per_sec.min(MAX_RATE_BYTES_PER_SEC);
+            let tx_rate = rate.second_per_sec.min(MAX_RATE_BYTES_PER_SEC);
+            let rx_capacity_bps = bounded_capacity(record.rx_capacity_bps);
+            let tx_capacity_bps = bounded_capacity(record.tx_capacity_bps);
             if aggregate_member {
                 aggregate_rx = aggregate_rx
-                    .saturating_add(rate.first_per_sec)
+                    .saturating_add(rx_rate)
                     .min(MAX_RATE_BYTES_PER_SEC);
                 aggregate_tx = aggregate_tx
-                    .saturating_add(rate.second_per_sec)
+                    .saturating_add(tx_rate)
                     .min(MAX_RATE_BYTES_PER_SEC);
                 if record.operational && !record.is_loopback {
-                    if let Some(capacity) = record.rx_capacity_bps {
-                        rx_capacity_total =
-                            Some(rx_capacity_total.unwrap_or(0).saturating_add(capacity));
+                    if let Some(capacity) = rx_capacity_bps {
+                        rx_capacity_total = Some(
+                            rx_capacity_total
+                                .unwrap_or(0)
+                                .saturating_add(capacity)
+                                .min(MAX_CAPACITY_BITS_PER_SEC),
+                        );
                     }
-                    if let Some(capacity) = record.tx_capacity_bps {
-                        tx_capacity_total =
-                            Some(tx_capacity_total.unwrap_or(0).saturating_add(capacity));
+                    if let Some(capacity) = tx_capacity_bps {
+                        tx_capacity_total = Some(
+                            tx_capacity_total
+                                .unwrap_or(0)
+                                .saturating_add(capacity)
+                                .min(MAX_CAPACITY_BITS_PER_SEC),
+                        );
                     }
                 }
             }
@@ -225,10 +239,10 @@ impl LinuxCollector {
                 interfaces.push(NetworkInterfaceMetrics {
                     id: record.id,
                     name: record.name,
-                    rx_bytes_per_sec: rate.first_per_sec,
-                    tx_bytes_per_sec: rate.second_per_sec,
-                    rx_capacity_bps: record.rx_capacity_bps,
-                    tx_capacity_bps: record.tx_capacity_bps,
+                    rx_bytes_per_sec: rx_rate,
+                    tx_bytes_per_sec: tx_rate,
+                    rx_capacity_bps,
+                    tx_capacity_bps,
                     is_loopback: record.is_loopback,
                     aggregate_member,
                 });

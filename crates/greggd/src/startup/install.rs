@@ -800,6 +800,45 @@ pub fn restart_daemon(exe: &Path, config_path: &Path, explicit: bool) -> Result<
     };
     execute_restart(route, exe, config_path, explicit)
 }
+/// Start the owned Windows SCM service for the exact invoked executable.
+///
+/// Windows has no direct fallback for a missing, foreign, or unknown SCM
+/// registration, so start refuses those states instead of mutating a service
+/// that belongs to another installation.
+#[cfg(target_os = "windows")]
+pub fn start_daemon(exe: &Path) -> Result<(), InstallError> {
+    let registration = crate::service::platform_service_manager()
+        .query_registration()
+        .map_err(|error| {
+            InstallError::Other(format!(
+                "cannot determine Windows SCM ownership; refusing start: {error}"
+            ))
+        })?;
+    match windows_restart_registration_route(&registration, exe).map_err(InstallError::Other)? {
+        RestartRoute::WindowsScm => {
+            crate::service::platform_service_manager()
+                .start()
+                .map_err(|error| {
+                    let message = error.to_string().to_lowercase();
+                    if message.contains("access denied") || message.contains("permission") {
+                        InstallError::Permission {
+                            message: format!(
+                                "permission denied starting service: {error}; rerun as Administrator"
+                            ),
+                        }
+                    } else {
+                        InstallError::Other(format!("service start failed: {error}"))
+                    }
+                })?;
+            println!("greggd started via SCM");
+            Ok(())
+        }
+        other => Err(InstallError::Other(format!(
+            "unexpected Windows start route {other:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::state::StartupState;

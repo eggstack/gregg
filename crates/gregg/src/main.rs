@@ -118,8 +118,10 @@ async fn run_tui(store: &gregg::config::ConfigStore) -> Result<(), Box<dyn std::
     });
 
     let mut app_state = state::AppState::blank();
-    let mut terminal = terminal::Terminal::init()?;
+    // Start the input stream before taking the terminal so an input-init
+    // failure cannot leave the terminal in raw mode without restore().
     let (event_stream, mut event_rx) = input::EventStream::new()?;
+    let mut terminal = terminal::Terminal::init()?;
 
     if let Ok((w, h)) = terminal::Terminal::size() {
         app_state.apply_action(action::Action::Resize {
@@ -250,6 +252,7 @@ async fn run_event_loop(
                             sink,
                             &mut request_generation,
                             &mut last_intent,
+                            &mut last_cron_intent,
                         );
                     }
                     // The daemon's introduction carries no renderable state —
@@ -384,9 +387,11 @@ fn apply_document(
     sink: &dyn ControlSink,
     request_generation: &mut u64,
     last_intent: &mut Option<EggpoolIntentRequest>,
+    last_cron_intent: &mut Option<CronIntentRequest>,
 ) -> bool {
     let dirty = app_state.adopt_snapshot(document);
     retry_pending_eggpool_intent(app_state, sink, request_generation, last_intent);
+    let _ = forward_cron_intent(app_state, sink, request_generation, last_cron_intent);
     dirty
 }
 
@@ -518,8 +523,8 @@ fn forward_cron_intent(
 #[cfg(test)]
 mod tests {
     use super::{
-        dispatch_action, retry_pending_eggpool_intent, ControlSink, CronIntentRequest,
-        EggpoolIntentRequest,
+        apply_document, dispatch_action, retry_pending_eggpool_intent, ControlSink,
+        CronIntentRequest, EggpoolIntentRequest,
     };
     use gregg::action;
     use gregg::clientd::frontend::FrontError;
@@ -715,6 +720,45 @@ mod tests {
             *sink.cron_intents.borrow(),
             3,
             "and again, for as long as the daemon has not taken one"
+        );
+    }
+
+    /// A refused cron intent must be re-offered when a document arrives even
+    /// without a key press, matching the `EggPool` retry drain.
+    #[test]
+    fn a_refused_cron_intent_is_re_offered_on_document_arrival() {
+        let mut app_state = app_with_eggpool();
+        let sink = RefusingSink::refusing();
+        let mut generation = 0_u64;
+        let mut last_intent: Option<EggpoolIntentRequest> = None;
+        let mut last_cron_intent: Option<CronIntentRequest> = None;
+
+        dispatch_action(
+            &mut app_state,
+            action::Action::ToggleCron,
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+        let after_key = *sink.cron_intents.borrow();
+        assert!(after_key >= 1, "the key press attempted a cron intent");
+        assert!(last_cron_intent.is_none(), "refused, so not remembered");
+
+        let before = *sink.cron_intents.borrow();
+        let dirty = apply_document(
+            &mut app_state,
+            &snapshot_with_eggpool(EggpoolPeriod::Day),
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+        let _ = dirty;
+        assert_eq!(
+            *sink.cron_intents.borrow(),
+            before + 1,
+            "an arriving document re-offers the refused cron intent"
         );
     }
 

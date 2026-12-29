@@ -321,6 +321,7 @@ pub async fn run_daemon(
         cron_dirty: false,
         cron_revision: 0,
         store: ConfigStore::new(config_path),
+        pending_scheduler_replacement: None,
     };
     // The entry the config already names is wired before the loop, so a
     // configured `EggPool` endpoint is live from the first document.
@@ -443,6 +444,14 @@ struct Engine {
     /// frontend-supplied one, so no frontend can redirect the daemon onto a
     /// different configuration.
     store: ConfigStore,
+    /// The newest endpoint replacement the bounded scheduler channel refused.
+    ///
+    /// Retained rather than dropped: a config reload must eventually reach the
+    /// poll task even when a generation is in flight and the channel is full.
+    /// Only the latest list matters, so a newer refused replacement supersedes
+    /// an older one, and engine turns retry delivery until a slot opens or the
+    /// channel closes.
+    pending_scheduler_replacement: Option<Vec<crate::endpoint::Endpoint>>,
 }
 
 impl Engine {
@@ -465,6 +474,10 @@ impl Engine {
         let mut tick = tokio::time::interval(INTENT_REDUCE_INTERVAL);
 
         while stop == Control::Continue {
+            // A refused endpoint replacement is retried on every engine turn,
+            // including the periodic reduce tick, until the bounded command
+            // channel accepts it or the scheduler task ends.
+            self.flush_pending_scheduler_replacement(scheduler_tx);
             let mut dirty = false;
             tokio::select! {
                 () = cancel.cancelled() => {
@@ -848,6 +861,40 @@ impl Engine {
         stop
     }
 
+    /// Offer the newest endpoint replacement to the scheduler without parking.
+    ///
+    /// If the bounded channel is full the list stays pending rather than being
+    /// dropped: a config reload that removed or repointed a system must not
+    /// leave the scheduler polling the old list until the daemon restarts, and
+    /// the engine turn loop retries on its next wake.
+    fn request_scheduler_replacement(
+        &mut self,
+        scheduler_tx: &mpsc::Sender<SchedulerCommand>,
+        endpoints: Vec<crate::endpoint::Endpoint>,
+    ) {
+        self.pending_scheduler_replacement = Some(endpoints);
+        self.flush_pending_scheduler_replacement(scheduler_tx);
+    }
+
+    /// Try to hand the retained endpoint replacement to the scheduler.
+    ///
+    /// A closed channel clears the pending list: the scheduler task is gone and
+    /// the run loop observes its closed batch channel separately, so retrying
+    /// forever would be pointless.
+    fn flush_pending_scheduler_replacement(
+        &mut self,
+        scheduler_tx: &mpsc::Sender<SchedulerCommand>,
+    ) {
+        let Some(endpoints) = self.pending_scheduler_replacement.take() else {
+            return;
+        };
+        if let Err(mpsc::error::TrySendError::Full(SchedulerCommand::ReplaceEndpoints(endpoints))) =
+            scheduler_tx.try_send(SchedulerCommand::ReplaceEndpoints(endpoints))
+        {
+            self.pending_scheduler_replacement = Some(endpoints);
+        }
+    }
+
     /// Re-read the config and reconcile, or keep the last-known-good fleet.
     fn reload_config(
         &mut self,
@@ -888,8 +935,9 @@ impl Engine {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = for_cron;
                 hub.cron_reload.notify_one();
                 // Accepted config that changes endpoints polls immediately
-                // rather than waiting out the remaining cadence.
-                request_scheduler_poll(scheduler_tx, SchedulerCommand::ReplaceEndpoints(endpoints));
+                // rather than waiting out the remaining cadence. A refused
+                // replacement is retained and retried on later engine turns.
+                self.request_scheduler_replacement(scheduler_tx, endpoints);
                 (true, None)
             }
             Err(error) => {
@@ -904,24 +952,21 @@ impl Engine {
     }
 }
 
-/// Ask the poll task for an early poll, without ever parking the caller.
+/// Ask the poll task for an early refresh, without ever parking the caller.
 ///
-/// A `SchedulerCommand` is a *request*, never state: the poll task keeps the
-/// endpoint list it was given and applies the command when it next receives
-/// one, and `Refresh` only asks to skip ahead to the next poll. The channel is
-/// bounded and the scheduler reads commands only *between* generations, so a
-/// full channel simply means a generation is in flight — and the fixed cadence
-/// polls anyway.
+/// A `Refresh` is a *request*, never state: the poll task keeps the endpoint
+/// list it was given, and a refresh only asks to skip ahead to the next poll.
+/// The channel is bounded and the scheduler reads commands only *between*
+/// generations, so a full channel simply means a generation is in flight — and
+/// the fixed cadence polls anyway, which is why a refused refresh is safe to
+/// drop. Endpoint replacements are durable state and are retained by
+/// [`Engine::request_scheduler_replacement`] instead.
 ///
 /// A blocking `send().await` on this path would park the single engine task
 /// that owns the fleet, applies cron and `EggPool` results, and writes every
 /// frontend's document. That freezes every attached TUI for the rest of the
 /// generation and leaves a `Shutdown` request unread, so a refusal here costs
 /// at most the early poll — never the fan-out.
-///
-/// Silent by construction: the client daemon has no subscriber, so a dropped
-/// early poll is indistinguishable in the product from the cadence poll it
-/// replaces.
 fn request_scheduler_poll(
     scheduler_tx: &mpsc::Sender<SchedulerCommand>,
     command: SchedulerCommand,
@@ -1898,6 +1943,7 @@ mod tests {
             cron_dirty: false,
             cron_revision: 0,
             store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
         };
 
         // A channel with no receiver: the scheduler task is gone and every
@@ -1911,20 +1957,55 @@ mod tests {
             1,
             "the fleet must be reconciled even when the poll request is dropped"
         );
+        assert!(
+            engine.pending_scheduler_replacement.is_none(),
+            "a closed scheduler channel cannot accept a retained replacement"
+        );
 
-        // And a *full* (not closed) channel is equally harmless.
-        let (scheduler_tx, _scheduler_rx) = mpsc::channel::<SchedulerCommand>(1);
+        // A *full* channel retains the replacement and retries once a slot
+        // opens; the newest list supersedes an older pending one.
+        let (scheduler_tx, mut scheduler_rx) = mpsc::channel::<SchedulerCommand>(1);
         scheduler_tx
             .try_send(SchedulerCommand::Refresh)
             .expect("the single slot is free");
-        request_scheduler_poll(
-            &scheduler_tx,
-            SchedulerCommand::ReplaceEndpoints(Vec::new()),
-        );
+        let (accepted, detail) = engine.reload_config(&mut fleet, &hub, &scheduler_tx);
+        assert!(accepted, "the reload itself still succeeds: {detail:?}");
         assert_eq!(
             fleet.systems.len(),
             1,
-            "a refused early poll must not cost the daemon its own work"
+            "a refused replacement must not cost the daemon its own work"
+        );
+        assert!(
+            engine.pending_scheduler_replacement.is_some(),
+            "the refused endpoint replacement is retained"
+        );
+        engine.request_scheduler_replacement(&scheduler_tx, Vec::new());
+        assert_eq!(
+            engine.pending_scheduler_replacement.as_ref().map(Vec::len),
+            Some(0),
+            "a newer refused replacement supersedes the older one"
+        );
+
+        assert!(matches!(
+            scheduler_rx
+                .try_recv()
+                .expect("the queued refresh is there"),
+            SchedulerCommand::Refresh
+        ));
+        engine.flush_pending_scheduler_replacement(&scheduler_tx);
+        match scheduler_rx
+            .try_recv()
+            .expect("the retained replacement is delivered once a slot opens")
+        {
+            SchedulerCommand::ReplaceEndpoints(replacement) => assert!(
+                replacement.is_empty(),
+                "the newest replacement is the one delivered"
+            ),
+            SchedulerCommand::Refresh => panic!("expected a replacement, got Refresh"),
+        }
+        assert!(
+            engine.pending_scheduler_replacement.is_none(),
+            "delivered replacement is cleared"
         );
     }
 
@@ -1988,6 +2069,7 @@ mod tests {
             cron_dirty: false,
             cron_revision: 0,
             store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
         };
 
         // Open the pane on a one-hour window, then ask for a longer one.
@@ -2093,6 +2175,7 @@ mod tests {
             cron_dirty: false,
             cron_revision: 0,
             store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
         };
 
         assert!(
@@ -2824,6 +2907,7 @@ mod tests {
             cron_dirty: false,
             cron_revision: hub.cron_intents().revision(),
             store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
         };
 
         assert!(
@@ -3504,6 +3588,7 @@ mod tests {
             cron_dirty: false,
             cron_revision: 0,
             store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
         };
 
         // The cron worker is gone: it held the only sender.
@@ -3579,6 +3664,7 @@ mod tests {
             cron_dirty: false,
             cron_revision: 0,
             store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
         };
 
         // The cron worker is alive, so the cron arm cannot end the loop.

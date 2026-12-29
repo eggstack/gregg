@@ -248,10 +248,19 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Option<Drain> {
     })
 }
 
+/// How long a completed manager call waits for its readers to finish.
+const OUTPUT_SETTLE_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// Collect one drained pipe, reporting whether the cap discarded bytes.
 fn settle(drain: Option<Drain>) -> (Vec<u8>, bool) {
+    settle_with(drain, OUTPUT_SETTLE_TIMEOUT)
+}
+
+/// Bounded settle: an inherited writer can keep a pipe open after the direct
+/// child exits, and waiting on it must not hang the caller forever.
+fn settle_with(drain: Option<Drain>, timeout: Duration) -> (Vec<u8>, bool) {
     match drain {
-        Some(Drain { bytes }) => match bytes.recv() {
+        Some(Drain { bytes }) => match bytes.recv_timeout(timeout) {
             Ok(buffer) => {
                 let clipped = buffer.len() > MAX_MANAGER_OUTPUT_BYTES;
                 (buffer, clipped)
@@ -396,6 +405,18 @@ mod tests {
             !is_lossless(b"ok", b"", false, true),
             "a clipped stderr must not be reported lossless"
         );
+    }
+
+    #[test]
+    fn settle_is_bounded_when_a_writer_holds_the_pipe_open() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let started = Instant::now();
+        let (bytes, clipped) =
+            settle_with(Some(Drain { bytes: receiver }), Duration::from_millis(25));
+        assert_eq!(bytes, [] as [u8; 0]);
+        assert!(clipped, "an unsettled pipe must be reported lossy");
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        drop(sender);
     }
 
     #[test]

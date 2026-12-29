@@ -608,6 +608,12 @@ impl ScheduledJobConfig {
         if self.name.chars().count() > MAX_JOB_NAME_CHARS {
             errors.push(format!("name exceeds {MAX_JOB_NAME_CHARS} characters"));
         }
+        if self.name.len() > gregg_protocol::MAX_SCHEDULER_JOB_NAME_BYTES {
+            errors.push(format!(
+                "name exceeds {} UTF-8 bytes",
+                gregg_protocol::MAX_SCHEDULER_JOB_NAME_BYTES
+            ));
+        }
         if self.name.chars().any(char::is_control) {
             errors.push("name contains control characters".to_owned());
         }
@@ -1180,6 +1186,24 @@ mod tests {
             .iter()
             .any(|v| v.to_string().contains("unsupported on Windows")));
         assert_eq!(config.validate_for(JobPlatform::Unix).len(), 0);
+    }
+
+    #[test]
+    fn multibyte_job_name_within_char_bound_must_fit_byte_bound() {
+        let mut config = Config::default();
+        let name = "\u{4f60}".repeat(43);
+        assert!(name.chars().count() <= MAX_JOB_NAME_CHARS);
+        assert!(name.len() > gregg_protocol::MAX_SCHEDULER_JOB_NAME_BYTES);
+        config.jobs = vec![test_job(&name)];
+        let errors = config
+            .validate()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(
+            errors.iter().any(|error| error.contains("UTF-8 bytes")),
+            "expected byte-bound error, got {errors:?}"
+        );
     }
 
     #[test]

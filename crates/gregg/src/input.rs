@@ -111,6 +111,12 @@ fn convert_crossterm_event(event: &crossterm::event::Event) -> Option<Event> {
 fn convert_crossterm_key(ck: crossterm::event::KeyEvent) -> Option<CrateKeyEvent> {
     use crossterm::event::KeyCode;
 
+    // Crossterm reports Press/Repeat/Release on platforms that support key
+    // release; only actuations are actions, or every keypress would double-fire.
+    if matches!(ck.kind, crossterm::event::KeyEventKind::Release) {
+        return None;
+    }
+
     let key = match ck.code {
         KeyCode::Char(c) => Key::Char(c),
         KeyCode::Enter => Key::Enter,
@@ -186,6 +192,22 @@ mod tests {
         let result = convert_crossterm_key(ck).unwrap();
         assert_eq!(result.key, Key::Char('G'));
         assert!(result.shift);
+    }
+
+    #[test]
+    fn key_release_events_are_ignored() {
+        let release = crossterm::event::KeyEvent::new_with_kind(
+            crossterm::event::KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::empty(),
+            crossterm::event::KeyEventKind::Release,
+        );
+        assert!(convert_crossterm_key(release).is_none());
+        let press = crossterm::event::KeyEvent::new_with_kind(
+            crossterm::event::KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::empty(),
+            crossterm::event::KeyEventKind::Press,
+        );
+        assert!(convert_crossterm_key(press).is_some());
     }
 
     #[test]

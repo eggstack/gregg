@@ -166,13 +166,13 @@ pub fn render_systemd_user_unit(target: &StartupTarget) -> String {
     format!(
         "[Unit]\n\
          Description=Gregg client daemon ({identity})\n\
-         # Restarts on failure; the daemon is a long-lived background observer.\n\
-         Restart=always\n\
-         RestartSec=5\n\
          \n\
          [Service]\n\
          Type=simple\n\
          ExecStart={exec}\n\
+         # Restarts on failure; the daemon is a long-lived background observer.\n\
+         Restart=always\n\
+         RestartSec=5\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
@@ -187,7 +187,13 @@ pub fn render_systemd_user_unit(target: &StartupTarget) -> String {
 /// a shell would do.
 #[must_use]
 pub fn quote_systemd(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    // systemd expands \`%\` specifiers and \`$\` variables after unquoting, so a
+    // literal percent or dollar must be doubled.
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+        .replace('$', "$$");
     format!("\"{escaped}\"")
 }
 
@@ -201,24 +207,37 @@ pub fn parse_systemd_exec_start(text: &str) -> Option<(PathBuf, Option<PathBuf>)
         .lines()
         .find_map(|line| line.trim().strip_prefix("ExecStart="))?;
     let line = line.trim();
+    let chars: Vec<char> = line.chars().collect();
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
     let mut escaped = false;
-    for character in line.chars() {
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
         if escaped {
             current.push(character);
             escaped = false;
+            index += 1;
         } else if character == '\\' {
             escaped = true;
+            index += 1;
         } else if character == '"' {
             quoted = !quoted;
+            index += 1;
+        } else if (character == '%' || character == '$') && chars.get(index + 1) == Some(&character)
+        {
+            // Undo the systemd literal escape for \`%\` and \`$\`.
+            current.push(character);
+            index += 2;
         } else if character.is_whitespace() && !quoted {
             if !current.is_empty() {
                 parts.push(std::mem::take(&mut current));
             }
+            index += 1;
         } else {
             current.push(character);
+            index += 1;
         }
     }
     if !current.is_empty() {
@@ -254,14 +273,60 @@ pub fn systemd_unit_ownership(text: &str, executable: &Path, config: &Path) -> A
 
 // ── Linux fallback: managed user crontab ─────────────────────────────────
 
+/// The exact marker line that identifies this config's managed cron block.
+#[must_use]
+pub fn cron_marker(identity: &str) -> String {
+    format!("# gregg-client-daemon {identity}")
+}
+
+fn is_gregg_cron_marker(line: &str) -> bool {
+    line.trim_end()
+        .strip_prefix("# gregg-client-daemon ")
+        .is_some_and(|identity| !identity.trim().is_empty())
+}
+
+/// Whether a line has the shape of a managed `@reboot` daemon command.
+///
+/// The line after a marker is only skipped when it is this shape: an operator
+/// who edited or orphaned the marker and put their own job after it must not
+/// have that job swallowed by a reinstall or uninstall.
+fn is_managed_cron_command(line: &str) -> bool {
+    line.starts_with("@reboot ")
+        && line.contains(" --config ")
+        && line.ends_with(" daemon run >> /dev/null 2>&1")
+}
+
+fn cron_command_words(executable: &Path, config: &Path) -> String {
+    format!(
+        "{} --config {} daemon run",
+        shell_quote(&executable.to_string_lossy()),
+        shell_quote(&config.to_string_lossy()),
+    )
+}
+
+fn cron_command_line(executable: &Path, config: &Path) -> String {
+    format!(
+        "@reboot {} >> /dev/null 2>&1",
+        cron_command_words(executable, config)
+    )
+}
+
+/// Whether a line is one of the exact command forms this target renders,
+/// without requiring the marker line.
+fn is_owned_cron_command(line: &str, executable: &Path, config: &Path) -> bool {
+    let words = cron_command_words(executable, config);
+    line == words
+        || line == format!("@reboot {words}")
+        || line == format!("@reboot {words} >> /dev/null 2>&1")
+}
+
 /// The `@reboot` line that starts the client daemon for this config.
 #[must_use]
 pub fn render_cron_watchdog(target: &StartupTarget) -> String {
     format!(
-        "# gregg-client-daemon {}\n@reboot {} --config {} daemon run >> /dev/null 2>&1\n",
-        target.identity,
-        shell_quote(&target.executable.to_string_lossy()),
-        shell_quote(&target.config.to_string_lossy()),
+        "{}\n{}\n",
+        cron_marker(&target.identity),
+        cron_command_line(&target.executable, &target.config),
     )
 }
 
@@ -286,33 +351,23 @@ pub fn cron_block_ownership(crontab: &str, executable: &Path, config: &Path) -> 
     if crontab.is_empty() {
         return ArtifactOwnership::Absent;
     }
-    let wanted = format!(
-        "{} --config {} daemon run",
-        shell_quote(&executable.to_string_lossy()),
-        shell_quote(&config.to_string_lossy()),
-    );
-    let ours = crontab
-        .lines()
-        .any(|line| line.starts_with("# gregg-client-daemon "))
-        && crontab.lines().any(|line| line.contains(&wanted));
-    if ours {
+    let lines: Vec<&str> = crontab.lines().collect();
+    // The exact expected command line is ownership evidence whether it carries
+    // our marker or was written by hand without one. A substring match is not
+    // evidence: a comment or another job that merely mentions the same words
+    // must not classify the table as ours.
+    if lines
+        .iter()
+        .any(|line| is_owned_cron_command(line, executable, config))
+    {
         return ArtifactOwnership::Owned;
     }
-    // A Gregg block exists but names something else: it belongs to another
+    // A Gregg marker that does not name our exact command belongs to another
     // config and must be preserved rather than rewritten around.
-    let any_ours = crontab
-        .lines()
-        .any(|l| l.starts_with("# gregg-client-daemon "));
-    if any_ours {
+    if lines.iter().any(|line| is_gregg_cron_marker(line)) {
         return ArtifactOwnership::Foreign;
     }
-    // Our command without our marker is an unmarked hand-written line. It is
-    // ours in substance and matched by identity, so it is removable.
-    if crontab.lines().any(|line| line.contains(&wanted)) {
-        ArtifactOwnership::Owned
-    } else {
-        ArtifactOwnership::Unknown
-    }
+    ArtifactOwnership::Unknown
 }
 
 // ── macOS: LaunchAgent ───────────────────────────────────────────────────
@@ -968,27 +1023,33 @@ fn crontab_write_outcome(
 /// alone. Pure, so the merge is testable without a crontab.
 #[must_use]
 pub fn merge_cron_block(existing: &str, block: &str) -> String {
-    let marker = block
-        .lines()
-        .find_map(|line| line.strip_prefix("# gregg-client-daemon "))
-        .map(|identity| format!("# gregg-client-daemon {identity}"));
-    let Some(marker) = marker else {
+    let mut block_lines = block.lines();
+    let Some(marker) = block_lines
+        .next()
+        .filter(|line| is_gregg_cron_marker(line))
+        .map(str::trim_end)
+    else {
         return existing.to_owned();
     };
+    if !block_lines.next().is_some_and(is_managed_cron_command) {
+        return existing.to_owned();
+    }
     let mut kept: Vec<&str> = Vec::new();
     let mut skip_command = false;
     for line in existing.lines() {
         if skip_command {
-            // A managed block is exactly two lines: the marker and the single
-            // `@reboot` command line `render_cron_watchdog` emits after it. The
-            // block is appended last, so a job the operator later adds with
-            // `crontab -e` lands *after* it with no blank line to scan for.
-            // Consuming exactly this one line — and no more — is what keeps
-            // that job out of the skip state and off the rewrite.
+            // A managed block is the marker and the single `@reboot` command
+            // line `render_cron_watchdog` emits after it. The marker match is
+            // exact, so another config whose identity merely starts with ours
+            // is not mistaken for this block. Only a managed command is
+            // skipped: a user job that now follows an edited or orphaned
+            // marker must survive.
             skip_command = false;
-            continue;
+            if is_managed_cron_command(line) {
+                continue;
+            }
         }
-        if line.starts_with(&marker) {
+        if line.trim_end() == marker {
             skip_command = true;
             continue;
         }
@@ -1008,23 +1069,51 @@ pub fn merge_cron_block(existing: &str, block: &str) -> String {
     merged
 }
 
-/// Remove this config's managed cron block, leaving everything else alone.
+/// Remove only the marker-owned block for this identity, leaving everything
+/// else alone.
+///
+/// This is identity-scoped and cannot remove an unmarked line, because it does
+/// not know the target executable or config; uninstall uses
+/// [`remove_cron_block_for`] instead.
 #[must_use]
 pub fn remove_cron_block(existing: &str, identity: &str) -> (String, bool) {
-    let marker = format!("# gregg-client-daemon {identity}");
+    remove_cron_block_inner(existing, &cron_marker(identity), None)
+}
+
+/// Remove this target's exact marker-owned block and any exact unmarked
+/// owned command line, leaving every other job alone.
+#[must_use]
+pub fn remove_cron_block_for(existing: &str, target: &StartupTarget) -> (String, bool) {
+    remove_cron_block_inner(
+        existing,
+        &cron_marker(&target.identity),
+        Some((&target.executable, &target.config)),
+    )
+}
+
+fn remove_cron_block_inner(
+    existing: &str,
+    marker: &str,
+    owned_command: Option<(&Path, &Path)>,
+) -> (String, bool) {
     let mut kept: Vec<&str> = Vec::new();
     let mut skip_command = false;
     let mut removed = false;
     for line in existing.lines() {
         if skip_command {
-            // Exactly the command line the marker announced — see
-            // `merge_cron_block`. Anything the operator appended after the
-            // block must survive an uninstall too.
             skip_command = false;
+            if is_managed_cron_command(line) {
+                continue;
+            }
+        }
+        if line.trim_end() == marker {
+            skip_command = true;
+            removed = true;
             continue;
         }
-        if line.starts_with(&marker) {
-            skip_command = true;
+        if owned_command
+            .is_some_and(|(executable, config)| is_owned_cron_command(line, executable, config))
+        {
             removed = true;
             continue;
         }
@@ -1101,15 +1190,11 @@ pub fn inspect_with(target: &StartupTarget, method: StartupMethod) -> UninstallS
             };
             return UninstallStep {
                 artifact: PathBuf::from("(user crontab)"),
-                // A crontab is one shared file, so a foreign Gregg block or an
-                // unparseable crontab is preserved wholesale rather than
-                // rewritten around.
-                action: match ownership {
-                    ArtifactOwnership::Foreign | ArtifactOwnership::Unknown => {
-                        UninstallAction::PreservedForeign
-                    }
-                    other => action_for(&other),
-                },
+                // A crontab is one shared file, but removal rewrites it only
+                // for the exact owned block or exact owned command line.
+                // Foreign and unknown tables are both preserved, with their
+                // distinct actions so a diagnostic can tell them apart.
+                action: action_for(&ownership),
             };
         }
     };
@@ -1205,7 +1290,7 @@ pub fn uninstall_with(
         }
         StartupMethod::Cron => {
             let existing = run_crontab()?;
-            let (remaining, removed) = remove_cron_block(&existing, &target.identity);
+            let (remaining, removed) = remove_cron_block_for(&existing, target);
             if removed {
                 write_crontab(&remaining)?;
             }
@@ -1334,9 +1419,25 @@ mod tests {
             systemd_unit_ownership(&unit, &target.executable, &target.config),
             ArtifactOwnership::Owned
         );
-        // The unit is user-scoped and restarts itself.
+        // The unit is user-scoped and restarts itself from the service
+        // section, where systemd actually reads Restart=/RestartSec=.
         assert!(unit.contains("WantedBy=default.target"));
-        assert!(unit.contains("Restart=always"));
+        let unit_section = unit
+            .split("[Unit]")
+            .nth(1)
+            .and_then(|rest| rest.split("[Service]").next())
+            .expect("unit section is present");
+        let service_section = unit
+            .split("[Service]")
+            .nth(1)
+            .and_then(|rest| rest.split("[Install]").next())
+            .expect("service section is present");
+        assert!(
+            !unit_section.contains("Restart="),
+            "Restart directives belong in [Service]: {unit}"
+        );
+        assert!(service_section.contains("Restart=always"));
+        assert!(service_section.contains("RestartSec=5"));
     }
 
     #[test]
@@ -1393,6 +1494,28 @@ mod tests {
             let (parsed_exe, parsed_config) = parse_systemd_exec_start(&unit).expect("round trips");
             assert_eq!(parsed_exe, expected, "executable survives {raw:?}");
             assert_eq!(parsed_config, Some(expected), "config survives {raw:?}");
+        }
+    }
+
+    #[test]
+    fn systemd_quoting_escapes_specifiers_and_variables() {
+        let specifiers = "/home/ann/%h/$USER/%%/$$";
+        let quoted = quote_systemd(specifiers);
+        assert!(quoted.contains("%%h"), "% must be doubled: {quoted}");
+        assert!(quoted.contains("$$USER"), "$ must be doubled: {quoted}");
+        assert!(quoted.contains("%%%%"), "each % doubles: {quoted}");
+        assert!(quoted.contains("$$"), "each $ doubles: {quoted}");
+        for raw in [
+            "/home/ann/100%%/gregg",
+            "/home/ann/$HOME/gregg",
+            "/home/ann/%h/$$/gregg",
+        ] {
+            let quoted = quote_systemd(raw);
+            let unit = format!("[Service]\nExecStart={quoted} --config {quoted} daemon run\n");
+            let (parsed_exe, parsed_config) =
+                parse_systemd_exec_start(&unit).expect("systemd escapes round trip");
+            assert_eq!(parsed_exe, PathBuf::from(raw));
+            assert_eq!(parsed_config, Some(PathBuf::from(raw)));
         }
     }
 
@@ -1535,6 +1658,78 @@ mod tests {
         assert_eq!(
             cron_block_ownership(&merged, &target.executable, &target.config),
             ArtifactOwnership::Owned
+        );
+    }
+
+    #[test]
+    fn cron_ownership_requires_an_exact_command_not_a_substring() {
+        let target = target("0123456789abcdef");
+        let words = format!(
+            "{} --config {} daemon run",
+            shell_quote(&target.executable.to_string_lossy()),
+            shell_quote(&target.config.to_string_lossy()),
+        );
+        let commented = format!("# note: {words}\n");
+        assert_eq!(
+            cron_block_ownership(&commented, &target.executable, &target.config),
+            ArtifactOwnership::Unknown,
+            "a comment mentioning the command is not ownership evidence"
+        );
+        for claimed in [
+            words.clone(),
+            format!("@reboot {words}"),
+            format!("@reboot {words} >> /dev/null 2>&1"),
+        ] {
+            let table = format!("0 5 * * * /usr/bin/backup\n{claimed}\n");
+            assert_eq!(
+                cron_block_ownership(&table, &target.executable, &target.config),
+                ArtifactOwnership::Owned,
+                "an exact unmarked owned command line is ours: {claimed}"
+            );
+            let (remaining, removed) = remove_cron_block_for(&table, &target);
+            assert!(removed, "the exact unmarked command line is removable");
+            assert!(remaining.contains("/usr/bin/backup"));
+            assert!(!remaining.contains("daemon run"));
+        }
+    }
+
+    #[test]
+    fn a_prefix_identity_does_not_own_a_longer_identity_block() {
+        let short = target("abc");
+        let long = target("abcdef");
+        let block = render_cron_watchdog(&long);
+        let (remaining, removed) = remove_cron_block(&block, &short.identity);
+        assert!(!removed, "a longer identity is a different config");
+        assert!(remaining.contains(&long.identity));
+        assert!(remaining.contains("daemon run"));
+
+        let merged = merge_cron_block(&block, &render_cron_watchdog(&short));
+        assert_eq!(
+            merged.matches("daemon run").count(),
+            2,
+            "the longer-identity block must survive a merge for the shorter one: {merged}"
+        );
+        assert!(merged.contains(&format!("# gregg-client-daemon {}", long.identity)));
+        assert!(merged.contains(&format!("# gregg-client-daemon {}", short.identity)));
+    }
+
+    #[test]
+    fn a_job_after_an_orphaned_marker_survives_merge_and_removal() {
+        let target = target("0123456789abcdef");
+        let orphaned = format!(
+            "# gregg-client-daemon {}\n0 5 * * * /usr/bin/backup\n",
+            target.identity
+        );
+        let merged = merge_cron_block(&orphaned, &render_cron_watchdog(&target));
+        assert!(
+            merged.contains("/usr/bin/backup"),
+            "an edited/orphaned marker must not swallow the operator's job: {merged}"
+        );
+        let (remaining, changed) = remove_cron_block(&orphaned, &target.identity);
+        assert!(changed);
+        assert!(
+            remaining.contains("/usr/bin/backup"),
+            "removal must preserve the job after an orphaned marker: {remaining}"
         );
     }
 

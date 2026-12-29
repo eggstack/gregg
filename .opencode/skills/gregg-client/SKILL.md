@@ -82,7 +82,10 @@ reads no config file and opens no network connection.
   `daemon status`/`stop` identify their target without a PID file.
 - **Fan-out:** `watch` slot, serialized **once** per publication. A slow
   frontend skips to the newest generation (documents are complete). Control
-  acks ride a small per-connection channel.
+  acks ride a small per-connection channel. A frontend serializes its own
+  requests against the connection's single queued slot (`FrameStream` flushes
+  outbound bytes each iteration and pulls the next request only once the slot is
+  clear), so a backpressured request cannot overwrite another.
 - **Ordering:** the `Hello` is always the first frame. Never write a document
   before the handshake is answered — a frontend identifies its daemon by its
   first frame, and the handshake reply already carries the current state.
@@ -111,23 +114,31 @@ Bare `gregg` ensures the daemon exists, so nobody has to start a background
 process first.
 
 1. Bounded handshake probe.
-2. **Absent only** -> take the config-specific launch lock (an advisory OS lock
-   via `spawn_blocking`, held only across probe/spawn/readiness), **re-probe and
-   re-classify** under it, detached-spawn the exact current executable with
-   `--config <path> daemon run`, wait boundedly for readiness, attach.
+2. **Absent or replaceable** -> take the config-specific launch lock (an advisory
+   OS lock via `spawn_blocking`, held only across probe/rotate/spawn/readiness),
+   **re-probe and re-classify** under it, rotate an older owned daemon (stop +
+   wait gone), then detached-spawn the exact current executable with
+   `--config <path> daemon run`, wait boundedly for readiness **while still
+   holding the lock**, then attach. After a rotation, attach only after the fresh
+   spawn succeeds; the stopped endpoint cannot answer.
 3. Anything else — refusal, silence, malformed frame, foreign peer — is reported
    and starts nothing. A newer owned daemon is reported with upgrade guidance
-   rather than killed; an older one is rotated.
+   rather than killed.
 
 Never add a PID file or a global daemon registry. The lock file is never unlinked
-and never read as a signal.
+and never read as a signal. On Unix it sits beside the endpoint; on Windows the
+endpoint is a `\\.\pipe\` name, not a filesystem path, so the lock is a per-user
+temporary file named from the config identity.
 
 Only `NotFound` and `ConnectionRefused` are plain absence. Any other `Io`
 (`EMFILE`/`ENFILE`, `EACCES` on the socket, an endpoint already held) is **not**
-absence and must not authorize a spawn. `restart` follows the same rule for its
-own window: take the launch lock *before* deciding to stop anything, re-decide
-running-or-not from inside it, and propagate the readiness result rather than
-discarding it.
+absence and must not authorize a spawn; when Unix `ipc::connect` has several
+candidates, the first non-absence failure is reported ahead of a later
+candidate's absence. `restart` follows the same rule for its own window: take
+the launch lock *before* deciding to stop anything, re-decide running-or-not from
+inside it, and propagate the readiness result rather than discarding it.
+`restart_with_executable` is the path `gregg update` uses so the exact new
+binary, captured before replacement, is launched.
 
 **User-scoped startup only** (`clientd::startup`): `systemctl --user`, a
 `~/Library/LaunchAgents` agent, a current-user Startup-folder entry, or a managed
@@ -135,7 +146,16 @@ user crontab watchdog. Never a system unit, never `LocalService` SCM, never
 `sudo`; a root install registers nothing. Render/parse/ownership are pure and
 tested; only the manager calls touch the OS, through `startup_support`'s fixed
 allowlist with no shell and a bounded wait. `Unknown` ownership is preserved
-exactly like `Foreign`.
+exactly like `Foreign`. The generated systemd user unit puts
+`Restart=always`/`RestartSec=5` in `[Service]`, never `[Unit]`, and
+`quote_systemd` escapes `%` as `%%` and `$` as `$$` (the `ExecStart` parser
+decodes both).
+
+**Managed cron ownership is exact.** A marker owns only the next line when it
+has the managed `@reboot … daemon run` shape; marker identity is matched
+exactly (no prefix match); an unmarked line is owned only when it is exactly one
+of the rendered command forms, and uninstall removes that exact line too. An
+orphaned or edited marker never swallows the operator's next job.
 
 **A crontab is never rewritten from an unverified read.** `crontab -` replaces
 the whole table, so a manager failure must never read as "you have no jobs": only
@@ -145,19 +165,25 @@ over-cap read is an error naming `gregg daemon startup instructions`. This is al
 why `startup_support::run_bounded` drains the child's pipes *while it runs* — a
 pipe holds about 64 KiB, so a larger `crontab -l` would block in `write(2)`,
 get killed at the timeout, and land in exactly that "failure == absence" case.
+A completed manager call settles its readers with a fixed 250 ms timeout and
+treats an unsettled pipe as clipped (fail-closed), so an inherited writer cannot
+hang the operator command.
 
-**Update** identifies, prepares, verifies, then stops/replaces/relaunches, and
-reports a failed relaunch as partial success — including a relaunch that started
-but never became ready, since readiness is the result of a restart. **Uninstall** plans first (the
-plan names the startup entry and the running daemon), stops only an identified
-owned daemon, removes only a provably owned entry, and blocks executable
-deletion when it cannot confidently stop a running daemon.
+**Update** identifies, prepares, verifies, captures the invoked executable
+before replacement, then stops/replaces/relaunches by that exact path under the
+launch lock, and reports a failed relaunch as partial success — including a
+relaunch that started but never became ready, since readiness is the result of a
+restart. **Uninstall** plans first (the plan names the startup entry and the
+running daemon), checks write permissions before quiescing or removing any
+startup entry, stops only an identified owned daemon, removes only a provably
+owned entry, and blocks executable deletion when it cannot confidently stop a
+running daemon.
 
 ### Event loop
 
 The main event loop uses `tokio::select!` biased to process:
-1. **User input events** from crossterm → translate to actions → apply to presentation state, forward daemon-bound requests (input before frames so a flood of documents cannot starve `Quit`)
-2. **Daemon frames** → `Snapshot` is adopted; `Hello`/`ControlAck` are not render-visible; `ShuttingDown`/`VersionMismatch`/`ProtocolError` exit with the daemon's reason
+1. **User input events** from crossterm → translate to actions → apply to presentation state, forward daemon-bound requests (input before frames so a flood of documents cannot starve `Quit`). Key `Release` events are ignored (only Press/Repeat actuate), and the event stream is created before entering raw terminal mode so an init failure cannot strand the terminal.
+2. **Daemon frames** → `Snapshot` is adopted (and retries a refused EggPool intent and re-offers a refused cron intent); `Hello`/`ControlAck` are not render-visible; `ShuttingDown`/`VersionMismatch`/`ProtocolError` exit with the daemon's reason
 3. **Highlight deadline** (`tokio::time::Sleep` arm; Plan 087) — when armed by a selection-changing Systems action, it dispatches `Action::ClearSelectionHighlight` roughly ten seconds later so the reverse-video styling disappears even when no other event fires.
 
 The loop draws the initial frame immediately and then gates complete-frame
@@ -183,7 +209,12 @@ Config → Endpoint list → PollScheduler → PollBatch channel → FleetState 
 ```
 
 **Scheduler** (`scheduler.rs`):
-- `SchedulerCommand::Refresh` and `SchedulerCommand::ReplaceEndpoints(Vec<Endpoint>)`
+- `SchedulerCommand::Refresh` and `SchedulerCommand::ReplaceEndpoints(Vec<Endpoint>)`;
+  the engine sends both with `try_send` and never parks, but a refused
+  `ReplaceEndpoints` is retained as one latest pending replacement and retried
+  on every engine turn until accepted (or cleared when the scheduler channel
+  closes). `Refresh` stays lossy because the fixed cadence covers it; a newer
+  replacement supersedes an older pending one.
 - One isolated poll task per endpoint; semaphore bounds active polls
 - Task panic converted to `Cancelled` result
 - Generation numbers increase monotonically; stale batches rejected
@@ -386,7 +417,8 @@ The DISK aggregate suffix is rendered as `<used bytes> / <total bytes>`
 so the slash denominator matches the percentage; explicit
 caller-available capacity remains part of the normalized model and is
 surfaced through the expanded drive detail rows. Unavailable rows
-render `—` rather than fabricating `0.0%`. Plan 086 threads the fleet
+render `—` rather than fabricating `0.0%`, and any non-finite percentage
+input renders the same unavailable marker. Plan 086 threads the fleet
 `MetricFleetLayout` through `resolve_system_suffixes` (via the shared
 `metric_prefix_width` helper) so mixed `SWP`/`COMMIT` fleets budget
 and render suffixes against the same structural prefix width.
@@ -443,7 +475,9 @@ layout falls back to the next narrower tier before any numeric column
 is clipped. Plan 086 widens the HOST budget to include every visible
 system name (online/offline/pending) and decouples status-row width
 budgeting from the online numeric table so offline/pending rows never
-collapse to anonymous status text.
+collapse to anonymous status text. The composed offline status suffix is
+truncated to the row width before the HOST budget is computed, so a narrow
+terminal keeps the offline-kind prefix visible without overflowing the row.
 
 Condensed layout preparation preformats each online system once per render and
 borrows configured names/hosts for width measurement. Normal metric rows use a
@@ -459,7 +493,8 @@ edit still invalidates a memoized row.
 
 Endpoint parsing canonicalizes IPv6 link-local zone identifiers to the
 URL-safe `%25` separator before persistence, accepting both `%eth0` and
-`%25eth0` input spellings.
+`%25eth0` input spellings. `resolve_config_path` absolutizes a relative explicit
+`--config` path before the store, daemon identity, and startup target are built.
 Bracketed endpoint syntax is reserved for IPv6 literals. URL helpers propagate
 host-normalization errors rather than constructing URLs from raw invalid text.
 
@@ -481,9 +516,12 @@ name = "Web Server 01"
 Cross-process locking: `flock(2)` (Unix) / `LockFileEx` (Windows) on `<config>.lock`.
 Only contention is retried: the Unix path inspects `errno` and accepts
 `EWOULDBLOCK`/`EAGAIN`, surfacing `EBADF`/`EINVAL`/`ENOLCK`/`ENOTSUP` as
-`ConfigError::Io` instead of a 5-second `LockTimeout`. Every persistence path
-(`mutate`, `mutate_with_result`, `edit_transaction`, and the public
-`ConfigStore::write`) takes the same in-process mutex and file lock.
+`ConfigError::Io` instead of a 5-second `LockTimeout`; the Windows path reads
+`GetLastError` and retries only `ERROR_LOCK_VIOLATION` (`0x21`) and
+`ERROR_IO_INCOMPLETE` (`0x3E4`), surfacing every other code as `ConfigError::Io`
+with the raw OS error. Every persistence path (`mutate`, `mutate_with_result`,
+`edit_transaction`, and the public `ConfigStore::write`) takes the same
+in-process mutex and file lock.
 Config mutation is synchronous and potentially blocking; the CLI runs it before
 starting Tokio, and async callers must use a blocking thread.
 
@@ -493,7 +531,9 @@ so a hand-edited config fails validation rather than surfacing later as a
 scheme/path/query/fragment/credentials/brackets/whitespace/control, and `name`
 rejects surrounding whitespace, control bytes, and `@ : /` (matching
 `endpoint::validate_name`). `gregg eggpool add` accepts IPv6 zone IDs exactly
-like `gregg add` and stores the URL-safe `%25` form.
+like `gregg add` and stores the URL-safe `%25` form. `eggpool list` is read-only
+and is not classified as a config mutation, so it does not notify a running
+daemon.
 
 Only one EggPool endpoint may be configured. `eggpool add` without
 `--replace` reports the dedicated `EggpoolAlreadyConfigured` configuration
@@ -676,7 +716,8 @@ Ten rules govern this plane and are easy to break:
    not "fix" that by inventing a remote timezone — that needs a protocol change.
    The **schedule column** is compacted only when it fits: `0 3 * * *` renders
    `03:00` and `30 2 * * 3` renders `weekly Wed 02:30`, everything else stays
-   verbatim. "Compacted in shape" is not permission to rewrite — an all-digit
+   verbatim. Weekday `0`/`7` both map to `Sun`, `1..=6` to `Mon..=Sat`, and any
+   other single digit stays verbatim rather than being folded to a weekday. "Compacted in shape" is not permission to rewrite — an all-digit
    field can still overflow `u32`, and defaulting it to `0` rendered
    `99999999999999999999` as a confident `00:00`. A field that does not parse
    as a time keeps the operator's own text.

@@ -45,9 +45,10 @@ create the registration.
 ## Scheduled jobs
 
 Optional `[[jobs]]` entries run local commands on five-field cron schedules.
-Commands are argv arrays and run without an implicit shell. Jobs run as the
-daemon's OS user, one at a time. Load gates are supported on Unix; Windows
-supports time-based jobs only.
+Commands are argv arrays and run without an implicit shell. Job names are
+limited to 128 characters and 128 UTF-8 bytes. Jobs run as the daemon's OS
+user, one at a time. Load gates are supported on Unix; Windows supports
+time-based jobs only.
 
 Scheduler history is kept in memory and may include bounded command output. The
 HTTP listener is unauthenticated, so any host that can reach it can read that

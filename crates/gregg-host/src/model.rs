@@ -236,6 +236,20 @@ impl Default for CollectionLimits {
 /// via a saturated aggregate.
 pub const MAX_RATE_BYTES_PER_SEC: u64 = 1 << 40;
 
+/// Maximum plausible link capacity in bits per second.
+///
+/// Mirrors the wire bound so a native capacity reading can never trip v2
+/// validation; zero is treated as unknown rather than as a zero capacity.
+pub const MAX_CAPACITY_BITS_PER_SEC: u64 = 1 << 48;
+
+/// Clamp one optional native capacity into the validated wire shape.
+#[must_use]
+pub fn bounded_capacity(capacity: Option<u64>) -> Option<u64> {
+    capacity
+        .filter(|bps| *bps > 0)
+        .map(|bps| bps.min(MAX_CAPACITY_BITS_PER_SEC))
+}
+
 impl CollectionLimits {
     /// Bounds matching Gregg's current wire constants.
     #[must_use]
@@ -250,5 +264,21 @@ impl CollectionLimits {
             max_network_id_bytes: 512,
             max_network_name_bytes: 512,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_capacity_drops_zero_and_clamps_high_values() {
+        assert_eq!(bounded_capacity(None), None);
+        assert_eq!(bounded_capacity(Some(0)), None);
+        assert_eq!(bounded_capacity(Some(1)), Some(1));
+        assert_eq!(
+            bounded_capacity(Some(MAX_CAPACITY_BITS_PER_SEC + 1)),
+            Some(MAX_CAPACITY_BITS_PER_SEC)
+        );
     }
 }

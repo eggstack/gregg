@@ -126,8 +126,9 @@ impl FrontendSender {
     /// # Errors
     ///
     /// Returns [`FrontError::ChannelFull`] when the reader is not draining.
-    /// The operator's most recent request is the one that matters and it is
-    /// the one that gets through on the next read.
+    /// This is a bounded `try_send`, not a coalescing slot: the refused
+    /// request is dropped and the operator recovers by pressing `Ctrl-R` again
+    /// once the channel drains.
     pub fn request_reload(&self, generation: u64) -> Result<(), FrontError> {
         self.requests
             .try_send(DaemonRequest::ReloadConfig { generation })
@@ -298,10 +299,26 @@ impl FrameStream {
     /// channel contract.
     pub async fn next(&mut self) -> Result<FrontendFrame, FrontError> {
         loop {
-            while let Ok(request) = self.requests.try_recv() {
-                self.connection
-                    .write_frame(&request)
-                    .map_err(FrontError::Transport)?;
+            // Flush whatever the peer would not take earlier before considering
+            // another request. A backpressured request must never be appended
+            // behind a frame in flight, and the single queued slot belongs to
+            // the newest document rather than to an ordered request backlog.
+            let flushed = self
+                .connection
+                .flush_outbound()
+                .map_err(FrontError::Transport)?;
+            if flushed && self.connection.outbound_clear() {
+                if let Ok(request) = self.requests.try_recv() {
+                    self.connection
+                        .write_frame(&request)
+                        .map_err(FrontError::Transport)?;
+                    // Drive the frame as far as the peer accepts it now; the
+                    // next iteration finishes any tail before pulling another
+                    // request, so nothing can overwrite it.
+                    self.connection
+                        .flush_outbound()
+                        .map_err(FrontError::Transport)?;
+                }
             }
             if let Some(frame) = self
                 .connection
@@ -392,4 +409,107 @@ pub fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, FrontError> {
 #[must_use]
 pub fn placeholder_snapshot() -> FrontendSnapshot {
     FrontendSnapshot::empty(Vec::new())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::clientd::ipc;
+    use crate::clientd::protocol::{DaemonRequest, HelloPayload};
+    use std::time::Duration;
+
+    /// Three large requests cannot all fit in the socket at once. A request
+    /// that is still in flight must keep the following ones in the bounded
+    /// request channel, not overwrite them in the single latest-document slot.
+    #[tokio::test]
+    async fn backpressured_requests_are_written_in_order_without_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "gregg-frontend-writes-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("gregg-client-test.sock");
+
+        let mut listener = ipc::bind(std::slice::from_ref(&path)).expect("binds");
+        let link = FrontendLink::connect(std::slice::from_ref(&path)).expect("connects");
+        let (sender, mut frames) = link.split();
+
+        let big = "x".repeat(1024 * 1024);
+        for generation in 1..=3_u64 {
+            sender
+                .request_cron_intent(
+                    None,
+                    Some(&big),
+                    usize::try_from(generation).expect("test generation fits usize"),
+                    generation,
+                )
+                .expect("the bounded request channel has room");
+        }
+
+        let server = async {
+            let mut connection = listener.accept().await.expect("accepts");
+            let mut read_buffer = vec![0_u8; 64 * 1024];
+            let mut received = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while received.len() < 3 {
+                while let Some(frame) = connection
+                    .try_read_frame::<DaemonRequest>()
+                    .expect("frames stay parsed")
+                {
+                    received.push(frame);
+                }
+                if received.len() == 3 {
+                    break;
+                }
+                match connection.read_available(&mut read_buffer) {
+                    Ok(count) => connection
+                        .push_bytes(&read_buffer[..count])
+                        .expect("buffered bytes fit"),
+                    Err(TransportError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(error) => panic!("server read failed: {error}"),
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for the three requests"
+                );
+            }
+            connection
+                .write_frame(&FrontendFrame::Hello(Box::new(HelloPayload {
+                    protocol_version: PROTOCOL_VERSION,
+                    version: "test".to_owned(),
+                    daemon_id: "0123456789abcdef".to_owned(),
+                    current_generation: 0,
+                })))
+                .expect("writes hello");
+            received
+        };
+
+        let (frame, received) = tokio::join!(frames.next(), server);
+        assert!(matches!(
+            frame.expect("the hello arrives after the writes"),
+            FrontendFrame::Hello(_)
+        ));
+        assert_eq!(received.len(), 3);
+        for (index, frame) in received.iter().enumerate() {
+            match frame {
+                DaemonRequest::SetCronIntent {
+                    job, generation, ..
+                } => {
+                    assert_eq!(
+                        *generation,
+                        index as u64 + 1,
+                        "requests must arrive in the order they were sent"
+                    );
+                    assert_eq!(job.as_deref(), Some(big.as_str()));
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+        ipc::cleanup(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

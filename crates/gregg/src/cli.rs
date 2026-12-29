@@ -417,7 +417,14 @@ impl From<&EggpoolEndpointError> for ExitCode {
 /// Resolve the config path: explicit `--config` or platform default.
 #[must_use]
 pub fn resolve_config_path(explicit: Option<&PathBuf>) -> PathBuf {
-    explicit.cloned().unwrap_or_else(Config::default_path)
+    let path = explicit.cloned().unwrap_or_else(Config::default_path);
+    if path.is_absolute() {
+        path
+    } else {
+        // One absolute spelling keeps ConfigStore, the daemon identity, and
+        // startup artifacts agreeing even when a process changes directories.
+        std::path::absolute(&path).unwrap_or(path)
+    }
 }
 
 /// Dispatch a subcommand.
@@ -439,11 +446,13 @@ pub fn dispatch(command: &Command, store: &ConfigStore) -> Result<(), Box<dyn st
 /// Whether this command can change the configuration file.
 fn mutates_config(command: &Command) -> bool {
     match command {
-        Command::Add { .. }
-        | Command::Remove { .. }
-        | Command::Refresh { .. }
-        | Command::Edit
-        | Command::Eggpool { .. } => true,
+        Command::Add { .. } | Command::Remove { .. } | Command::Refresh { .. } | Command::Edit => {
+            true
+        }
+        Command::Eggpool { command } => matches!(
+            command,
+            EggpoolCommand::Add { .. } | EggpoolCommand::Remove { .. }
+        ),
         Command::Version
         | Command::List { .. }
         | Command::Update
@@ -2150,6 +2159,33 @@ mod tests {
         let explicit = PathBuf::from("/custom/path.toml");
         let resolved = resolve_config_path(Some(&explicit));
         assert_eq!(resolved, explicit);
+    }
+
+    #[test]
+    fn resolve_config_path_absolutizes_relative_explicit_paths() {
+        let explicit = PathBuf::from("relative/gregg.toml");
+        let resolved = resolve_config_path(Some(&explicit));
+        assert!(resolved.is_absolute(), "{resolved:?}");
+        assert!(resolved.ends_with("relative/gregg.toml"));
+    }
+
+    #[test]
+    fn eggpool_list_is_not_treated_as_a_config_mutation() {
+        let list = Cli::try_parse_from(["gregg", "eggpool", "list"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(!mutates_config(&list));
+        let add = Cli::try_parse_from(["gregg", "eggpool", "add", "pool.local", "--https"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(mutates_config(&add));
+        let remove = Cli::try_parse_from(["gregg", "eggpool", "remove", "pool.local"])
+            .unwrap()
+            .command
+            .unwrap();
+        assert!(mutates_config(&remove));
     }
 
     #[test]

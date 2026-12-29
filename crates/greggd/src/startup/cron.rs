@@ -101,6 +101,28 @@ fn parse_cron_command_target(line: &str) -> Result<PathBuf, ()> {
     parse_cron_command_parts(line).map(|(exe, _)| exe)
 }
 
+/// Decode the leading shell-quoted word emitted by [`shell_quote`].
+///
+/// An embedded `'` is encoded as `'\''`, so one quoted path spans several
+/// single-quoted segments joined by `\'`. Returns the decoded word and the
+/// untouched remainder after it.
+fn decode_shell_quoted_word(input: &str) -> Option<(String, &str)> {
+    let mut rest = input;
+    let mut decoded = String::new();
+    loop {
+        let after_quote = rest.strip_prefix('\'')?;
+        let end = after_quote.find('\'')?;
+        decoded.push_str(&after_quote[..end]);
+        rest = &after_quote[end + 1..];
+        if let Some(after_escape) = rest.strip_prefix("\\'") {
+            decoded.push('\'');
+            rest = after_escape;
+        } else {
+            return Some((decoded, rest));
+        }
+    }
+}
+
 /// Parse a managed cron command line into its executable and optional
 /// `--config` identity. Returns `(exe, config)` where `config` is `None`
 /// for implicit-default blocks (no `--config` flag).
@@ -114,11 +136,8 @@ fn parse_cron_command_parts(line: &str) -> Result<(PathBuf, Option<PathBuf>), ()
         }
         fields.next().ok_or(())?.trim_start()
     };
-    let command = command.strip_prefix('\'').ok_or(())?;
-    let end = command.find('\'').ok_or(())?;
-    let encoded = &command[..end];
-    let target = encoded.replace("'\\''", "'");
-    let remainder = command[end + 1..].trim();
+    let (target, remainder) = decode_shell_quoted_word(command).ok_or(())?;
+    let remainder = remainder.trim();
     if target.is_empty()
         || remainder.contains([';', '|', '&', '$', '\n', '\r'])
         || !(remainder == "croncheck" || remainder.ends_with(" croncheck"))
@@ -131,15 +150,8 @@ fn parse_cron_command_parts(line: &str) -> Result<(PathBuf, Option<PathBuf>), ()
         None
     } else {
         let cfg_quoted = args.strip_prefix("--config").ok_or(())?.trim();
-        let cfg_quoted = cfg_quoted.strip_prefix('\'').ok_or(())?;
-        let end = cfg_quoted.find('\'').ok_or(())?;
-        let encoded = &cfg_quoted[..end];
-        let rest = cfg_quoted[end + 1..].trim();
-        if !rest.is_empty() {
-            return Err(());
-        }
-        let decoded = encoded.replace("'\\''", "'");
-        if decoded.is_empty() {
+        let (decoded, rest) = decode_shell_quoted_word(cfg_quoted).ok_or(())?;
+        if !rest.trim().is_empty() || decoded.is_empty() {
             return Err(());
         }
         Some(PathBuf::from(decoded))
@@ -793,6 +805,24 @@ mod tests {
             cron_uninstall_changed_for(&block, foreign),
             None,
             "foreign cron blocks must be preserved"
+        );
+    }
+
+    #[test]
+    fn quoted_paths_with_embedded_single_quotes_round_trip_through_ownership() {
+        let exe = Path::new("/tmp/it's greggd");
+        let cfg = Path::new("/tmp/it's config.toml");
+        let block = cron_block_with_config(exe, cfg).unwrap();
+        assert!(block.contains("'\\''"), "{block}");
+        assert_eq!(cron_block_ownership(&block, exe), ArtifactOwnership::Owned);
+        assert_eq!(
+            cron_block_ownership_for_config(&block, exe, cfg, true),
+            ArtifactOwnership::Owned
+        );
+        assert!(cron_uninstall_changed_for_config(&block, exe, cfg, true).is_some());
+        assert_eq!(
+            parse_cron_command_parts(block.lines().nth(1).unwrap()),
+            Ok((exe.to_path_buf(), Some(cfg.to_path_buf())))
         );
     }
 

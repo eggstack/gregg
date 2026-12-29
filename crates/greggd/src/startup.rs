@@ -42,6 +42,8 @@ pub use cron::{
     shell_quote, uninstall_cron, uninstall_cron_for, uninstall_cron_for_config, ShellQuoteError,
     CRON_MANAGED_MARKER,
 };
+#[cfg(target_os = "windows")]
+pub use install::start_daemon;
 pub use install::{install_startup, render_instructions, restart_daemon, InstallError};
 pub use launchd::{
     install_launchd, launchd_artifact_ownership, launchd_plist_content, launchd_uninstall_steps,

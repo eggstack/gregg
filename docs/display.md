@@ -21,8 +21,8 @@ macOS may omit it.
 
 The DISK suffix shows used and total capacity. On Windows, the third row shows
 memory commit charge instead of swap. Missing measurements are shown as
-unavailable, not as fabricated zeroes. A host with no swap is not reported as
-having zero swap usage.
+unavailable, not as fabricated zeroes; a non-finite percentage also renders as
+unavailable. A host with no swap is not reported as having zero swap usage.
 
 When a metric suffix would take more than one quarter of the terminal width,
 all normal-view metric rows switch to bars only. Widening the terminal restores
@@ -68,10 +68,12 @@ runs that did not start a child have no fabricated duration. Older daemons that
 do not provide the scheduler routes are shown as unsupported, not offline.
 Transient scheduler failures retain the last known data and mark it stale.
 
-Schedules use the remote host's local time. Run record timestamps are UTC
-because the remote timezone is not provided. Relative durations show elapsed
-time. The selected job stays visible when the table is taller than the terminal;
-hidden rows and remote output truncation are reported separately.
+Schedules use the remote host's local time. Weekday fields `0` and `7` both
+mean Sunday, and an invalid single digit is shown verbatim rather than mapped to
+a weekday. Run record timestamps are UTC because the remote timezone is not
+provided. Relative durations show elapsed time. The selected job stays visible
+when the table is taller than the terminal; hidden rows and remote output
+truncation are reported separately.
 
 Remote command output is escaped before display. Control characters use
 printable `cat -v` notation, so terminal control sequences cannot clear or
@@ -83,4 +85,5 @@ Press `v` to switch between normal and condensed views. Condensed view shows one
 comparison row per system with CPU, memory, disk, and network utilization, then
 load and I/O wait when the width permits. At narrow widths, host truncation and
 layout fallbacks preserve the numeric columns. Offline rows retain their failure
-category in either view.
+category in either view, and condensed status text is truncated to the row width
+rather than pushing the row past the terminal.
