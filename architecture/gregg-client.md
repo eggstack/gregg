@@ -340,9 +340,11 @@ gregg
   never unlinked and is never read as a signal, so a crashed launcher cannot
   leave behind something that makes the next launch believe a daemon is
   starting. There is no PID file and no registry. On Unix the lock sits beside
-  the endpoint; on Windows the endpoint is a `\\.\pipe\` name rather than a
-  filesystem path, so the lock is a per-user temporary file carrying the config
-  identity.
+  the primary endpoint and falls back to a lock beside the temp-dir endpoint
+  when the config directory cannot hold it (only a non-timeout I/O failure
+  falls back; contention on one path is never split across two); on Windows the
+  endpoint is a `\\.\pipe\` name rather than a filesystem path, so the lock is a
+  per-user temporary file carrying the config identity.
 - **The lock wait runs on `spawn_blocking`.** It is a blocking sleep loop, and
   the TUI runs on a current-thread runtime, so waiting inline would starve the
   tasks that make the winner's daemon reach readiness.
@@ -393,7 +395,15 @@ gregg
   generated systemd user unit places `Restart=always`/`RestartSec=5` inside
   `[Service]` (never `[Unit]`) and quotes `%`/`$` as `%%`/`$$` in `ExecStart`
   so systemd does not expand them; the `ExecStart` ownership parser decodes
-  both.
+  both. The unit lives at `$XDG_CONFIG_HOME/systemd/user/<unit>.service`
+  (default `~/.config/systemd/user/`), with no doubled `.config` segment.
+  `gregg daemon startup install` exits nonzero on registration failure and
+  includes the manual instructions; `gregg daemon startup instructions` prints
+  the full rendered unit/plist body, not just its path. Installing a second
+  config's managed cron block merges beside another config's known Gregg block
+  through the identity-scoped merge (an `Unknown`/unmanaged crontab is still
+  refused), and the Windows Startup `.cmd` entry doubles `%` for `cmd.exe`
+  expansion, with the parser and ownership check decoding it back.
 - **Ownership is proven by parsing what would be written**, then re-read after
   writing as a self-check. `Unknown` (unreadable) is treated exactly like
   `Foreign`: "I could not read it" is not a licence to delete it. Ownership is
@@ -421,9 +431,11 @@ gregg
   candidate is fully prepared and verified, the invoked executable path is
   captured before replacement, and only then is the daemon stopped, the
   executable replaced, and the daemon relaunched *by that exact new path* under
-  the launch lock. A failed relaunch is reported as partial success with the
-  retry command — including a relaunch that started but never became ready,
-  because readiness is the result of a restart.
+  the launch lock. The lock is held across the stop -> replace -> relaunch
+  window so no concurrent launcher can start the old image in between; a failed
+  replacement releases the lock with the daemon stopped. A failed relaunch is
+  reported as partial success with the retry command — including a relaunch that
+  started but never became ready, because readiness is the result of a restart.
 - **Uninstall is ownership-first.** `--dry-run` names the startup entry and the
   running daemon; execution checks write permissions before stopping the daemon
   or removing any startup entry, stops only an identified owned daemon, removes

@@ -55,6 +55,10 @@ pub fn render_key_hint(f: &mut Frame, area: Rect, state: &AppState) {
             "j/k:select  v:view  d:drives  n:net  Ctrl-R:refresh  q:quit"
         }
     };
+    // One-row diagnostic: remote/config-derived text may carry newlines or
+    // control characters; render them visibly instead of letting the terminal
+    // drop or split the single hint row.
+    let hint = crate::sanitize::sanitize_single_line(hint).text;
     let color = if state.config_reload_error.is_some() {
         Color::Red
     } else {

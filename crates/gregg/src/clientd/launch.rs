@@ -57,6 +57,19 @@ pub fn launch_lock_path(identity: &ClientDaemonIdentity) -> PathBuf {
     }
 }
 
+/// Fallback launch-lock path under the system temp directory.
+///
+/// Mirrors the endpoint fallback: a config beside an unwritable or non-directory
+/// location can still host a client daemon in temp, so its launch lock must live
+/// where that daemon's endpoint does. Windows uses one temp-dir lock path
+/// already, so there is no second location.
+#[cfg(unix)]
+fn fallback_launch_lock_path(identity: &ClientDaemonIdentity) -> Option<PathBuf> {
+    identity
+        .fallback()
+        .map(|endpoint| endpoint.with_extension("launch.lock"))
+}
+
 /// Why a client daemon could not be ensured.
 #[derive(Debug, thiserror::Error)]
 pub enum EnsureError {
@@ -215,13 +228,37 @@ async fn probe(identity: &ClientDaemonIdentity, version: &str) -> Result<Probe, 
 async fn acquire_launch_lock(
     identity: &ClientDaemonIdentity,
 ) -> Result<FileLockGuard, EnsureError> {
-    let path = launch_lock_path(identity);
+    let primary = launch_lock_path(identity);
+    match try_acquire_launch_lock(&primary).await? {
+        Ok(guard) => Ok(guard),
+        Err(primary_error) => {
+            // Only an I/O failure to create/open the primary lock falls back.
+            // A timeout means another launcher is contending for this exact
+            // lock; switching to a second path would split the serialization.
+            #[cfg(unix)]
+            if matches!(&primary_error, ConfigError::Io { .. }) {
+                if let Some(fallback) = fallback_launch_lock_path(identity) {
+                    if fallback != primary {
+                        return try_acquire_launch_lock(&fallback)
+                            .await?
+                            .map_err(EnsureError::from);
+                    }
+                }
+            }
+            Err(EnsureError::from(primary_error))
+        }
+    }
+}
+
+async fn try_acquire_launch_lock(
+    path: &std::path::Path,
+) -> Result<Result<FileLockGuard, ConfigError>, EnsureError> {
+    let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || FileLockGuard::acquire(&path, LAUNCH_LOCK_TIMEOUT))
         .await
         .map_err(|error| {
             EnsureError::Spawn(format!("the launch lock task did not complete: {error}"))
-        })?
-        .map_err(EnsureError::from)
+        })
 }
 
 /// What an attach attempt told us about the endpoint.
@@ -426,16 +463,38 @@ pub async fn restart_with_executable(
     store: &ConfigStore,
     executable: &std::path::Path,
 ) -> Result<(), EnsureError> {
+    let quiesced = quiesce_for_update(store).await?;
+    quiesced.relaunch(store, executable).await
+}
+
+/// A client daemon stopped for an update, holding the launch lock across the
+/// stop -> replace -> relaunch window.
+///
+/// Dropping the guard without calling [`UpdateQuiesce::relaunch`] releases the
+/// lock and leaves the daemon stopped, which is the honest state when the
+/// replacement itself fails.
+pub struct UpdateQuiesce {
+    lock: FileLockGuard,
+    identity: ClientDaemonIdentity,
+    version: &'static str,
+}
+
+/// Stop the identified client daemon for `store`'s config before replacing the
+/// executable, and hold the launch lock until the new image is relaunched.
+///
+/// The stop belongs *inside* the launch lock, and the decision to stop is
+/// re-made from it. An unlocked `status` can observe a daemon that a
+/// concurrent `ensure_running` has just spawned and is still waiting to become
+/// ready; stopping that one kills a healthy launch the operator never asked to
+/// interrupt, and the waiter's readiness then fails for a reason that has
+/// nothing to do with its own state. Taking the lock first is what makes this
+/// window exclusive with the one `ensure_running` holds — and holding it across
+/// the executable replacement keeps a concurrent launcher from starting the old
+/// image in between.
+pub async fn quiesce_for_update(store: &ConfigStore) -> Result<UpdateQuiesce, EnsureError> {
     let identity = ClientDaemonIdentity::for_path(store.path());
     let version = env!("CARGO_PKG_VERSION");
 
-    // The stop belongs *inside* the launch lock, and the decision to stop is
-    // re-made from it. An unlocked `status` can observe a daemon that a
-    // concurrent `ensure_running` has just spawned and is still waiting to
-    // become ready; stopping that one kills a healthy launch the operator never
-    // asked to interrupt, and the waiter's readiness then fails for a reason
-    // that has nothing to do with its own state. Taking the lock first is what
-    // makes this window exclusive with the one `ensure_running` holds.
     let lock = acquire_launch_lock(&identity).await?;
     if daemon::status(&identity).await?.running {
         daemon::stop(&identity, version)
@@ -443,20 +502,40 @@ pub async fn restart_with_executable(
             .map_err(EnsureError::Transport)?;
         wait_gone(&identity, ROTATE_STOP_TIMEOUT).await;
     }
+    Ok(UpdateQuiesce {
+        lock,
+        identity,
+        version,
+    })
+}
 
-    // Spawn and then *confirm readiness*, both unconditionally. Readiness is the
-    // result of a restart: a child that dies at startup — a config validation
-    // violation, an endpoint it could not claim — has to be reported, not
-    // swallowed. `gregg update` turns this `Ok(())` into
-    // `DaemonLifecycle::Relaunched`, so a discarded `NotReady` would claim a
-    // relaunch with nothing listening. A daemon that outlived `wait_gone` is
-    // not a reason to skip the spawn either: `bind` refuses an endpoint it
-    // cannot claim, so the collision surfaces as a real error instead of as a
-    // silent success.
-    let ready =
-        spawn_and_confirm_at(executable, store.path(), &identity, version, READY_TIMEOUT).await;
-    drop(lock);
-    ready
+impl UpdateQuiesce {
+    /// Spawn the replacement daemon from `executable`, confirm readiness, and
+    /// release the launch lock.
+    ///
+    /// Spawn and readiness are one outcome on purpose: a child that dies at
+    /// startup — a config validation violation, an endpoint it could not claim —
+    /// has to be reported, not swallowed. `gregg update` turns this `Ok(())`
+    /// into `DaemonLifecycle::Relaunched`, so a discarded `NotReady` would claim
+    /// a relaunch with nothing listening. A daemon that outlived `wait_gone` is
+    /// not a reason to skip the spawn either: `bind` refuses an endpoint it
+    /// cannot claim, so the collision surfaces as a real error instead of as a
+    /// silent success.
+    pub async fn relaunch(
+        self,
+        store: &ConfigStore,
+        executable: &std::path::Path,
+    ) -> Result<(), EnsureError> {
+        let Self {
+            lock,
+            identity,
+            version,
+        } = self;
+        let ready =
+            spawn_and_confirm_at(executable, store.path(), &identity, version, READY_TIMEOUT).await;
+        drop(lock);
+        ready
+    }
 }
 
 /// Start a fresh daemon and confirm it is actually serving.
@@ -594,6 +673,29 @@ mod tests {
         // Releasing must make it immediately available again, so a crashed
         // launcher cannot wedge the next one.
         FileLockGuard::acquire(&path, Duration::from_millis(500)).expect("acquire after release");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_config_directory_falls_back_to_the_temp_launch_lock() {
+        let dir = TempDir::new("lockfb");
+        // The config's parent is a regular file, so the primary lock beside it
+        // cannot be created. The endpoint already has a temp fallback for this
+        // layout; the launch lock must live at the matching fallback too, or a
+        // daemon whose socket is in temp could not be serialized at all.
+        let blocker = dir.0.join("b");
+        std::fs::write(&blocker, b"not a directory").expect("writes blocker");
+        let identity = ClientDaemonIdentity::for_path(&blocker.join("gregg.toml"));
+        let primary = launch_lock_path(&identity);
+        let fallback = fallback_launch_lock_path(&identity).expect("fallback lock path");
+        assert_ne!(primary, fallback);
+
+        let guard = runtime()
+            .block_on(acquire_launch_lock(&identity))
+            .expect("fallback lock acquires when the config directory is unusable");
+        assert_eq!(guard.path(), fallback);
+        drop(guard);
+        let _ = std::fs::remove_file(&fallback);
     }
 
     #[test]

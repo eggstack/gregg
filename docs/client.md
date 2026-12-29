@@ -103,13 +103,19 @@ The entry is per-user. Linux uses user systemd when available and otherwise a
 managed user crontab; macOS uses a LaunchAgent; Windows uses the current user's
 Startup folder. A root or Administrator install does not register startup for
 another user. Startup registration is optional because running `gregg` starts
-the daemon on demand.
+the daemon on demand. `gregg daemon startup install` exits nonzero and prints
+the manual instructions when registration fails, and `gregg daemon startup
+instructions` prints the complete unit or plist body to save. On Linux the
+systemd user unit lives under `$XDG_CONFIG_HOME/systemd/user/` (default
+`~/.config/systemd/user/`). Installing a second config merges its managed cron
+block beside the first config's known Gregg block and any unrelated jobs.
 
 `gregg update` updates the exact executable you invoked. It prepares and
-verifies the replacement before stopping a running client daemon, replaces the
-binary, and relaunches that exact new executable under the launch lock. If
-relaunch fails, it reports that the binary was updated and gives a retry
-command.
+verifies the replacement before stopping a running client daemon, then stops
+the identified daemon, replaces the binary, and relaunches that exact new
+executable while holding the launch lock across the whole stop-replace-relaunch
+window. If relaunch fails, it reports that the binary was updated and gives a
+retry command.
 
 `gregg uninstall --dry-run` previews the executable, daemon, and startup entry
 that would be removed. Uninstall preserves configuration by default. Add

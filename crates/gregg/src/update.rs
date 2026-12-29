@@ -56,9 +56,6 @@ pub fn update_spec() -> gregg_update::UpdateSpec {
     gregg_update::UpdateSpec::new(CRATE_NAME, PROGRAM, CURR_VERSION)
 }
 
-/// Run the full `gregg update` flow synchronously. Must not be called from
-/// an async runtime. Prints progress to stderr and returns an outcome or
-/// error.
 /// What an update did to the client daemon for this config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonLifecycle {
@@ -132,47 +129,127 @@ pub fn run_update_lifecycle(
     let executable = std::env::current_exe()
         .map_err(|error| UpdateError::Io(format!("could not locate this executable: {error}")))?;
 
-    let was_running = runtime()?
+    let runtime = runtime()?;
+    let was_running = runtime
         .block_on(crate::clientd::daemon::status(&identity))
         .is_ok_and(|status| status.running);
 
     // Acquisition and verification happen first, untouched by the daemon.
-    let outcome = run_update()?;
+    let (from, to, from_cargo, staged) = match prepare_update()? {
+        PreparedUpdate::AlreadyCurrent { version } => {
+            return Ok(UpdateReport {
+                outcome: UpdateOutcome::AlreadyCurrent { version },
+                daemon: DaemonLifecycle::NoneWasRunning,
+            });
+        }
+        PreparedUpdate::Ready {
+            from,
+            to,
+            from_cargo,
+            staged,
+        } => (from, to, from_cargo, staged),
+    };
 
-    // Nothing was replaced, so there is nothing to reconcile.
-    if matches!(outcome, UpdateOutcome::AlreadyCurrent { .. }) {
-        return Ok(UpdateReport {
-            outcome,
-            daemon: DaemonLifecycle::NoneWasRunning,
-        });
-    }
+    // Only a real replacement stops the daemon. The stop happens after the
+    // candidate is verified and before the executable is replaced, with the
+    // launch lock held across the whole stop -> replace -> relaunch window.
+    let transaction = if was_running {
+        Some(
+            runtime
+                .block_on(crate::clientd::launch::quiesce_for_update(store))
+                .map_err(|error| {
+                    UpdateError::Io(format!(
+                        "could not stop the client daemon before replacement: {error}"
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
 
-    if !was_running {
-        return Ok(UpdateReport {
-            outcome,
-            daemon: DaemonLifecycle::NoneWasRunning,
-        });
-    }
-
+    let outcome = install_prepared(from, to, from_cargo, &staged)?;
     let id = identity.id().to_owned();
-    // This process is the *old* binary and the executable it just replaced is
-    // the new one, so the relaunch goes through the exact path captured before
-    // replacement, with the stop/relaunch decision made under the launch lock.
-    let relaunch = runtime()?.block_on(crate::clientd::launch::restart_with_executable(
-        store,
-        &executable,
-    ));
+    let daemon = match transaction {
+        Some(transaction) => {
+            // This process is the *old* binary and the executable it just
+            // replaced is the new one, so the relaunch goes through the exact
+            // path captured before replacement.
+            match runtime.block_on(transaction.relaunch(store, &executable)) {
+                Ok(()) => DaemonLifecycle::Relaunched { id },
+                Err(error) => DaemonLifecycle::RelaunchFailed {
+                    id,
+                    reason: error.to_string(),
+                },
+            }
+        }
+        None => DaemonLifecycle::NoneWasRunning,
+    };
 
-    Ok(UpdateReport {
-        outcome,
-        daemon: match relaunch {
-            Ok(()) => DaemonLifecycle::Relaunched { id },
-            Err(error) => DaemonLifecycle::RelaunchFailed {
-                id,
-                reason: error.to_string(),
-            },
-        },
+    Ok(UpdateReport { outcome, daemon })
+}
+
+/// A fully prepared update candidate, or the nothing-newer outcome.
+enum PreparedUpdate {
+    /// Nothing newer exists, so the daemon is never touched.
+    AlreadyCurrent {
+        /// Installed version.
+        version: String,
+    },
+    /// A verified candidate staged off to the side.
+    Ready {
+        /// Previous version.
+        from: String,
+        /// Version being installed.
+        to: String,
+        /// Whether the candidate came from the Cargo fallback.
+        from_cargo: bool,
+        /// The verified executable, still in its private staging directory.
+        staged: gregg_update::StagedCandidate,
+    },
+}
+
+/// Resolve the update plan, preflight the executable, and stage and verify the
+/// candidate. Performs no replacement and stops nothing.
+fn prepare_update() -> Result<PreparedUpdate, UpdateError> {
+    let spec = update_spec();
+    let (current, latest, target) = match gregg_update::resolve_plan(&spec)? {
+        gregg_update::UpdatePlan::AlreadyCurrent { version } => {
+            return Ok(PreparedUpdate::AlreadyCurrent { version });
+        }
+        gregg_update::UpdatePlan::Available {
+            current,
+            latest,
+            target,
+        } => (current, latest, target),
+    };
+
+    // Permission check before any download.
+    let _ = gregg_update::preflight_exe_writable(PROGRAM)?;
+    let (from_cargo, staged) =
+        gregg_update::prepare_candidate(&spec, &current, &latest, target.as_deref())?;
+    Ok(PreparedUpdate::Ready {
+        from: current,
+        to: latest,
+        from_cargo,
+        staged,
     })
+}
+
+/// Replace the installed executable with the verified staged candidate.
+fn install_prepared(
+    from: String,
+    to: String,
+    from_cargo: bool,
+    staged: &gregg_update::StagedCandidate,
+) -> Result<UpdateOutcome, UpdateError> {
+    gregg_update::stage::replace_current_exe(staged.path(), PROGRAM)?;
+    if from_cargo {
+        eprintln!("Updated {PROGRAM} {from} -> {to} via Cargo");
+        Ok(UpdateOutcome::UpdatedFromCargo { from, to })
+    } else {
+        eprintln!("Updated {PROGRAM} {from} -> {to} via GitHub binary");
+        Ok(UpdateOutcome::UpdatedBinary { from, to })
+    }
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, UpdateError> {
@@ -182,17 +259,18 @@ fn runtime() -> Result<tokio::runtime::Runtime, UpdateError> {
         .map_err(|error| UpdateError::Io(error.to_string()))
 }
 
+/// Run the full `gregg update` flow synchronously. Must not be called from
+/// an async runtime. Prints progress to stderr and returns an outcome or
+/// error.
 pub fn run_update() -> Result<UpdateOutcome, UpdateError> {
-    match gregg_update::run_simple_update(&update_spec())? {
-        gregg_update::UpdateOutcome::AlreadyCurrent { version } => {
-            Ok(UpdateOutcome::AlreadyCurrent { version })
-        }
-        gregg_update::UpdateOutcome::UpdatedBinary { from, to } => {
-            Ok(UpdateOutcome::UpdatedBinary { from, to })
-        }
-        gregg_update::UpdateOutcome::UpdatedFromCargo { from, to } => {
-            Ok(UpdateOutcome::UpdatedFromCargo { from, to })
-        }
+    match prepare_update()? {
+        PreparedUpdate::AlreadyCurrent { version } => Ok(UpdateOutcome::AlreadyCurrent { version }),
+        PreparedUpdate::Ready {
+            from,
+            to,
+            from_cargo,
+            staged,
+        } => install_prepared(from, to, from_cargo, &staged),
     }
 }
 

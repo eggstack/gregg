@@ -838,12 +838,11 @@ fn logical_drives() -> Result<Vec<RawLogicalDrive>, CollectError> {
             if root.is_empty() {
                 continue;
             }
-            let root = String::from_utf16(root).map_err(|_| {
-                CollectError::new(
-                    CollectErrorKind::Parse,
-                    "logical drive root is invalid UTF-16",
-                )
-            })?;
+            // Malformed records are skipped per record, never per
+            // collection: one bad root must not erase every other drive.
+            let Ok(root) = String::from_utf16(root) else {
+                continue;
+            };
             let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
             let drive_type = unsafe {
                 // Safety: wide is NUL-terminated and lives through this call.

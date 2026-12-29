@@ -66,7 +66,15 @@ pub fn parse_proc_stat(raw: &str) -> Result<ParsedProcStat, CollectError> {
             break;
         }
     }
-    Ok(ParsedProcStat { aggregate })
+    let aggregate = aggregate.ok_or_else(|| {
+        CollectError::new(
+            CollectErrorKind::Parse,
+            "/proc/stat missing aggregate `cpu` row",
+        )
+    })?;
+    Ok(ParsedProcStat {
+        aggregate: Some(aggregate),
+    })
 }
 
 fn parse_cpu_row(label: &str, rest: &str) -> Result<CpuCounters, CollectError> {
@@ -134,6 +142,22 @@ pub fn compute_percentages(
         let diff = after - before;
         Ok(diff)
     };
+
+    // Every stored field is a kernel counter: an individual field can
+    // decrease while the derived `busy`/`total` sums still increase, so
+    // check the raw counters before trusting those aggregates.
+    for (before, after) in [
+        (prev.user, curr.user),
+        (prev.nice, curr.nice),
+        (prev.system, curr.system),
+        (prev.idle, curr.idle),
+        (prev.iowait, curr.iowait),
+        (prev.irq, curr.irq),
+        (prev.softirq, curr.softirq),
+        (prev.steal, curr.steal),
+    ] {
+        delta(before, after)?;
+    }
 
     let busy_curr = curr.busy();
     let busy_prev = prev.busy();

@@ -87,6 +87,12 @@ pub fn compute_memory(info: &ParsedMeminfo) -> Result<MemorySample, CollectError
         CollectError::new(CollectErrorKind::Parse, "/proc/meminfo missing MemTotal")
     })?;
     let total_bytes = kb_to_bytes(total_kb)?;
+    if total_bytes == 0 {
+        return Err(CollectError::new(
+            CollectErrorKind::Parse,
+            "/proc/meminfo reports zero MemTotal",
+        ));
+    }
 
     let (available_bytes, fallback_used) = if let Some(avail_kb) = info.mem_available_kb {
         (kb_to_bytes(avail_kb)?, false)

@@ -1133,20 +1133,35 @@ mod lifecycle_tests {
         // The transaction's safety property is an ordering, so it is asserted
         // from the source rather than from a comment: the executable path and
         // daemon status are captured before replacement, the candidate is
-        // prepared before the daemon is stopped, and the protected relaunch
-        // happens after replacement with the captured executable path.
+        // prepared and verified before the daemon is stopped, the daemon is
+        // stopped before the executable is replaced, and the protected
+        // relaunch happens after replacement with the captured executable
+        // path.
         let source = include_str!("update.rs");
-        let capture = source
+        let lifecycle = source
+            .split("pub fn run_update_lifecycle(")
+            .nth(1)
+            .expect("lifecycle function present")
+            .split("enum PreparedUpdate")
+            .next()
+            .expect("lifecycle body ends before the prepared helper");
+        let capture = lifecycle
             .find("std::env::current_exe()")
             .expect("captures the executable path before replacement");
-        let probe = source
+        let probe = lifecycle
             .find("daemon::status(&identity)")
             .expect("probes the daemon");
-        let replace = source
-            .find("let outcome = run_update()?")
-            .expect("replaces");
-        let relaunch = source
-            .find("launch::restart_with_executable(")
+        let prepare = lifecycle
+            .find("prepare_update()")
+            .expect("prepares the candidate");
+        let quiesce = lifecycle
+            .find("quiesce_for_update(store)")
+            .expect("stops the daemon only after preparation");
+        let replace = lifecycle
+            .find("install_prepared(")
+            .expect("replaces the executable");
+        let relaunch = lifecycle
+            .find("transaction.relaunch(store, &executable)")
             .expect("relaunches the daemon");
         assert!(
             capture < replace,
@@ -1157,12 +1172,70 @@ mod lifecycle_tests {
             "the daemon must be identified before anything is replaced"
         );
         assert!(
+            prepare < quiesce,
+            "the candidate must be prepared and verified before the daemon is stopped"
+        );
+        assert!(
+            quiesce < replace,
+            "the daemon must be stopped before the executable is replaced"
+        );
+        assert!(
             replace < relaunch,
-            "the candidate must be prepared and verified before the daemon is touched"
+            "the relaunch must follow the executable replacement"
+        );
+
+        let prepare_body = source
+            .split("fn prepare_update()")
+            .nth(1)
+            .expect("prepare helper present")
+            .split("fn install_prepared(")
+            .next()
+            .expect("prepare helper ends before install helper");
+        let resolve = prepare_body
+            .find("gregg_update::resolve_plan(")
+            .expect("resolves the update plan");
+        let preflight = prepare_body
+            .find("gregg_update::preflight_exe_writable(")
+            .expect("preflights executable writability before downloading");
+        let candidate = prepare_body
+            .find("gregg_update::prepare_candidate(")
+            .expect("stages and verifies the candidate");
+        assert!(
+            resolve < preflight && preflight < candidate,
+            "plan, permission preflight, and candidate preparation must stay in order"
+        );
+
+        let install_body = source
+            .split("fn install_prepared(")
+            .nth(1)
+            .expect("install helper present")
+            .split("fn runtime()")
+            .next()
+            .expect("install helper ends before runtime helper");
+        assert!(
+            install_body.contains("gregg_update::stage::replace_current_exe("),
+            "install_prepared must be the replacement point"
+        );
+        assert!(
+            !source.contains("run_simple_update"),
+            "run_simple_update would replace the executable before quiescing"
         );
         assert!(
             !source.contains("daemon::stop(&identity, version)"),
-            "the stop must live inside the launch-locked relaunch, not in update.rs"
+            "the stop must live inside the launch-locked transaction, not in update.rs"
+        );
+
+        let launch = include_str!("clientd/launch.rs");
+        let quiesce_body = launch
+            .split("pub async fn quiesce_for_update(")
+            .nth(1)
+            .expect("update quiesce helper present")
+            .split("impl UpdateQuiesce")
+            .next()
+            .expect("quiesce helper ends before its impl");
+        assert!(
+            quiesce_body.contains("daemon::stop(&identity, version)"),
+            "quiesce_for_update must stop the identified daemon under the launch lock"
         );
     }
 

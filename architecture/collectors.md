@@ -121,6 +121,11 @@ usage_pct = delta(busy) / delta(total) * 100
 ```
 
 Guest counters are excluded from both busy and total to avoid double-counting.
+A missing aggregate `cpu ` row is a parse error rather than an empty sample, and
+every stored per-field counter (`user`, `nice`, `system`, `idle`, `iowait`,
+`irq`, `softirq`, `steal`) is checked for a decrease before the aggregate
+deltas, so a decrease masked by the busy/total sum cannot produce a bogus
+percentage.
 
 ### Memory (`/proc/meminfo`)
 
@@ -212,8 +217,10 @@ utilization is measured against.
 **Malformed records are skipped per record, never per collection.** A mount
 point or filesystem type that is not valid UTF-8 drops that one macOS drive, not
 every drive; an interface name that is not valid UTF-8 drops that one interface,
-not the whole `getifaddrs` list. Linux already recovered per entry in
-`parse_mountinfo_line`. The `getifaddrs` list itself is owned by a scope guard
+not the whole `getifaddrs` list; an invalid UTF-16 logical-drive record drops
+that one Windows drive rather than aborting the enumeration. Linux already
+recovered per entry in `parse_mountinfo_line`. A malformed FreeBSD mount record
+likewise drops only that record instead of failing the whole mount list. The `getifaddrs` list itself is owned by a scope guard
 installed immediately after the success check, so every exit path — including
 the per-record skips — releases it exactly once.
 
@@ -514,7 +521,7 @@ abstraction; NetBSD/OpenBSD remain separate future backends.
 | Swap | Unsupported (truthful absence); `kvm_getswapinfo` unprivileged validation is a recorded follow-up |
 | Frequency | Unsupported (no validated unprivileged source); recorded follow-up |
 | Drives | `getmntinfo`/`statfs` via libc with `MNT_LOCAL` selection + shared normalization/slow-probe isolation |
-| Disk I/O | Base `libdevstat` (`devstat_checkversion` gate, null-kvm `devstat_getdevs`, generation-aware, plausibility-gated entries, shared reset-safe baselines) |
+| Disk I/O | Base `libdevstat` (`devstat_checkversion` gate, null-kvm `devstat_getdevs`, generation-aware — a generation change carried by the payload clears the disk baselines — plausibility-gated entries, shared reset-safe baselines) |
 | Network | `ifmib(4)` integer-MIB rows (`net.link.generic.system.ifcount` + `IFMIB_IFDATA` rows, sparse-tolerant, plausibility-gated, loopback detail-only). Each row is copied out of the `Vec<u8>` with `read_unaligned` before it is read, because that buffer only guarantees alignment 1 while `IfmibData` embeds `u64` counters — the same treatment the macOS collector gives its integer-struct reads. `ifmib_record` is unit tested against synthetic rows (name charset/length filtering, `IFF_UP` operational state, loopback by flag or `IFT_LOOP`, zero baudrate as unknown capacity) |
 
 Capabilities: `cpu_iowait=false`, `load_average=true`, `swap=false`,

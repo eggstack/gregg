@@ -371,8 +371,11 @@ fn manager_config_matches(
     ) {
         return false;
     }
-    manager_config
-        .is_none_or(|config| gregg_update::uninstall::paths_equivalent(config, selected_config))
+    // A manager command with no `--config` runs the platform default
+    // config, so it explains only a selection that resolves to that default.
+    let manager_config =
+        manager_config.map_or_else(crate::config::Config::default_path, Path::to_path_buf);
+    gregg_update::uninstall::paths_equivalent(&manager_config, selected_config)
 }
 
 /// Build a plan from injected discovery (pure; shared by production and
@@ -436,6 +439,45 @@ pub fn discover(config_path: &Path, explicit: bool) -> Result<Discovery, Uninsta
     Ok(discover_for(&exe_path, config_path, explicit))
 }
 
+/// Classify one SCM registration into the uninstall plan's SCM state,
+/// ownership, and registered target.
+///
+/// `NotInstalled` is the stable absence state and carries no image path; a
+/// missing image path on an *existing* registration is unexpected and stays
+/// `Unknown` (fail closed). Parse/query failures arrive as `Err` from
+/// `query_registration` and are classified `Unknown` by the caller.
+#[cfg(any(target_os = "windows", test))]
+fn classify_scm_registration(
+    registration: crate::service::ServiceRegistration,
+    exe_path: &Path,
+) -> (
+    ScmDiscovery,
+    crate::startup::ArtifactOwnership,
+    Option<PathBuf>,
+) {
+    let state = match registration.state {
+        crate::service::ServiceState::NotInstalled => ScmDiscovery::NotInstalled,
+        crate::service::ServiceState::Stopped => ScmDiscovery::Stopped,
+        crate::service::ServiceState::Running
+        | crate::service::ServiceState::StartPending
+        | crate::service::ServiceState::StopPending => ScmDiscovery::Running,
+    };
+    if state == ScmDiscovery::NotInstalled {
+        return (state, crate::startup::ArtifactOwnership::Absent, None);
+    }
+    let ownership = registration.executable_path.as_deref().map_or(
+        crate::startup::ArtifactOwnership::Unknown,
+        |target| {
+            if gregg_update::uninstall::paths_equivalent(target, exe_path) {
+                crate::startup::ArtifactOwnership::Owned
+            } else {
+                crate::startup::ArtifactOwnership::Foreign
+            }
+        },
+    );
+    (state, ownership, registration.executable_path)
+}
+
 /// Discovery for an explicit executable path (production passes the
 /// real current exe; tests inject fakes).
 fn discover_for(exe_path: &Path, config_path: &Path, explicit: bool) -> Discovery {
@@ -471,33 +513,7 @@ fn discover_for(exe_path: &Path, config_path: &Path, explicit: bool) -> Discover
     #[cfg(target_os = "windows")]
     let (scm, scm_ownership, scm_target) =
         match crate::service::platform_service_manager().query_registration() {
-            Ok(registration) => {
-                let state = match registration.state {
-                    crate::service::ServiceState::NotInstalled => ScmDiscovery::NotInstalled,
-                    crate::service::ServiceState::Stopped => ScmDiscovery::Stopped,
-                    crate::service::ServiceState::Running
-                    | crate::service::ServiceState::StartPending
-                    | crate::service::ServiceState::StopPending => ScmDiscovery::Running,
-                };
-                // A registration whose image path could not be parsed
-                // unambiguously is *unknown*, not absent: a registration
-                // exists, we simply cannot prove whose it is. Classifying it
-                // `Absent` claimed there was nothing to preserve, so
-                // `--dry-run` printed nothing about a service that survives
-                // the teardown and nothing blocked. `Unknown` matches the
-                // other three classifiers and lets SCM uncertainty block.
-                let ownership = registration.executable_path.as_deref().map_or(
-                    crate::startup::ArtifactOwnership::Unknown,
-                    |target| {
-                        if gregg_update::uninstall::paths_equivalent(target, exe_path) {
-                            crate::startup::ArtifactOwnership::Owned
-                        } else {
-                            crate::startup::ArtifactOwnership::Foreign
-                        }
-                    },
-                );
-                (state, ownership, registration.executable_path)
-            }
+            Ok(registration) => classify_scm_registration(registration, exe_path),
             Err(_) => (
                 ScmDiscovery::Unknown,
                 crate::startup::ArtifactOwnership::Unknown,
@@ -1258,6 +1274,109 @@ mod tests {
         assert!(!plan.direct_stop);
         assert!(!plan.blocked_running);
         assert!(plan.render().contains("foreign installation preserved"));
+    }
+
+    #[test]
+    fn scm_not_installed_is_absent_not_unknown() {
+        let (state, ownership, target) = classify_scm_registration(
+            crate::service::ServiceRegistration {
+                state: crate::service::ServiceState::NotInstalled,
+                executable_path: None,
+            },
+            Path::new("/usr/local/bin/greggd"),
+        );
+        assert_eq!(state, ScmDiscovery::NotInstalled);
+        assert_eq!(ownership, crate::startup::ArtifactOwnership::Absent);
+        assert_eq!(target, None);
+    }
+
+    #[test]
+    fn scm_registration_without_image_is_unknown() {
+        let (state, ownership, target) = classify_scm_registration(
+            crate::service::ServiceRegistration {
+                state: crate::service::ServiceState::Stopped,
+                executable_path: None,
+            },
+            Path::new("/usr/local/bin/greggd"),
+        );
+        assert_eq!(state, ScmDiscovery::Stopped);
+        assert_eq!(ownership, crate::startup::ArtifactOwnership::Unknown);
+        assert_eq!(target, None);
+    }
+
+    #[test]
+    fn scm_registration_image_classifies_owned_or_foreign() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let (_, owned, target) = classify_scm_registration(
+            crate::service::ServiceRegistration {
+                state: crate::service::ServiceState::Running,
+                executable_path: Some(exe.to_path_buf()),
+            },
+            exe,
+        );
+        assert_eq!(owned, crate::startup::ArtifactOwnership::Owned);
+        assert_eq!(target.as_deref(), Some(exe));
+        let (_, foreign, _) = classify_scm_registration(
+            crate::service::ServiceRegistration {
+                state: crate::service::ServiceState::Running,
+                executable_path: Some(PathBuf::from("/opt/other/greggd")),
+            },
+            exe,
+        );
+        assert_eq!(foreign, crate::startup::ArtifactOwnership::Foreign);
+    }
+
+    #[test]
+    fn not_installed_scm_does_not_block_the_plan() {
+        let mut discovery = test_discovery();
+        discovery.scm = ScmDiscovery::NotInstalled;
+        discovery.scm_ownership = crate::startup::ArtifactOwnership::Absent;
+        let plan = plan_with(discovery, false);
+        assert!(!plan.blocked_scm_unknown);
+        assert!(!plan.render().contains("ownership unknown"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_manager_without_config_does_not_hide_direct_stop_for_custom_config() {
+        let mut discovery = test_discovery();
+        discovery.systemd_unit_exists = true;
+        discovery.systemd_active = true;
+        discovery.systemd_ownership = crate::startup::ArtifactOwnership::Foreign;
+        discovery.systemd_config_path = None;
+        discovery.daemon_probe = crate::cli::HealthProbe::Ready;
+        let plan = plan_from_discovery(
+            Path::new("/home/operator/bin/greggd"),
+            Path::new("/tmp/operator/custom.toml"),
+            true,
+            true,
+            false,
+            discovery,
+        );
+        assert!(plan.direct_stop);
+        assert!(!plan.blocked_running);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_manager_without_config_explains_default_config_endpoint() {
+        let mut discovery = test_discovery();
+        discovery.systemd_unit_exists = true;
+        discovery.systemd_active = true;
+        discovery.systemd_ownership = crate::startup::ArtifactOwnership::Foreign;
+        discovery.systemd_config_path = None;
+        discovery.daemon_probe = crate::cli::HealthProbe::Ready;
+        let default = crate::config::Config::default_path();
+        let plan = plan_from_discovery(
+            Path::new("/home/operator/bin/greggd"),
+            &default,
+            false,
+            false,
+            false,
+            discovery,
+        );
+        assert!(!plan.direct_stop);
+        assert!(!plan.blocked_running);
     }
 
     #[cfg(unix)]

@@ -32,8 +32,10 @@ pub const MIN_PORT: u16 = 1;
 /// Maximum port number.
 pub const MAX_PORT: u16 = 65535;
 
-/// Maximum length for the display name after trimming.
+/// Maximum length for the display name after trimming, in characters.
 pub const MAX_NAME_LEN: usize = 128;
+/// Maximum length for the display name after trimming, in UTF-8 bytes.
+pub const MAX_NAME_BYTES: usize = 128;
 /// Maximum configured scheduled jobs.
 ///
 /// Also the maximum number of job entries in one scheduler wire document, so
@@ -276,12 +278,18 @@ impl Config {
         } else if trimmed.chars().any(char::is_control) {
             violations.push(ConfigViolation::NameContainsControlCharacters);
         } else {
-            // Character count (not byte length) for the user-facing limit.
             let char_len = trimmed.chars().count();
             if char_len > MAX_NAME_LEN {
                 violations.push(ConfigViolation::NameTooLong {
                     length: char_len,
                     max: MAX_NAME_LEN,
+                });
+            }
+            let byte_len = trimmed.len();
+            if byte_len > MAX_NAME_BYTES {
+                violations.push(ConfigViolation::NameTooLongBytes {
+                    length: byte_len,
+                    max: MAX_NAME_BYTES,
                 });
             }
         }
@@ -924,8 +932,10 @@ pub enum ConfigViolation {
     EmptyName,
     /// Display name contains a control character.
     NameContainsControlCharacters,
-    /// Display name exceeds the maximum length.
+    /// Display name exceeds the maximum length in characters.
     NameTooLong { length: usize, max: usize },
+    /// Display name exceeds the maximum UTF-8 byte length.
+    NameTooLongBytes { length: usize, max: usize },
     /// Port is outside the valid range.
     InvalidPort(u16),
     /// Sample interval is outside the valid range.
@@ -955,6 +965,9 @@ impl fmt::Display for ConfigViolation {
             }
             Self::NameTooLong { length, max } => {
                 write!(f, "name is {length} characters, exceeds maximum of {max}")
+            }
+            Self::NameTooLongBytes { length, max } => {
+                write!(f, "name is {length} UTF-8 bytes, exceeds maximum of {max}")
             }
             Self::InvalidPort(p) => {
                 write!(f, "port {p} is outside valid range {MIN_PORT}..={MAX_PORT}")
@@ -1334,6 +1347,37 @@ mod tests {
     }
 
     #[test]
+    fn name_over_128_utf8_bytes_fails_validation() {
+        let config = Config {
+            name: "你".repeat(43),
+            ..Config::default()
+        };
+        assert_eq!(config.name.chars().count(), 43);
+        assert_eq!(config.name.len(), 129);
+        let violations = config.validate();
+        assert!(violations.iter().any(|v| matches!(
+            v,
+            ConfigViolation::NameTooLongBytes {
+                length: 129,
+                max: 128
+            }
+        )));
+    }
+
+    #[test]
+    fn multibyte_name_within_both_bounds_is_valid() {
+        let config = Config {
+            name: "你".repeat(42),
+            ..Config::default()
+        };
+        let violations = config.validate();
+        assert!(!violations.iter().any(|v| matches!(
+            v,
+            ConfigViolation::NameTooLong { .. } | ConfigViolation::NameTooLongBytes { .. }
+        )));
+    }
+
+    #[test]
     fn port_zero_fails_validation() {
         let config = Config {
             port: 0,
@@ -1680,6 +1724,14 @@ unknown_field = "oops"
         let msg = format!("{v}");
         assert!(msg.contains("200"));
         assert!(msg.contains("128"));
+
+        let v = ConfigViolation::NameTooLongBytes {
+            length: 129,
+            max: 128,
+        };
+        let msg = format!("{v}");
+        assert!(msg.contains("129"));
+        assert!(msg.contains("UTF-8 bytes"));
 
         let v = ConfigViolation::InvalidPort(0);
         assert!(format!("{v}").contains('0'));

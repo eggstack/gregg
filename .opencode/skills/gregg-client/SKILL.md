@@ -134,9 +134,11 @@ process first.
    rather than killed.
 
 Never add a PID file or a global daemon registry. The lock file is never unlinked
-and never read as a signal. On Unix it sits beside the endpoint; on Windows the
-endpoint is a `\\.\pipe\` name, not a filesystem path, so the lock is a per-user
-temporary file named from the config identity.
+and never read as a signal. On Unix it sits beside the primary endpoint and
+falls back beside the temp-dir endpoint only when the config directory cannot
+hold it (a non-timeout I/O failure; contention never splits across two paths);
+on Windows the endpoint is a `\\.\pipe\` name, not a filesystem path, so the lock
+is a per-user temporary file named from the config identity.
 
 Only `NotFound` and `ConnectionRefused` are plain absence. Any other `Io`
 (`EMFILE`/`ENFILE`, `EACCES` on the socket, an endpoint already held) is **not**
@@ -145,8 +147,12 @@ candidates, the first non-absence failure is reported ahead of a later
 candidate's absence. `restart` follows the same rule for its own window: take
 the launch lock *before* deciding to stop anything, re-decide running-or-not from
 inside it, and propagate the readiness result rather than discarding it.
-`restart_with_executable` is the path `gregg update` uses so the exact new
-binary, captured before replacement, is launched.
+`restart_with_executable` and `quiesce_for_update` share one launch-locked
+transaction: stop inside the lock, keep the lock across the executable
+replacement, then spawn and confirm readiness from the exact new binary
+captured before replacement. `gregg update` quiesces through it only after the
+candidate is fully prepared and verified; a failed replacement releases the
+lock with the daemon stopped.
 
 **User-scoped startup only** (`clientd::startup`): `systemctl --user`, a
 `~/Library/LaunchAgents` agent, a current-user Startup-folder entry, or a managed
@@ -157,7 +163,15 @@ allowlist with no shell and a bounded wait. `Unknown` ownership is preserved
 exactly like `Foreign`. The generated systemd user unit puts
 `Restart=always`/`RestartSec=5` in `[Service]`, never `[Unit]`, and
 `quote_systemd` escapes `%` as `%%` and `$` as `$$` (the `ExecStart` parser
-decodes both).
+decodes both). The systemd user unit lives at
+`$XDG_CONFIG_HOME/systemd/user/<unit>.service` (default
+`~/.config/systemd/user/`), with no doubled `.config`. `startup install` exits
+nonzero on registration failure with the manual instructions embedded, and
+`startup instructions` prints the full rendered unit/plist body. Cron
+installation merges a second config's managed block beside another config's
+known Gregg block (identity-scoped); an unmanaged/`Unknown` crontab is still
+refused. Windows Startup `.cmd` rendering doubles `%`, and the parser and
+ownership check decode `%%` back.
 
 **Managed cron ownership is exact.** A marker owns only the next line when it
 has the managed `@reboot … daemon run` shape; marker identity is matched
@@ -179,9 +193,9 @@ hang the operator command.
 
 **Update** identifies, prepares, verifies, captures the invoked executable
 before replacement, then stops/replaces/relaunches by that exact path under the
-launch lock, and reports a failed relaunch as partial success — including a
-relaunch that started but never became ready, since readiness is the result of a
-restart. **Uninstall** plans first (the plan names the startup entry and the
+launch lock (held across the whole stop -> replace -> relaunch window), and
+reports a failed relaunch as partial success — including a relaunch that
+started but never became ready, since readiness is the result of a restart. **Uninstall** plans first (the plan names the startup entry and the
 running daemon), checks write permissions before quiescing or removing any
 startup entry, stops only an identified owned daemon, removes only a provably
 owned entry, and blocks executable deletion when it cannot confidently stop a

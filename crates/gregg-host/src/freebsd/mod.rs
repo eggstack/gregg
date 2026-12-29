@@ -31,6 +31,7 @@ pub struct FreeBsdCollector<S: FreeBsdSource = source::NativeFreeBsdSource> {
     logical_cores: u32,
     drive_refresh: Option<DriveRefreshCache>,
     disk_baselines: CounterBaselines,
+    disk_generation: Option<u64>,
     network_baselines: CounterBaselines,
 }
 
@@ -74,6 +75,7 @@ impl<S: FreeBsdSource + Clone> FreeBsdCollector<S> {
             logical_cores,
             drive_refresh: None,
             disk_baselines: CounterBaselines::default(),
+            disk_generation: None,
             network_baselines: CounterBaselines::default(),
         })
     }
@@ -266,13 +268,22 @@ impl<S: FreeBsdSource + Clone + 'static> FreeBsdCollector<S> {
     }
 
     fn collect_disk_io(&mut self, now: Instant) -> Option<DiskIoPayload> {
-        let records = match self.source.disk_io() {
-            Ok(records) => records,
+        let snapshot = match self.source.disk_io() {
+            Ok(snapshot) => snapshot,
             Err(_) => {
                 self.disk_baselines.clear();
+                self.disk_generation = None;
                 return None;
             }
         };
+        // A devstat generation change means the device table changed and no
+        // stored baseline can be compared across it. Discard them all; the
+        // next interval establishes fresh baselines.
+        if self.disk_generation != Some(snapshot.generation) {
+            self.disk_baselines.clear();
+            self.disk_generation = Some(snapshot.generation);
+        }
+        let records = snapshot.records;
         self.disk_baselines
             .retain_ids(records.iter().map(|record| record.id.as_str()));
         let mut devices = Vec::new();

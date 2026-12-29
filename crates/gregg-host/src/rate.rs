@@ -68,12 +68,14 @@ impl CounterBaselines {
 
     /// Forget identities absent from the current native enumeration.
     pub fn retain_ids<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
-        let ids: Vec<&'a str> = ids.into_iter().collect();
-        // Fast path: no hotplug when counts match and every id is known.
-        if ids.len() == self.samples.len() && ids.iter().all(|id| self.samples.contains_key(*id)) {
+        // Deduplicate first: callers may report the same id twice (a duplicate
+        // native row, or a caller iterating a repeated key), and the fast path
+        // must compare a set, never a length that duplicates can inflate.
+        let set: HashSet<&str> = ids.into_iter().collect();
+        // Fast path: no hotplug when the unique id set matches the stored set.
+        if set.len() == self.samples.len() && set.iter().all(|id| self.samples.contains_key(*id)) {
             return;
         }
-        let set: HashSet<&str> = ids.into_iter().collect();
         self.samples.retain(|id, _| set.contains(id.as_str()));
     }
 
@@ -138,5 +140,20 @@ mod tests {
         );
         baselines.retain_ids(["y"]);
         assert_eq!(baselines.len(), 0);
+    }
+
+    #[test]
+    fn duplicate_ids_do_not_mask_a_removed_identity() {
+        let mut baselines = CounterBaselines::default();
+        let start = instant(0, 0);
+        baselines.observe("a", start, 1, 1);
+        baselines.observe("b", start, 1, 1);
+        baselines.retain_ids(["a", "a"]);
+        assert_eq!(baselines.len(), 1);
+        // A reappearing `b` must warm rather than continue a stale baseline.
+        assert_eq!(
+            baselines.observe("b", start + Duration::from_secs(1), 100, 100),
+            None
+        );
     }
 }

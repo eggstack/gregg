@@ -143,13 +143,20 @@ pub fn method_for(os: &str, user_systemd: bool) -> StartupMethod {
 
 // ── Linux: systemd user unit ─────────────────────────────────────────────
 
+/// The user-scoped unit path for an explicit config home. Never under `/etc`.
+#[must_use]
+fn systemd_user_unit_path_in(config_home: &Path, target: &StartupTarget) -> PathBuf {
+    let mut base = config_home.to_path_buf();
+    base.push("systemd");
+    base.push("user");
+    base.push(target.artifact_name(".service"));
+    base
+}
+
 /// The user-scoped unit path. Never under `/etc`.
 #[must_use]
 pub fn systemd_user_unit_path(target: &StartupTarget) -> PathBuf {
-    let mut base = user_config_home();
-    base.push(".config/systemd/user");
-    base.push(target.artifact_name(".service"));
-    base
+    systemd_user_unit_path_in(&user_config_home(), target)
 }
 
 /// Render a user unit for the client daemon.
@@ -496,6 +503,29 @@ pub fn windows_startup_entry_path(target: &StartupTarget) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Escape a value for a batch file.
+///
+/// `cmd.exe` expands `%VAR%` in batch files even inside double quotes, so a
+/// literal percent sign is written `%%`.
+fn escape_batch_percent(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
+/// Undo [`escape_batch_percent`] after parsing a batch token.
+fn unescape_batch_percent(value: &str) -> String {
+    value.replace("%%", "%")
+}
+
+/// The `start` command shared by the rendered `.cmd` entry and the hand-copy
+/// Windows instructions.
+fn windows_startup_command(executable: &Path, config: &Path) -> String {
+    format!(
+        "start \"\" \"{}\" --config \"{}\" daemon run",
+        escape_batch_percent(&executable.to_string_lossy()),
+        escape_batch_percent(&config.to_string_lossy()),
+    )
+}
+
 /// Render the Startup-folder entry.
 #[must_use]
 pub fn render_windows_startup_entry(target: &StartupTarget) -> String {
@@ -506,10 +536,9 @@ pub fn render_windows_startup_entry(target: &StartupTarget) -> String {
     format!(
         "@echo off\r\n\
          REM gregg-client-daemon {identity}\r\n\
-         start \"\" \"{exe}\" --config \"{config}\" daemon run\r\n",
+         {command}\r\n",
         identity = target.identity,
-        exe = target.executable.to_string_lossy(),
-        config = target.config.to_string_lossy(),
+        command = windows_startup_command(&target.executable, &target.config),
     )
 }
 
@@ -551,13 +580,14 @@ pub fn parse_windows_startup_entry(text: &str) -> Option<(PathBuf, Option<PathBu
     if quoted_run || !current.is_empty() {
         tokens.push(current);
     }
-    // The first token is always `start`'s window title argument.
-    let executable = PathBuf::from(tokens.get(1)?).clone();
+    // The first token is always `start`'s window title argument. Undo the
+    // batch-file percent escape so an owned path round-trips.
+    let executable = PathBuf::from(unescape_batch_percent(tokens.get(1)?));
     let config = tokens
         .windows(2)
         .find(|pair| pair[0] == "--config")
         .and_then(|pair| pair.get(1))
-        .map(PathBuf::from);
+        .map(|value| PathBuf::from(unescape_batch_percent(value)));
     Some((executable, config))
 }
 
@@ -593,6 +623,8 @@ pub fn render_instructions(method: StartupMethod, target: &StartupTarget) -> Str
              Or manage it by hand:\n\n\
              \x20 mkdir -p {unit_dir}\n\
              \x20 # save the unit below as {unit}\n\
+             \x20\n\
+             {unit_body}\x20\n\
              \x20 systemctl --user daemon-reload\n\
              \x20 systemctl --user enable --now {name}\n\n\
              It runs exactly:\n\
@@ -604,6 +636,7 @@ pub fn render_instructions(method: StartupMethod, target: &StartupTarget) -> Str
                 .parent()
                 .map_or_else(String::new, |p| p.display().to_string()),
             unit = systemd_user_unit_path(target).display(),
+            unit_body = render_systemd_user_unit(target),
             name = target.artifact_name(".service"),
         ),
         StartupMethod::LaunchdUser => format!(
@@ -611,6 +644,8 @@ pub fn render_instructions(method: StartupMethod, target: &StartupTarget) -> Str
              \x20 gregg daemon startup install\n\n\
              Or manage it by hand:\n\n\
              \x20 # save the plist below as {plist}\n\
+             \x20\n\
+             {plist_body}\x20\n\
              \x20 launchctl load -w {plist}\n\n\
              It runs exactly:\n\
              \x20 {exe} --config {config} daemon run\n\
@@ -618,6 +653,7 @@ pub fn render_instructions(method: StartupMethod, target: &StartupTarget) -> Str
              Verify with: gregg daemon status\n\
              Remove with:  launchctl unload {plist}; rm {plist}\n",
             plist = launchagent_path(target).display(),
+            plist_body = render_launchagent(target),
         ),
         StartupMethod::WindowsStartupFolder => format!(
             "Register a current-user Startup-folder entry (no admin, no service account):\n\n\
@@ -625,7 +661,7 @@ pub fn render_instructions(method: StartupMethod, target: &StartupTarget) -> Str
              Or place this file by hand in your Startup folder:\n\n\
              \x20 {entry}\n\n\
              \x20 @echo off\n\
-             \x20 start \"\" \"{exe}\" --config \"{config}\" daemon run\n\n\
+             \x20 {command}\n\n\
              It runs exactly:\n\
              \x20 {exe} --config {config} daemon run\n\
              \n\
@@ -634,6 +670,7 @@ pub fn render_instructions(method: StartupMethod, target: &StartupTarget) -> Str
                 || "(APPDATA is not set)".to_owned(),
                 |p| p.display().to_string()
             ),
+            command = windows_startup_command(&target.executable, &target.config),
         ),
         StartupMethod::Cron => format!(
             "User systemd is unavailable here, so Gregg uses a managed user crontab watchdog.\n\n\
@@ -646,6 +683,22 @@ pub fn render_instructions(method: StartupMethod, target: &StartupTarget) -> Str
             line = render_cron_watchdog(target).trim_end(),
         ),
     }
+}
+
+/// Format the actionable failure diagnostic for `gregg daemon startup install`.
+///
+/// Returned as an error so the CLI exits nonzero; installers gate their
+/// fallback messaging on that exit status.
+#[must_use]
+pub fn install_failure_message(
+    error: &StartupError,
+    method: StartupMethod,
+    target: &StartupTarget,
+) -> String {
+    format!(
+        "could not register user startup: {error}\n\n{}",
+        render_instructions(method, target)
+    )
 }
 
 // ── Environment probes ───────────────────────────────────────────────────
@@ -798,8 +851,14 @@ fn install_systemd_user(target: &StartupTarget) -> Result<Installed, StartupErro
         });
     }
     let name = target.artifact_name(".service");
-    crate::startup_support::run("systemctl", &["--user", "daemon-reload"])
+    let reloaded = crate::startup_support::run("systemctl", &["--user", "daemon-reload"])
         .ok_or(StartupError::MissingManager("systemctl --user"))?;
+    if !reloaded.succeeded() {
+        return Err(manager_failure(
+            "systemctl --user daemon-reload",
+            Some(reloaded),
+        ));
+    }
     let enabled = crate::startup_support::run("systemctl", &["--user", "enable", "--now", &name])
         .ok_or(StartupError::MissingManager("systemctl --user"))?;
     if !enabled.succeeded() {
@@ -893,27 +952,25 @@ fn install_windows_entry(target: &StartupTarget) -> Result<Installed, StartupErr
     })
 }
 
+/// Whether a crontab with this ownership may be merged.
+///
+/// `Foreign` here is a known Gregg-managed block for a *different* config
+/// marker: the merge is identity-scoped and preserves it. `Unknown` is an
+/// unmanaged/non-Gregg table that Gregg must not rewrite by guesswork.
+fn cron_install_may_merge(ownership: &ArtifactOwnership) -> bool {
+    !matches!(ownership, ArtifactOwnership::Unknown)
+}
+
 fn install_cron(target: &StartupTarget) -> Result<Installed, StartupError> {
     let existing = run_crontab()?;
     let ownership = cron_block_ownership(&existing, &target.executable, &target.config);
-    match ownership {
-        ArtifactOwnership::Foreign => {
-            return Err(StartupError::Manager {
-                command: "crontab".to_owned(),
-                message: "this crontab already contains a different Gregg client-daemon entry; \
-                          remove it by hand rather than having Gregg overwrite it"
-                    .to_owned(),
-            });
-        }
-        ArtifactOwnership::Unknown => {
-            return Err(StartupError::Manager {
-                command: "crontab".to_owned(),
-                message: "this crontab is not Gregg-managed, so Gregg will not rewrite it; \
-                          add the line from `gregg daemon startup instructions` yourself"
-                    .to_owned(),
-            });
-        }
-        ArtifactOwnership::Owned | ArtifactOwnership::Absent => {}
+    if !cron_install_may_merge(&ownership) {
+        return Err(StartupError::Manager {
+            command: "crontab".to_owned(),
+            message: "this crontab is not Gregg-managed, so Gregg will not rewrite it; \
+                      add the line from `gregg daemon startup instructions` yourself"
+                .to_owned(),
+        });
     }
     let merged = merge_cron_block(&existing, &render_cron_watchdog(target));
     write_crontab(&merged)?;
@@ -1412,6 +1469,19 @@ mod tests {
     // ── systemd user unit ─────────────────────────────────────────────
 
     #[test]
+    fn systemd_unit_path_is_directly_under_the_xdg_config_home() {
+        let target = target("0123456789abcdef");
+        assert_eq!(
+            systemd_user_unit_path_in(Path::new("/home/ann/.config"), &target),
+            PathBuf::from("/home/ann/.config/systemd/user/gregg-client-0123456789abcdef.service")
+        );
+        assert_eq!(
+            systemd_user_unit_path_in(Path::new("/home/ann/xdg"), &target),
+            PathBuf::from("/home/ann/xdg/systemd/user/gregg-client-0123456789abcdef.service")
+        );
+    }
+
+    #[test]
     fn a_rendered_unit_round_trips_back_to_its_owner() {
         let target = target("0123456789abcdef");
         let unit = render_systemd_user_unit(&target);
@@ -1596,6 +1666,34 @@ mod tests {
         assert_eq!(
             windows_entry_ownership(&entry, &odd.executable, &odd.config),
             ArtifactOwnership::Owned
+        );
+    }
+
+    #[test]
+    fn a_rendered_startup_entry_round_trips_percent_paths() {
+        let mut odd = target("0123456789abcdef");
+        odd.executable = PathBuf::from(r"C:\100% Gregg\gregg.exe");
+        odd.config = PathBuf::from(r"C:\Users\ann\100% data\gregg.toml");
+        let entry = render_windows_startup_entry(&odd);
+        assert!(
+            entry.contains("100%% Gregg"),
+            "rendered batch escapes %: {entry}"
+        );
+        assert!(
+            entry.contains("100%% data"),
+            "rendered batch escapes %: {entry}"
+        );
+        let (parsed_exe, parsed_config) = parse_windows_startup_entry(&entry).expect("round trips");
+        assert_eq!(parsed_exe, odd.executable);
+        assert_eq!(parsed_config, Some(odd.config.clone()));
+        assert_eq!(
+            windows_entry_ownership(&entry, &odd.executable, &odd.config),
+            ArtifactOwnership::Owned
+        );
+        let instructions = render_instructions(StartupMethod::WindowsStartupFolder, &odd);
+        assert!(
+            instructions.contains("100%% Gregg"),
+            "hand-copy instructions use the same batch escaping: {instructions}"
         );
     }
 
@@ -1801,6 +1899,32 @@ mod tests {
     }
 
     #[test]
+    fn a_second_config_merges_over_a_foreign_block_and_keeps_jobs() {
+        let a = target("0123456789abcdef");
+        let mut b = target("fedcba9876543210");
+        b.config = PathBuf::from("/home/ann/other.toml");
+        let first = merge_cron_block("0 5 * * * /usr/bin/backup\n", &render_cron_watchdog(&a));
+        let ownership_a = cron_block_ownership(&first, &a.executable, &a.config);
+        let ownership_b = cron_block_ownership(&first, &b.executable, &b.config);
+        assert_eq!(ownership_a, ArtifactOwnership::Owned);
+        assert_eq!(ownership_b, ArtifactOwnership::Foreign);
+        assert!(
+            cron_install_may_merge(&ownership_b),
+            "another config's managed block is merged, not refused"
+        );
+        assert!(!cron_install_may_merge(&ArtifactOwnership::Unknown));
+        let merged = merge_cron_block(&first, &render_cron_watchdog(&b));
+        assert_eq!(merged.matches("daemon run").count(), 2, "{merged}");
+        assert!(merged.contains("/usr/bin/backup"));
+        assert!(merged.contains(&format!("# gregg-client-daemon {}", a.identity)));
+        assert!(merged.contains(&format!("# gregg-client-daemon {}", b.identity)));
+        assert_eq!(
+            cron_block_ownership(&merged, &b.executable, &b.config),
+            ArtifactOwnership::Owned
+        );
+    }
+
+    #[test]
     fn another_configs_cron_block_is_foreign_to_this_one() {
         let a = target("0123456789abcdef");
         // A different config *path* is what makes this a different config; the
@@ -1896,9 +2020,38 @@ mod tests {
                 "{method} must show the command"
             );
         }
-        // The systemd text must be scoped to the user manager.
+        // The systemd text must be scoped to the user manager and include the
+        // unit it tells the operator to save.
         let systemd = render_instructions(StartupMethod::SystemdUser, &target);
         assert!(systemd.contains("systemctl --user"));
         assert!(!systemd.contains("sudo systemctl"));
+        assert!(systemd.contains("[Unit]"), "unit body present: {systemd}");
+        assert!(
+            systemd.contains("ExecStart="),
+            "unit body present: {systemd}"
+        );
+        let launchd = render_instructions(StartupMethod::LaunchdUser, &target);
+        assert!(launchd.contains("<plist"), "plist body present: {launchd}");
+        assert!(
+            launchd.contains("ProgramArguments"),
+            "plist body present: {launchd}"
+        );
+    }
+
+    #[test]
+    fn startup_install_failure_returns_instructions_in_the_error() {
+        let target = target("0123456789abcdef");
+        let message = install_failure_message(
+            &StartupError::Manager {
+                command: "systemctl".to_owned(),
+                message: "boom".to_owned(),
+            },
+            StartupMethod::SystemdUser,
+            &target,
+        );
+        assert!(message.contains("could not register user startup"));
+        assert!(message.contains("boom"));
+        assert!(message.contains("[Unit]"));
+        assert!(message.contains("gregg daemon status"));
     }
 }

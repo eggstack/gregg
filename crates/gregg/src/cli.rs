@@ -611,13 +611,13 @@ fn dispatch_daemon_startup(
                 Ok(())
             }
             Err(error) => {
-                // The binary is installed and usable either way: bare `gregg`
-                // lazily starts the daemon. So this is a printed warning with
-                // the exact next command, not a failed invocation.
-                eprintln!("warning: could not register user startup: {error}");
-                eprintln!();
-                eprint!("{}", startup::render_instructions(method, &target));
-                Ok(())
+                // The binary is still installed and usable either way (bare
+                // `gregg` lazily starts the daemon), but registration failed:
+                // return an operational error so scripts and installers see a
+                // nonzero exit while the message carries the exact instructions.
+                Err(Box::new(std::io::Error::other(
+                    startup::install_failure_message(&error, method, &target),
+                )))
             }
         },
         DaemonStartupCommand::Instructions => {

@@ -110,6 +110,18 @@ pub struct RawDiskIo {
     pub write_bytes: u64,
 }
 
+/// One devstat generation's cumulative disk counters.
+///
+/// The generation changes whenever the kernel device table changes; every
+/// baseline from an older generation is meaningless and must be discarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawDiskIoSnapshot {
+    /// `kern.devstat.all` generation for this snapshot.
+    pub generation: u64,
+    /// Cumulative counters for the matching devices.
+    pub records: Vec<RawDiskIo>,
+}
+
 /// Cumulative interface counters and link metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawNetworkInterface {
@@ -146,7 +158,7 @@ pub trait FreeBsdSource: Send + Sync + std::fmt::Debug {
     /// Enumerate mounted filesystems.
     fn mounted_filesystems(&self) -> Result<Vec<RawMountedFilesystem>, CollectError>;
     /// Read cumulative per-disk byte counters (optional family).
-    fn disk_io(&self) -> Result<Vec<RawDiskIo>, CollectError> {
+    fn disk_io(&self) -> Result<RawDiskIoSnapshot, CollectError> {
         Err(CollectError::new(
             CollectErrorKind::SourceUnavailable,
             "disk I/O source unavailable",
@@ -180,6 +192,8 @@ pub struct MockFreeBsdSource {
     pub mounted: Vec<RawMountedFilesystem>,
     /// Disk records.
     pub disk: Vec<RawDiskIo>,
+    /// Devstat generation for `disk`.
+    pub disk_generation: u64,
     /// Network records.
     pub network: Vec<RawNetworkInterface>,
     /// When true, CPU advances a small delta per call.
@@ -210,6 +224,7 @@ impl Clone for MockFreeBsdSource {
             identity: self.identity.clone(),
             mounted: self.mounted.clone(),
             disk: self.disk.clone(),
+            disk_generation: self.disk_generation,
             network: self.network.clone(),
             auto_increment_cpu: self.auto_increment_cpu,
             cpu_call_count: std::sync::atomic::AtomicU32::new(
@@ -267,6 +282,7 @@ impl MockFreeBsdSource {
                 block_size: 32768,
             }],
             disk: Vec::new(),
+            disk_generation: 0,
             network: Vec::new(),
             auto_increment_cpu: false,
             cpu_call_count: std::sync::atomic::AtomicU32::new(0),
@@ -344,14 +360,17 @@ impl FreeBsdSource for MockFreeBsdSource {
         Ok(self.mounted.clone())
     }
 
-    fn disk_io(&self) -> Result<Vec<RawDiskIo>, CollectError> {
+    fn disk_io(&self) -> Result<RawDiskIoSnapshot, CollectError> {
         if self.disk_error {
             return Err(CollectError::new(
                 CollectErrorKind::SourceUnavailable,
                 "mock disk error",
             ));
         }
-        Ok(self.disk.clone())
+        Ok(RawDiskIoSnapshot {
+            generation: self.disk_generation,
+            records: self.disk.clone(),
+        })
     }
 
     fn network_interfaces(&self) -> Result<Vec<RawNetworkInterface>, CollectError> {
@@ -390,7 +409,7 @@ impl FreeBsdSource for NativeFreeBsdSource {
         mounted_filesystems()
     }
 
-    fn disk_io(&self) -> Result<Vec<RawDiskIo>, CollectError> {
+    fn disk_io(&self) -> Result<RawDiskIoSnapshot, CollectError> {
         disk_io()
     }
 
@@ -652,15 +671,22 @@ fn mounted_filesystems() -> Result<Vec<RawMountedFilesystem>, CollectError> {
     let records = unsafe { std::slice::from_raw_parts(buf.cast_const(), count as usize) };
     let mut out = Vec::new();
     for stat in records {
-        let mount = native_c_string(&stat.f_mntonname)?;
-        let fstype = native_c_string(&stat.f_fstypename)?;
+        // Malformed records are skipped per record, never per collection:
+        // one non-UTF-8 mount or negative block count must not erase every
+        // other valid drive.
+        let Ok(mount) = native_c_string(&stat.f_mntonname) else {
+            continue;
+        };
+        let Ok(fstype) = native_c_string(&stat.f_fstypename) else {
+            continue;
+        };
         let fsid = fsid_pair(&stat.f_fsid);
-        let free_blocks = u64::try_from(stat.f_bfree).map_err(|_| {
-            CollectError::new(CollectErrorKind::Parse, "statfs free blocks negative")
-        })?;
-        let available_blocks = u64::try_from(stat.f_bavail).map_err(|_| {
-            CollectError::new(CollectErrorKind::Parse, "statfs available blocks negative")
-        })?;
+        let Ok(free_blocks) = u64::try_from(stat.f_bfree) else {
+            continue;
+        };
+        let Ok(available_blocks) = u64::try_from(stat.f_bavail) else {
+            continue;
+        };
         #[allow(clippy::cast_possible_truncation)]
         let flags = stat.f_flags as u32;
         out.push(RawMountedFilesystem {
@@ -722,7 +748,7 @@ const DEVSTAT_READ_INDEX: usize = 1;
 const DEVSTAT_WRITE_INDEX: usize = 2;
 
 #[cfg(target_os = "freebsd")]
-fn disk_io() -> Result<Vec<RawDiskIo>, CollectError> {
+fn disk_io() -> Result<RawDiskIoSnapshot, CollectError> {
     // Safety: version gate first; sysctl buffers are length-queried, then
     // read into exactly sized storage; only validated bytes are interpreted.
     if unsafe { devstat_checkversion(std::ptr::null_mut()) } != 0 {
@@ -732,7 +758,7 @@ fn disk_io() -> Result<Vec<RawDiskIo>, CollectError> {
         ));
     }
     let disks = kernel_disk_list()?;
-    let payload = read_devstat_payload()?;
+    let (generation, payload) = read_devstat_payload()?;
     let mut out = Vec::new();
     for (prefix, unit) in &disks {
         if prefix == "pass" {
@@ -749,7 +775,10 @@ fn disk_io() -> Result<Vec<RawDiskIo>, CollectError> {
         ));
     }
     out.sort_by(|left, right| left.id.cmp(&right.id));
-    Ok(out)
+    Ok(RawDiskIoSnapshot {
+        generation,
+        records: out,
+    })
 }
 
 /// Read the `kern.disks` name list as `(prefix, unit)` pairs.
@@ -792,9 +821,9 @@ fn kernel_disk_list() -> Result<Vec<(String, i32)>, CollectError> {
     Ok(disks)
 }
 
-/// Read the raw `kern.devstat.all` payload after the generation head.
+/// Read the raw `kern.devstat.all` payload and its leading generation head.
 #[cfg(target_os = "freebsd")]
-fn read_devstat_payload() -> Result<Vec<u8>, CollectError> {
+fn read_devstat_payload() -> Result<(u64, Vec<u8>), CollectError> {
     use std::ffi::CString;
     let name = CString::new("kern.devstat.all").expect("static name");
     let mut len: libc::size_t = 0;
@@ -833,7 +862,11 @@ fn read_devstat_payload() -> Result<Vec<u8>, CollectError> {
         ));
     }
     buf.truncate(got);
-    Ok(buf[8..].to_vec())
+    let head = &buf[..8];
+    let generation = u64::from_ne_bytes([
+        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+    ]);
+    Ok((generation, buf[8..].to_vec()))
 }
 
 /// Locate a devstat entry by its NUL-padded name and adjacent unit, then copy validated byte counters.
@@ -898,7 +931,7 @@ fn find_devstat_entry(payload: &[u8], prefix: &str, unit: i32) -> Option<RawDisk
 }
 
 #[cfg(not(target_os = "freebsd"))]
-fn disk_io() -> Result<Vec<RawDiskIo>, CollectError> {
+fn disk_io() -> Result<RawDiskIoSnapshot, CollectError> {
     Err(CollectError::new(
         CollectErrorKind::SourceUnavailable,
         "FreeBSD disk source requires a FreeBSD host",

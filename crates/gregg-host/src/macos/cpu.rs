@@ -32,6 +32,18 @@ pub fn compute_cpu_percentages(
         Ok(after - before)
     };
 
+    // Check every stored counter, not only the derived sums: a decrease in
+    // one field can be masked when another rises enough that both `busy` and
+    // `total` still increase.
+    for (before, after) in [
+        (prev.user, curr.user),
+        (prev.system, curr.system),
+        (prev.idle, curr.idle),
+        (prev.nice, curr.nice),
+    ] {
+        delta(before, after)?;
+    }
+
     let delta_busy = delta(prev.busy(), curr.busy())?;
     let delta_total = delta(prev.total(), curr.total())?;
 
@@ -133,5 +145,24 @@ mod tests {
         };
         assert_eq!(ticks.busy(), 160);
         assert_eq!(ticks.total(), 960);
+    }
+
+    #[test]
+    fn masked_idle_decrease_returns_counter_reset() {
+        let prev = RawCpuTicks {
+            user: 100,
+            system: 0,
+            idle: 1000,
+            nice: 0,
+        };
+        let curr = RawCpuTicks {
+            user: 200,
+            system: 0,
+            idle: 950,
+            nice: 0,
+        };
+        // busy rises 100->200 and total rises 1100->1150; only idle fell.
+        let err = compute_cpu_percentages(&prev, &curr).expect_err("idle decrease");
+        assert_eq!(err.kind, CollectErrorKind::CounterReset);
     }
 }

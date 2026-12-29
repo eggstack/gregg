@@ -48,6 +48,42 @@ fn parses_aggregate_cpu_row() {
 }
 
 #[test]
+fn missing_aggregate_cpu_row_is_parse_error() {
+    let raw = "cpu0 1 2 3 4 5 6 7 0 0 0\nintr 1\n";
+    let err = parse_proc_stat(raw).expect_err("aggregate row is required");
+    assert_eq!(err.kind, CollectErrorKind::Parse);
+}
+
+#[test]
+fn masked_raw_field_decrease_returns_counter_reset() {
+    use super::CpuCounters;
+    let prev = CpuCounters {
+        user: 100,
+        nice: 0,
+        system: 0,
+        idle: 1000,
+        iowait: 0,
+        irq: 0,
+        softirq: 0,
+        steal: 0,
+    };
+    let curr = CpuCounters {
+        user: 200,
+        nice: 0,
+        system: 0,
+        idle: 950,
+        iowait: 0,
+        irq: 0,
+        softirq: 0,
+        steal: 0,
+    };
+    // busy rises 100->200 and total rises 1100->1150, so only the raw idle
+    // field reveals the reset.
+    let err = compute_percentages(&prev, &curr).expect_err("idle decrease");
+    assert_eq!(err.kind, CollectErrorKind::CounterReset);
+}
+
+#[test]
 fn counter_delta_matches_hand_calculated_fixture() {
     use super::CpuCounters;
     let prev = CpuCounters {
@@ -194,6 +230,13 @@ fn memory_fallback_used_when_memavailable_missing() {
     let parsed = parse_meminfo(&raw).expect("parses");
     let mem = compute_memory(&parsed).expect("fallback computes");
     assert!(mem.fallback_used);
+}
+
+#[test]
+fn memory_zero_total_is_parse_error() {
+    let parsed = parse_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n").expect("parses");
+    let err = compute_memory(&parsed).expect_err("zero total is not a measurement");
+    assert_eq!(err.kind, CollectErrorKind::Parse);
 }
 
 #[test]

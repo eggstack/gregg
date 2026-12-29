@@ -53,6 +53,37 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Client-daemon startup, launch, update, and diagnostic defects** (`gregg`,
+  `crates/gregg/src/clientd/`, `update.rs`, `ui/diagnostics.rs`): the systemd
+  user unit path no longer doubles `.config`; `gregg daemon startup install`
+  exits nonzero with actionable instructions on registration failure and a
+  failed `daemon-reload` is an error; `startup instructions` prints the full
+  unit or plist body; installing a second config's managed cron block merges
+  beside another known Gregg block while still refusing an unmanaged crontab;
+  the Windows Startup `.cmd` entry escapes `%` for `cmd.exe` and round-trips
+  through ownership; the launch lock falls back to the temp-dir endpoint when
+  the config directory cannot hold it; a multi-line config-reload error stays
+  on the one sanitized hint row; and `gregg update` now prepares and verifies
+  the replacement before stopping the daemon, holding the launch lock across
+  the whole stop-replace-relaunch window.
+
+- **Collector counter, malformed-record, and generation defects** (`gregg-host`,
+  `crates/gregg-host/src/`): a zero memory total on Linux is a parse error, a
+  missing aggregate `/proc/stat` row is a parse error instead of an empty
+  sample, every stored CPU counter is checked for a decrease on Linux, macOS,
+  and Windows so a masked field cannot produce a bogus percentage,
+  `CounterBaselines::retain_ids` deduplicates before its fast path, FreeBSD
+  disk I/O re-baselines on a devstat generation change and skips malformed
+  mount records per record, and Windows skips an invalid UTF-16 logical-drive
+  record instead of aborting drive enumeration.
+
+- **Uninstall ownership and config-name validation** (`greggd`,
+  `crates/greggd/src/`): a `NotInstalled` SCM query is `Absent` rather than
+  `Unknown`, so it no longer blocks Windows uninstall mutation; a manager
+  artifact with no `--config` resolves to the default config path instead of
+  matching every selected config; and the documented 128 UTF-8 byte bound on
+  the config `name` is enforced.
+
 - **Client-daemon identity, status, stop, uninstall, and cron-intent defects**
   (`gregg`, `crates/gregg/src/clientd/`, `uninstall.rs`, `main.rs`): the
   local-protocol handshake now verifies `daemon_id` on both `Hello` and

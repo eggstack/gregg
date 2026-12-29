@@ -240,6 +240,38 @@ fn disk_appearance_disappearance_and_reset() {
 }
 
 #[test]
+fn disk_generation_change_rebaselines_counters() {
+    use super::source::RawDiskIo;
+    let mut mock = MockFreeBsdSource::success();
+    mock.auto_increment_cpu = true;
+    mock.disk_generation = 7;
+    mock.disk = vec![RawDiskIo {
+        id: "ada0".to_string(),
+        name: "ada0".to_string(),
+        read_bytes: 1_000,
+        write_bytes: 2_000,
+    }];
+    let mut collector = FreeBsdCollector::with_source(mock, None).expect("constructs");
+    let _ = collector.sample().expect_err("warming");
+    let _ = collector.sample().expect("warms disk baseline");
+    collector.source_mut().disk[0].read_bytes += 1_000;
+    collector.source_mut().disk[0].write_bytes += 2_000;
+    let published = collector.sample().expect("publishes rates");
+    assert!(published.disk_io.is_some());
+    // Same counters and same generation would publish again, but a new
+    // generation must drop every old baseline and warm once more.
+    collector.source_mut().disk_generation += 1;
+    collector.source_mut().disk[0].read_bytes += 1_000;
+    collector.source_mut().disk[0].write_bytes += 2_000;
+    let generation_changed = collector.sample().expect("core succeeds");
+    assert!(generation_changed.disk_io.is_none());
+    collector.source_mut().disk[0].read_bytes += 1_000;
+    collector.source_mut().disk[0].write_bytes += 2_000;
+    let recovered = collector.sample().expect("publishes after fresh baseline");
+    assert!(recovered.disk_io.is_some());
+}
+
+#[test]
 fn network_sparse_loopback_and_counter_reset() {
     let mut mock = MockFreeBsdSource::success();
     mock.auto_increment_cpu = true;

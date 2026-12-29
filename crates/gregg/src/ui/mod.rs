@@ -2047,6 +2047,24 @@ mod tests {
     }
 
     #[test]
+    fn config_reload_error_is_sanitized_to_the_single_hint_row() {
+        let config = test_config(&["s1"]);
+        let mut state = AppState::synthetic(&config);
+        state.config_reload_error = Some("config reload failed: line1\nline2\x1b[2J".into());
+
+        let output = render_state(&state, 80, 7);
+
+        assert!(
+            output.contains("line1^Jline2^[[2J"),
+            "newline and escape must be visibly escaped on the one hint row:\n{output}"
+        );
+        assert!(
+            !output.contains('\u{1b}'),
+            "an escape must never reach the terminal raw:\n{output}"
+        );
+    }
+
+    #[test]
     fn render_online_system_without_snapshot_does_not_crash() {
         // System is Online but latest is None (edge case).
         let config = test_config(&["s"]);
