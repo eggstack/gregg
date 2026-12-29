@@ -1,6 +1,6 @@
 # Plan 188: cycle 2 repository bug audit corrective pass
 
-Status: in progress. See the closure record at the end.
+Status: complete. See the closure record at the end.
 
 Depends on: baseline `78dfe41`; independent of Plan 091 and the completed
 155-187 line. This is the second cycle of the operator-requested repeated
@@ -157,4 +157,76 @@ platform ownership contracts; do not widen scope into unrelated refactors.
 
 ## Closure record
 
-Implementation: pending.
+Implementation: `c1f0027eaf9e9d23c56de9b333674cfbe64ef642`.
+
+All five cycle-2 findings were fixed and covered by focused regressions where
+host-testable:
+
+- Finding 1 (handshake identity, status, cross-protocol stop, rotation):
+  `daemon::attach_at` verifies `daemon_id` on both terminal frames, keeps the
+  answering candidate endpoint, reports an owned protocol mismatch as a
+  mismatch and a foreign identity as `Refused`; `daemon::stop` reconnects to
+  the answering endpoint at the daemon's protocol version and re-verifies
+  `Hello.daemon_id` before sending `Shutdown`; `launch::classify` shares
+  `AttachError::is_absent`. Regression tests:
+  `a_hello_naming_another_config_is_refused`,
+  `a_mismatch_frame_naming_another_config_is_refused_not_stopped`,
+  `an_owned_protocol_mismatch_is_reported_and_stopped_through_its_own_protocol`,
+  `rotation_stops_an_owned_older_protocol_daemon_end_to_end`,
+  `only_not_found_or_refused_counts_as_absence`. This also closes Plan 187's
+  recorded cycle-2 candidate for an end-to-end older-protocol rotation test.
+- Findings 2 and 3 (`gregg daemon status` exit contract and fallible status):
+  `daemon::status` reports only `NotFound`/`ConnectionRefused` as
+  `running: false` and returns `Err` for uncertain or foreign endpoints;
+  `DaemonCommand::Status` prints the rendered status and exits nonzero when
+  no identified daemon is running. Regression tests:
+  `daemon_status_exits_nonzero_when_no_daemon_is_running`,
+  `only_not_found_or_refused_counts_as_absence`, plus the foreign-peer
+  status assertions above. `scripts/tests/test-install-rerun.sh` gained a
+  fake `gregg daemon status` exit contract and covered stopped
+  (`staged Cargo client replacement leaves a stopped client daemon stopped`)
+  and running
+  (`staged Cargo client replacement transitions its running client daemon`)
+  same-scope replacement paths; the suite passed `pass=114 fail=0`.
+- Finding 4 (uninstall preflight completeness): `gregg-update` exports
+  `check_directory_writable_for` (refactored out of
+  `check_write_permission_for`), and `gregg::uninstall::preflight` probes the
+  executable directory, the configuration directory when `--purge` would
+  remove the config, and an owned absolute startup-artifact parent before any
+  teardown mutation. Regression tests:
+  `manager_backed_startup_placeholders_have_no_directory_to_probe`,
+  `a_failing_purge_preflight_leaves_the_executable_and_config_in_place`,
+  `a_read_only_purge_config_parent_fails_preflight`,
+  `a_read_only_owned_startup_parent_fails_preflight`,
+  `preserving_config_does_not_probe_the_config_parent`,
+  `directory_probe_succeeds_and_rejects_a_non_directory_path`, and
+  `directory_probe_permission_failure_carries_the_uninstall_hint`.
+- Finding 5 (first-document cron intent): the frontend initializes
+  `last_cron_intent` to `CronIntentRequest::closed()`, matching the daemon's
+  handshake baseline, and the closed branches use the constructor. Regression
+  tests: `a_closed_cron_pane_sends_no_intent_on_the_first_document` and
+  `opening_a_cron_job_sends_one_intent_from_the_closed_baseline`.
+- Documentation updated in the same pass: `docs/client.md`,
+  `architecture/gregg-client.md`, `architecture/scripts-and-packaging.md`,
+  `.opencode/skills/gregg-client/SKILL.md`, `README.md`,
+  `crates/gregg/README.md`, and `CHANGELOG.md`.
+
+Verification run on `c1f0027`:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (full
+  workspace exit 0; 527 greggd lib tests plus all other targets).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=114 fail=0`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh` — passed.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`. Windows/macOS-specific code paths touched by the
+shared changes were source-verified but not compiled or run natively here;
+native CI remains authority. The IPC mock regressions are Unix-only. The host
+lacks `shellcheck`, `pytest`, and `pwsh`, so the shellcheck job, Python
+script tests, and PowerShell installer smoke were not run locally; the
+installer re-run suite was run through `bash`.
