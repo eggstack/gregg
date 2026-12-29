@@ -24,13 +24,41 @@ pub struct Terminal {
     inner: RatatuiTerminal<CrosstermBackend<Stdout>>,
 }
 
+struct RestoreGuard<F: FnOnce()> {
+    restore: Option<F>,
+}
+
+impl<F: FnOnce()> RestoreGuard<F> {
+    fn new(restore: F) -> Self {
+        Self {
+            restore: Some(restore),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.restore = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for RestoreGuard<F> {
+    fn drop(&mut self) {
+        if let Some(restore) = self.restore.take() {
+            restore();
+        }
+    }
+}
+
 impl Terminal {
     /// Initialize the terminal: enable raw mode, enter alternate screen,
     /// hide cursor, install the panic hook, and create the ratatui backend.
     pub fn init() -> io::Result<Self> {
         enable_raw_mode()?;
+        let mut restore_guard = RestoreGuard::new(restore_terminal);
         let mut stdout = stdout();
         execute!(stdout, EnterAlternateScreen, Hide)?;
+
+        let backend = CrosstermBackend::new(stdout);
+        let inner = RatatuiTerminal::new(backend)?;
 
         HOOK_INSTALLED.call_once(|| {
             let original_hook = std::panic::take_hook();
@@ -40,8 +68,7 @@ impl Terminal {
             }));
         });
 
-        let backend = CrosstermBackend::new(stdout);
-        let inner = RatatuiTerminal::new(backend)?;
+        restore_guard.disarm();
         Ok(Self { inner })
     }
 

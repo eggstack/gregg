@@ -1,19 +1,6 @@
-//! Client configuration, validation, file I/O, atomic persistence, and
-//! advisory locking.
-//!
-//! Configuration is stored as canonical TOML and validated before every
-//! load and before every mutation. Atomic writes ensure a partially written
-//! file can never corrupt the client state.
-//!
-//! Ownership split (Plan 105, behavior-preserving):
-//!
-//! - [`model`] — entries, limits, defaults, load/validate/write primitives;
-//! - [`store`] — store coordination, atomic persistence, staging I/O, errors;
-//! - [`validation`] — violation kinds and field checks;
-//! - [`lock`] — cross-process advisory file locking.
-//!
-//! The re-exports below preserve the historical `crate::config::X` paths
-//! so no call site changes with the move.
+//! Configuration facade and compatibility re-exports for model, persistence,
+//! validation, and cross-process locking. Writes remain atomic; client config
+//! rules are in `architecture/gregg-client.md`.
 
 pub mod lock;
 pub mod model;

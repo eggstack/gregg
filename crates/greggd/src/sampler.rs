@@ -2,7 +2,7 @@
 //!
 //! The sampler owns the collector, clock, and snapshot publication cadence.
 //! It drives the collection loop on a configurable interval, converts
-//! [`crate::collector::CollectedMetrics`] into wire [`StatusSnapshot`] values, and manages the
+//! `CollectedMetrics` into wire status snapshots, and manages the
 //! daemon readiness lifecycle.
 
 use std::future::Future;
@@ -283,8 +283,8 @@ impl<C: SystemCollector, Clk: Clock> Sampler<C, Clk> {
     /// (no detached tasks that could race with shutdown).
     ///
     /// Shutdown is bounded twice: the loop observes it *while* a cycle is in
-    /// flight ([`COLLECTION_TIMEOUT`]), and a cycle that outlives the loop is
-    /// joined under [`SHUTDOWN_JOIN_TIMEOUT`] so an unabortable blocking read
+    /// flight (`COLLECTION_TIMEOUT`), and a cycle that outlives the loop is
+    /// joined under `SHUTDOWN_JOIN_TIMEOUT` so an unabortable blocking read
     /// cannot hold process exit open without limit.
     pub async fn run<F, Fut>(&mut self, mut shutdown: broadcast::Receiver<()>, mut on_sample: F)
     where
@@ -375,7 +375,7 @@ impl<C: SystemCollector, Clk: Clock> Sampler<C, Clk> {
     /// Perform a single collection cycle synchronously.
     ///
     /// Direct sampling used outside the runtime loop; [`Self::run`] samples
-    /// through [`Self::sample_on_blocking_pool`] instead.
+    /// through the blocking-pool path instead.
     ///
     /// Sampler-internal only; does not publish to `ServerState` — use `run()`
     /// for serving. The HTTP server reads `ServerState`, which is synced only
@@ -1230,14 +1230,14 @@ mod tests {
         assert!(sample_count.load(Ordering::Relaxed) >= 2);
     }
 
-    // ===== Plan 142: persistent worker vs spawn_blocking experiment =====
+    // ===== persistent worker vs spawn_blocking experiment =====
     //
     // Test-only reversible candidate: one dedicated collector thread owns the
     // synthetic collector for the session; the async side sends one request
     // only when no sample is outstanding (bounded, no queue). Panics are
     // contained with `catch_unwind`, the collector is retained, and shutdown
     // is bounded. Production `Sampler` is unchanged; this module closes with
-    // RETAIN SPAWN_BLOCKING (see Plan 142 closure).
+    // RETAIN SPAWN_BLOCKING.
 
     use std::sync::mpsc::{sync_channel, SyncSender};
 
@@ -1338,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn plan142_worker_warming_then_ready_matches_baseline() {
+    fn worker_warming_then_ready_matches_baseline() {
         let worker = TestWorker::spawn(SyntheticCollector::warming_then_success());
         let first = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1363,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn plan142_worker_panic_recovers_and_retains_collector() {
+    fn worker_panic_recovers_and_retains_collector() {
         // Baseline `Sampler` recovers from a panicked `spawn_blocking` task
         // via poisoned-mutex recovery; the worker must match that without
         // killing its loop.
@@ -1417,7 +1417,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan142_worker_allows_at_most_one_in_flight() {
+    async fn worker_allows_at_most_one_in_flight() {
         let worker = TestWorker::spawn(SyntheticCollector::warming_then_success());
         // Sequential use (the `Sampler::run` discipline) always succeeds.
         let first = worker.sample_once_via_worker().await;
@@ -1735,7 +1735,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan142_worker_shutdown_between_samples_is_bounded() {
+    async fn worker_shutdown_between_samples_is_bounded() {
         let worker = TestWorker::spawn(SyntheticCollector::warming_then_success());
         let _ = worker.sample_once_via_worker().await;
         let start = std::time::Instant::now();
@@ -1747,7 +1747,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan142_blocked_worker_does_not_stall_async_http() {
+    async fn blocked_worker_does_not_stall_async_http() {
         struct BlockedCollector;
         impl SystemCollector for BlockedCollector {
             fn identity(&self) -> Result<gregg_protocol::SystemIdentity, CollectError> {
@@ -1809,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn plan142_worker_handoff_structure_is_documented() {
+    fn worker_handoff_structure_is_documented() {
         // Structural evidence (synthetic near-zero-cost collector, so native
         // I/O does not hide handoff cost):
         // - baseline: one `spawn_blocking` task + two mutex locks per sample
@@ -1822,7 +1822,7 @@ mod tests {
         // The candidate removes per-tick task creation at the cost of a
         // persistent thread, bounded request/response channels, panic
         // containment, identity bundling, and bounded-shutdown/detach logic.
-        // After Plan 141 native I/O dominates per-sample cost, so the
+        // After native I/O dominates per-sample cost, so the
         // handoff saving is not meaningful enough to justify the additional
         // lifecycle state. RETAIN SPAWN_BLOCKING.
         let baseline_spawn_blocking_per_sample = 1;

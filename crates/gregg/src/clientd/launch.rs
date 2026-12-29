@@ -1,36 +1,7 @@
-//! Plan 165: making the client daemon operationally invisible.
-//!
-//! Plan 164 left `gregg` unable to start its own daemon, so a bare `gregg`
-//! could only attach to one an operator had already launched. This module
-//! closes that gap, and it is deliberately narrow: it starts *one* daemon for
-//! *one* configuration, and refuses to do anything at all when a daemon it
-//! cannot positively identify is already there.
-//!
-//! # Why a lock and not a PID file
-//!
-//! Two `gregg` commands started at the same moment would both probe, both find
-//! nothing, and both spawn. A PID file does not fix that — it is exactly the
-//! lossy, forgeable, never-cleaned-up registry the architecture refuses to
-//! introduce. An advisory lock on a config-specific path does: the second
-//! process blocks, then re-probes *after* the first has finished, and finds a
-//! ready daemon. The lock is held across probe/spawn/readiness only, never for
-//! the daemon's lifetime, and the daemon itself never holds it.
-//!
-//! The lock file's existence proves nothing and is never consulted as a signal;
-//! only the OS lock counts. That is deliberate, so a crashed launcher can
-//! never leave behind a file that makes the next launch believe a daemon is
-//! starting.
-//!
-//! # Why a foreign peer blocks a launch
-//!
-//! If something that is not our daemon is sitting on the endpoint, spawning a
-//! second daemon would either fail to bind or — far worse — succeed somewhere
-//! the operator is not looking. Absence is the only condition that authorizes
-//! a spawn. A version mismatch from a peer that *is* positively identified as
-//! ours for this same config is the one recoverable case: we stop it and
-//! relaunch with the current executable, which is what makes a long-lived
-//! daemon self-healing across a client upgrade without any global registry of
-//! active configs.
+//! Per-config lazy activation and restart for the client daemon. A short-lived
+//! OS lock serializes probe/spawn/readiness; only confirmed absence permits a
+//! spawn, and foreign or unidentified peers are left untouched.
+//! Lifecycle rules are in `architecture/gregg-client.md`.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -116,7 +87,7 @@ pub enum EnsureError {
 
 /// Attach to the client daemon for this config, starting one if needed.
 ///
-/// This is the whole of Plan 165's "operationally invisible" promise: bare
+/// This is the whole of the "operationally invisible" promise: bare
 /// `gregg` must work, and it must never leave two daemons for one config or
 /// overwrite a peer it does not own.
 pub async fn ensure_running(store: &ConfigStore) -> Result<Attachment, EnsureError> {

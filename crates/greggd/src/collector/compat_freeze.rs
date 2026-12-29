@@ -1,52 +1,5 @@
-//! Collector compatibility characterization and boundary freeze.
-//!
-//! This module inventories the collector contract and pins it with deterministic
-//! sequence, wire, and public-path tests. It introduces no behavioral change:
-//! every test asserts current
-//! behavior at the existing boundary (no clock injection, no cadence change,
-//! no worker redesign, no protocol change).
-//!
-//! ## Compatibility inventory (frozen)
-//!
-//! Public / cross-module surface that must survive extraction:
-//!
-//! - `crate::collector::SystemCollector` (identity, sample, capabilities,
-//!   `capabilities_v2`, `supports_v1_snapshot`)
-//! - `crate::collector::CollectedMetrics` + `into_snapshot`,
-//!   `into_snapshot_v2`, `into_status_payload_v2`, `into_snapshot_pair`
-//! - `crate::collector::error::{CollectError, CollectErrorKind}`
-//!   (`Warming`, `SourceUnavailable`, `Parse`, `CounterReset`, `Numeric`,
-//!   `IdentityFallback` reserved)
-//! - `crate::collector::linux::{LinuxCollector, ProcSource, FileSource,
-//!   MemorySource, CpuCounters, compute_percentages, parse_proc_stat, ...}`
-//! - `crate::collector::macos::{MacOsCollector, cpu, memory, swap,
-//!   identity, normalize, ffi::{MacNativeQueries, MockNativeQueries, ...}}`
-//! - `crate::collector::windows::{WindowsCollector, WindowsSource,
-//!   MockWindowsSource, raw records, ...}`
-//! - `crate::collector::{clamped_usage_pct, finalize_percentage}`
-//! - `crate::collector::rate::CounterBaselines` (first warms, actual elapsed
-//!   time, disappearance removes, reappearance warms, decrease re-baselines,
-//!   source failure clears)
-//! - `crate::collector::drives::{DriveCandidate, normalize}`
-//! - `DriveRefreshCache` slow-probe policy (one worker, immediate first
-//!   request, 30s cadence, bounded channels, last-good retention, panic
-//!   containment/backoff, nonblocking poll, drop never joins a blocked worker)
-//! - Sampler readiness mapping (`Warming`/`CounterReset` never fail;
-//!   `SourceUnavailable`/`Parse`/`Numeric` fail; conversion failure fails;
-//!   pre-epoch clock fails without publishing)
-//! - v1/v2 capability and `supports_v1_snapshot` behavior (Linux/macOS v1+v2,
-//!   Windows v2-only; iowait/swap/commit flags per platform)
-//! - `drives: None` before first success, `Some(empty)` on successful empty,
-//!   last-success retention after later failure.
-//!
-//! Responsibilities:
-//!
-//! - Native collection owns acquisition, delta arithmetic, baselines, drive
-//!   normalization, and slow-probe isolation.
-//! - The daemon sampler owns cadence, wall-clock timestamps, readiness, and
-//!   snapshot publication.
-//! - `gregg-protocol` owns schema types, JSON shapes, validation, and status
-//!   codes.
+//! Deterministic tests freeze the `greggd::collector` compatibility boundary.
+//! The authoritative contract is `architecture/collectors.md` ("Extraction boundary").
 
 #[cfg(test)]
 mod tests {

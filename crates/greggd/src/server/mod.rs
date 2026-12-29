@@ -1,18 +1,5 @@
-//! HTTP server for the `greggd` daemon.
-//!
-//! Exposes read-only status and health endpoints:
-//!
-//! - `GET /` and `GET /v1/status` — latest v1 status snapshot as compact JSON.
-//! - `GET /v2/status` — latest flat v2 status payload, including optional drives.
-//! - `GET /healthz` — readiness and health information.
-//! - `GET /v2/scheduler` — bounded read-only maintenance-scheduler state.
-//! - `GET /v2/scheduler/history` — bounded read-only terminal history and
-//!   captured output tails.
-//!
-//! Unsupported methods on a known path return `405`; unknown paths return
-//! `404`. No TLS, cookies, sessions,
-//! multipart handling, WebSocket upgrade, compression, or static-file serving
-//! is supported.
+//! Read-only status, health, and scheduler HTTP endpoints for `greggd`.
+//! Route and runtime limits are documented in `architecture/greggd-daemon.md`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -41,7 +28,7 @@ use crate::server::error::{ServerConfigError, ServerError};
 
 pub mod error;
 
-/// Plan 144: one ready-health memo cell per immutable publication.
+/// One ready-health memo cell per immutable publication.
 ///
 /// Each new v1/v2 publication installs a fresh `OnceCell`. Concurrent first
 /// requests coordinate through `get_or_try_init`, so the ready-health
@@ -150,14 +137,14 @@ impl Config {
 /// for a short clone of `Arc`/metadata (no I/O under the guard), while the
 /// sampler's publication paths take the write guard once per sample. Read
 /// critical sections are intentionally tiny and the connection/request
-/// bounds in [`runtime_config`] cap read concurrency, so the writer is not
+/// bounds in the server runtime configuration cap read concurrency, so the writer is not
 /// starved in practice. If write contention ever appears, publication
 /// should retry via `try_write` with a bounded backoff rather than
 /// lengthening any read section.
 #[derive(Debug, Clone)]
 pub struct ServerState {
     published: Arc<RwLock<PublishedState>>,
-    /// Plan 163: the scheduler's own read-only publication.
+    /// The scheduler's own read-only publication.
     ///
     /// Deliberately separate from [`Self::published`]: metrics are republished
     /// every sample while scheduler state changes only at transitions, so one
@@ -184,7 +171,7 @@ pub struct ServerState {
     fail_next_v1_health_serialize: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     fail_next_v2_health_serialize: Arc<std::sync::atomic::AtomicBool>,
-    /// Plan 144: deterministic concurrent-first-request gate for tests.
+    /// Deterministic concurrent-first-request gate for tests.
     /// In production builds this is absent and the request path is unchanged.
     #[cfg(test)]
     test_gate: Arc<TestSerializeGate>,
@@ -196,11 +183,11 @@ struct PublishedState {
     snapshot_v2: Option<Arc<StatusPayloadV2>>,
     status_bytes: Option<Bytes>,
     status_bytes_v2: Option<Bytes>,
-    /// Plan 144: per-publication single-flight memo for the v1 ready-health
+    /// Per-publication single-flight memo for the v1 ready-health
     /// body. Replaced on every new publication; a failed or in-flight init
     /// does not poison or contaminate the next publication's cell.
     health_cell: HealthMemoCell,
-    /// Plan 144: per-publication single-flight memo for the v2 ready-health
+    /// Per-publication single-flight memo for the v2 ready-health
     /// body. Mirrors [`Self::health_cell`].
     health_cell_v2: HealthMemoCell,
     last_observed_at_unix_ms: Option<u64>,
@@ -209,7 +196,7 @@ struct PublishedState {
     consecutive_failures: u32,
 }
 
-/// Plan 139: borrowed ready-health serialization view for v1.
+/// Borrowed ready-health serialization view for v1.
 ///
 /// Byte-for-byte equivalent to `HealthResponse::ready(snapshot.clone())`
 /// without deep-cloning the snapshot. Field order and `skip_serializing_if`
@@ -227,7 +214,7 @@ struct BorrowedReadyHealthV1<'a> {
     snapshot: Option<&'a StatusSnapshot>,
 }
 
-/// Plan 139: borrowed ready-health serialization view for v2.
+/// Borrowed ready-health serialization view for v2.
 ///
 /// Byte-for-byte equivalent to `HealthResponseV2::ready(snapshot.clone())`.
 #[derive(serde::Serialize)]
@@ -591,7 +578,7 @@ impl ServerState {
         state.snapshot_v2 = Some(payload_v2);
         state.status_bytes = status_bytes;
         state.status_bytes_v2 = status_bytes_v2;
-        // Plan 144: install fresh single-flight cells so an old in-flight
+        // Install fresh single-flight cells so an old in-flight
         // init cannot populate the new publication's memo.
         state.health_cell = fresh_health_cell();
         state.health_cell_v2 = fresh_health_cell();
@@ -745,14 +732,14 @@ impl ServerState {
         StatusDataV2::Unavailable(Box::new(state.health_v2.v2_response(None)))
     }
 
-    /// Plan 144: ready-health fast path using a per-publication single-flight
+    /// Ready-health fast path using a per-publication single-flight
     /// cell. Concurrent first requests coordinate through `OnceCell`, so the
     /// ready-health serializer runs at most once per immutable publication.
     ///
     /// Returns the body plus whether it was served from the per-publication
     /// memo (used only by tests via serialization counters).
     async fn v1_health_cached(&self) -> Result<(Bytes, StatusCode), ServiceError> {
-        // Plan 144: deterministic concurrency gate for tests. No-op in
+        // Deterministic concurrency gate for tests. No-op in
         // production builds.
         #[cfg(test)]
         self.test_gate.arrive().await;
@@ -768,7 +755,7 @@ impl ServerState {
                 ReadyHealthMemoV1::Serialize { snapshot, cell } => (snapshot, cell),
             };
 
-            // Plan 144: per-publication single-flight memoization. A failed
+            // Per-publication single-flight memoization. A failed
             // init leaves the cell empty so later requests can retry.
             let body = match cell.get() {
                 Some(body) => body.clone(),
@@ -797,7 +784,7 @@ impl ServerState {
         Ok((body, StatusCode::SERVICE_UNAVAILABLE))
     }
 
-    /// Plan 144: v2 ready-health fast path, mirroring [`Self::v1_health_cached`].
+    /// V2 ready-health fast path, mirroring [`Self::v1_health_cached`].
     async fn v2_health_cached(&self) -> Result<(Bytes, StatusCode), ServiceError> {
         #[cfg(test)]
         self.test_gate.arrive().await;
@@ -1074,7 +1061,7 @@ fn http_service(state: ServerState) -> impl Service {
 
 async fn dispatch_request(state: &ServerState, request: Request) -> Result<Response, ServiceError> {
     let (head, _body) = request.into_head_and_body();
-    // Plan 139: keep method/target borrowed through route selection so
+    // Keep method/target borrowed through route selection so
     // successful known routes never allocate owned dispatch strings. Only
     // the 404 fallback builds its text body from owned copies.
     let method = head.method().as_str();

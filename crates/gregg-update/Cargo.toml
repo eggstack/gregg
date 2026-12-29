@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 description = "Shared binary-first self-update mechanics for gregg and greggd (internal workspace infrastructure, not a user-facing product)."
 keywords = ["update", "release"]

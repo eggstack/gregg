@@ -61,11 +61,13 @@ gregg eggpool remove <host>
     classification split (`AuthenticationRequired`/`Forbidden`/`Unsupported`)
 - The client-wide default cap stays at 16 KiB, so the per-route status cap
   never widens the summary route
-- Bearer token from environment variable via request-local `AuthScheme::bearer`
-  (invalid values map to `InvalidSummary`/`InvalidApiKey`; never stored in
-  outcomes). An absent key stops the summary request but still sends the health
-  request, because EggPool keeps `/api/status` authenticated even when its
-  dashboard is public
+- Bearer token from environment variable via request-local `AuthScheme::bearer`.
+  A key that is *present* but cannot be encoded into a valid `Authorization`
+  header is `InvalidApiKey` on **both** planes — the summary plane used to
+  report it as `InvalidSummary`, blaming the server for a local credential
+  fault. The key is never stored in outcomes. An absent key stops the summary
+  request but still sends the health request, because EggPool keeps
+  `/api/status` authenticated even when its dashboard is public
 - Fixed periods: `1h`, `24h`, `7d`, `30d`
 
 ## Health plane (`/api/status`, Plan 152)

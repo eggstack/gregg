@@ -1,60 +1,6 @@
-//! Local Unix-domain control socket for `greggd`.
-//!
-//! The control socket carries one fixed-size command (`STOP\n`) between an
-//! operator shell and a foreground `greggd run` instance. It is intentionally
-//! small: there is no JSON, no version negotiation, no general RPC surface,
-//! and no authentication beyond the local Unix socket peer check (root
-//! privileges are required to impersonate another user).
-//!
-//! The HTTP API remains read-only and is unrelated to this module.
-//!
-//! ## Path selection
-//!
-//! Two candidates are derived from the resolved daemon configuration path:
-//!
-//! 1. **Primary (config-adjacent)**: `<config_parent>/greggd-<id>.control.sock`,
-//!    where `<id>` is a deterministic 64-bit FNV-1a hex digest of the
-//!    normalized config identity path. This is preferred because the packaged Linux
-//!    service writes its config to `/etc/gregg/` (writable by the daemon user)
-//!    and systemd's `PrivateTmp=true` would otherwise isolate a `/tmp`-only
-//!    fallback from the operator's CLI.
-//! 2. **Fallback (temp dir)**: `<temp_dir>/greggd-<id>.control.sock`, using
-//!    the same `<id>` digest. Used when the config parent directory is not
-//!    writable by the daemon user (for example when running `greggd run`
-//!    from a non-root account while reading an operator-installed config).
-//!
-//! The `<id>` is derived from the normalized config identity path only.
-//! Existing files use their filesystem-canonical path, so relative, absolute,
-//! and symlink spellings of the same file converge. A missing implicit default
-//! uses a deterministic lexical absolute path instead. Editing `host` or
-//! `port` inside the same TOML does not change the `<id>`, so the daemon
-//! continues to advertise `greggd stop` at the same path. Two different config
-//! files in the same directory produce different `<id>` values, so
-//! `greggd --config B stop` cannot reach a daemon launched from config A merely
-//! because the two configs share a parent directory.
-//!
-//! `run` selects whichever path it can actually bind. `stop` tries the
-//! primary first and falls back to the deterministic temp path if the
-//! primary is missing or unreachable.
-//!
-//! ## Protocol
-//!
-//! ```text
-//! client -> STOP\n
-//! daemon -> OK\n
-//! ```
-//!
-//! The daemon accepts only an exact `STOP\n` line. Anything else (overlong
-//! input, extra whitespace, partial lines, malformed commands) is dropped
-//! after reading a small bounded prefix and the connection is closed.
-//!
-//! The daemon never mutates the HTTP API or TOML configuration through this
-//! socket.
-//!
-//! The temp-directory fallback is best effort. Production installations should
-//! keep the config-adjacent primary path usable by the daemon account; a
-//! pre-existing entry in a shared temp directory can prevent the fallback
-//! from being published without being overwritten.
+//! Local Unix control socket for foreground `greggd` control.
+//! Its only protocol is exact `STOP\\n` → `OK\\n`; malformed input is closed.
+//! Socket identity, secure binding, cleanup, and stale-entry rules are documented in `architecture/greggd-daemon.md`.
 
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
@@ -69,10 +15,7 @@ use tracing::warn;
 /// trailing NUL terminator.
 #[cfg(target_os = "macos")]
 const UNIX_PATH_MAX: usize = 104;
-/// Maximum length of the `sun_path` field on Unix-domain sockets.
-///
-/// Linux `UNIX_PATH_MAX` is 108; macOS is 104 (see the `cfg` override above).
-/// We leave a small margin for a trailing NUL terminator.
+/// The Linux value; macOS is shorter (see the `cfg` override above).
 #[cfg(not(target_os = "macos"))]
 const UNIX_PATH_MAX: usize = 108;
 
@@ -780,7 +723,7 @@ fn prepare_final_path(path: &Path) -> Option<()> {
 /// connection is closed.
 ///
 /// The socket file is *not* cleaned up by this task. Cleanup is owned by the
-/// [`ControlSocketGuard`] the caller holds, so it runs on every exit path —
+/// the `ControlSocketGuard` the caller holds, so it runs on every exit path —
 /// including the signal-driven one, where the runtime is torn down while this
 /// task is still parked in `accept()` and its future would never be
 /// polled to completion.

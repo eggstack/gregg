@@ -1,23 +1,5 @@
-//! Native metrics collection.
-//!
-//! The collector boundary isolates platform-specific sampling from the daemon
-//! sampler and the HTTP surface. The shared trait is implemented by per-OS
-//! modules that read their own native kernel or user-space interfaces and
-//! return a normalized, daemon-internal sample. The sampler in phase 4 owns
-//! cadence, clock, and snapshot publication.
-//!
-//! # Design rules
-//!
-//! - The collector never spawns external commands. Linux uses procfs and
-//!   sysinfo interfaces; macOS uses Mach and sysctl APIs behind a contained
-//!   FFI module added in phase 3.
-//! - The collector never owns a clock. The daemon samples call
-//!   [`SystemCollector::sample`] and stamp [`StatusSnapshot::observed_at_unix_ms`]
-//!   in the sampler.
-//! - All percentage normalization, counter-delta handling, and warming-up
-//!   state live behind the trait, not in the protocol crate.
-//! - Errors are typed so the daemon can distinguish a warming baseline from a
-//!   hard collector failure when reporting health.
+//! Gregg-owned collector facade: platform samples become normalized metrics for the daemon sampler.
+//! Collection boundaries and platform contracts are documented in `architecture/collectors.md`.
 
 use gregg_protocol::v2::{
     CommitMetrics, CpuMetricsV2, DiskIoPayload, DriveMetrics, MetricCapabilitiesV2, NetworkPayload,
@@ -31,7 +13,7 @@ use gregg_protocol::{
 #[cfg(test)]
 mod compat_freeze;
 
-/// Shared drive normalization, re-exported from `gregg-host` (Plan 135).
+/// Shared drive normalization, re-exported from `gregg-host`.
 /// Production normalization lives in the host crate; this path is preserved
 /// for the frozen compatibility tests.
 pub(crate) mod drives {
@@ -39,7 +21,7 @@ pub(crate) mod drives {
     pub(crate) use gregg_host::drives::{normalize, normalize_with_limits, DriveCandidate};
 }
 
-/// Shared counter baselines, re-exported from `gregg-host` (Plan 135).
+/// Shared counter baselines, re-exported from `gregg-host`.
 pub(crate) mod rate {
     #![allow(unused_imports)]
     pub(crate) use gregg_host::rate::{CounterBaselines, CounterRates, CounterSample};
@@ -58,11 +40,11 @@ pub mod error;
 
 use error::{CollectError, CollectErrorKind};
 
-/// Slow-probe cache, re-exported from `gregg-host` (Plan 135).
+/// Slow-probe cache, re-exported from `gregg-host`.
 #[allow(dead_code, unused_imports)]
 pub(crate) use gregg_host::DriveRefreshCache;
 
-/// Shared percentage helpers, re-exported from `gregg-host` (Plan 135).
+/// Shared percentage helpers, re-exported from `gregg-host`.
 #[allow(unused_imports)]
 pub(crate) use gregg_host::{clamped_usage_pct, finalize_percentage};
 

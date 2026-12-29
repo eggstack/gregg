@@ -1,12 +1,6 @@
-//! Linux identity collection.
-//!
-//! Reads hostname, kernel name/release, architecture, and `/etc/os-release`
-//! from procfs/sysfs only. No external commands are invoked.
-//!
-//! Missing `/etc/os-release` is non-fatal: identity falls back to a truthful
-//! generic Linux identity (`os_name = "linux"`, `os_version = "unknown"`)
-//! rather than failing the whole collector. Kernel-identity failures are
-//! surfaced because they indicate a deeper platform problem.
+//! Linux identity from procfs/sysfs and `/etc/os-release`; no external commands are used.
+//! Missing release metadata falls back to generic Linux identity, while kernel identity failures remain errors.
+//! See `architecture/collectors.md`.
 
 use crate::model::HostIdentity;
 
@@ -67,10 +61,7 @@ fn clip_identifier(input: &str) -> String {
     }
 }
 
-/// Parse the standard `/etc/os-release` sh-like syntax used by systemd and
-/// most distributions. Returns `(pretty_name_or_name, version)`.
-///
-/// Quotes and backslash escapes are stripped. Unknown keys are ignored.
+/// Parse `/etc/os-release` assignments into `(pretty_name_or_name, version)`, ignoring unknown keys.
 fn parse_os_release(content: &str) -> (String, String) {
     let mut pretty_name: Option<String> = None;
     let mut name: Option<String> = None;
@@ -86,11 +77,12 @@ fn parse_os_release(content: &str) -> (String, String) {
             continue;
         };
         let value = unquote(value.trim());
+        let value = (!value.trim().is_empty()).then_some(value);
         match key.trim() {
-            "PRETTY_NAME" => pretty_name = Some(value),
-            "NAME" => name = Some(value),
-            "VERSION" => version = Some(value),
-            "VERSION_ID" => version_id = Some(value),
+            "PRETTY_NAME" => pretty_name = value,
+            "NAME" => name = value,
+            "VERSION" => version = value,
+            "VERSION_ID" => version_id = value,
             _ => {}
         }
     }
@@ -155,4 +147,21 @@ ID=ubuntu
 VERSION_ID="24.04"
 PRETTY_NAME="Ubuntu 24.04 LTS"
 "#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_os_release;
+
+    #[test]
+    fn empty_os_release_values_use_identity_fallbacks() {
+        assert_eq!(
+            parse_os_release("PRETTY_NAME=\"\"\nNAME=Ubuntu\nVERSION=\"\"\n"),
+            ("Ubuntu".to_string(), "Ubuntu".to_string())
+        );
+        assert_eq!(
+            parse_os_release("PRETTY_NAME=\"\"\nNAME=\"  \"\nVERSION=\"\"\nVERSION_ID=\"\"\n"),
+            ("linux".to_string(), "unknown".to_string())
+        );
+    }
 }

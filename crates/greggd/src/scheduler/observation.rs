@@ -1,34 +1,5 @@
-//! Plan 163: bounded, memory-only scheduler observability.
-//!
-//! This module owns everything the HTTP server needs to answer "what is this
-//! daemon's maintenance scheduler doing?" without ever touching the execution
-//! engine:
-//!
-//! ```text
-//! execution Engine
-//!   +-- authoritative per-job scheduling state
-//!   +-- active child
-//!   +-- bounded per-job terminal history
-//!         |
-//!         +-- publish compact read-only SchedulerPublication
-//! ```
-//!
-//! Three properties matter more than anything else here:
-//!
-//! 1. **Memory-only.** Nothing in this module performs filesystem I/O. A
-//!    daemon restart clears history and starts a new
-//!    [`SchedulerEpochV2`]; there is no replay.
-//! 2. **Bounded by construction.** Every buffer has a frozen capacity from
-//!    `gregg-protocol` (see Plan 162). No child can make memory grow with the
-//!    number of bytes it writes.
-//! 3. **Never blocks execution.** Output is drained concurrently with the
-//!    child, and publication is a cheap `Arc` swap. The HTTP handlers only
-//!    ever read an already-serialized [`Bytes`] body.
-//!
-//! Publication happens on *externally visible state changes only*: the observer
-//! compares the derived state against the last published state and skips the
-//! swap when they match, so the Plan-160 one-minute civil-clock reconciliation
-//! wake does not produce spurious publications.
+//! Bounded, memory-only scheduler summary and history publication.
+//! Output capture and publication contracts are documented in `architecture/greggd-daemon.md` and `architecture/protocol.md`.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -212,27 +183,9 @@ impl Default for OutputTail {
     }
 }
 
-/// Read at most one chunk from one child stream into a fixed-capacity tail.
+/// Read at most one chunk, folding completed reads into the borrowed tail.
 ///
-/// Returns `true` when at least one byte was folded into the tail, so a caller
-/// spending a bounded budget can tell "output is still arriving" from "this
-/// stream is finished". `done` records that the stream can produce no further
-/// bytes — EOF, a read error, or a stream that was never piped.
-///
-/// `done` lives beside the tail, not inside this future, because the future is
-/// rebuilt on every scheduler wake: a rebuilt drain must never wait for a pipe
-/// EOF it has already observed.
-///
-/// A cancelled read consumes no bytes, so losing this future at a deadline
-/// loses nothing already captured. The tail is **borrowed**, not created here:
-/// an accumulator owned by the future would be dropped with it and every byte
-/// read before the last wake would vanish — while the terminal record still
-/// reported `truncated: false`. The returned future borrows the stream rather
-/// than owning it, so nothing can outlive the scheduler or delay shutdown.
-/// Nothing is spawned.
-///
-/// The read scratch lives in the tail for the same "nothing is owned here"
-/// reason, so this future's size does not scale with `DRAIN_CHUNK`.
+/// `done` and the tail live outside this future because scheduler wakes rebuild it; cancelled reads consume nothing, so captured bytes persist. The tail-owned scratch also keeps this future small.
 pub(crate) async fn drain_step<R>(
     reader: Option<&mut R>,
     tail: &mut OutputTail,

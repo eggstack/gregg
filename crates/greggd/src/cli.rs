@@ -377,22 +377,72 @@ fn acquire_config_lock(config_path: &std::path::Path) -> ConfigLockGuard {
                         .raw_os_error()
                         .unwrap_or(libc::EIO);
                     if errno != libc::EWOULDBLOCK && errno != libc::EAGAIN {
+                        tracing::warn!(
+                            errno,
+                            "could not take the config lock; the mutation proceeds without lost-update protection"
+                        );
                         break;
                     }
                     if std::time::Instant::now() >= deadline {
+                        tracing::warn!(
+                            "the config lock stayed held for 5s; the mutation proceeds without lost-update protection"
+                        );
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 ConfigLockGuard { file: Some(file) }
             }
-            Err(_) => ConfigLockGuard { file: None },
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not open the config lock file; the mutation proceeds without lost-update protection"
+                );
+                ConfigLockGuard { file: None }
+            }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = config_path;
+        tracing::debug!("this platform has no advisory config lock; the mutation is unprotected");
         ConfigLockGuard { file: None }
+    }
+}
+
+/// Why a configured endpoint did not become absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndpointAbsence {
+    /// Nothing is serving the endpoint.
+    Absent,
+    /// Another process still holds the endpoint.
+    Occupied,
+    /// The answer could not be established at all.
+    Unproven,
+}
+
+/// Wait (bounded) until the configured endpoint is definitively absent.
+///
+/// `Occupied` and `Unproven` are distinct outcomes and neither is ever
+/// treated as "absent": the first means another process still holds the
+/// endpoint, the second means the probe could not tell.
+pub(crate) fn wait_for_endpoint_absence(
+    target: SocketAddr,
+    timeout: std::time::Duration,
+) -> EndpointAbsence {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + timeout;
+    loop {
+        match probe_greggd(target) {
+            CroncheckProbe::Absent => return EndpointAbsence::Absent,
+            CroncheckProbe::Running if Instant::now() >= deadline => {
+                return EndpointAbsence::Occupied;
+            }
+            CroncheckProbe::Ambiguous if Instant::now() >= deadline => {
+                return EndpointAbsence::Unproven;
+            }
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
     }
 }
 
@@ -586,7 +636,7 @@ fn fetch_health_bytes(target: SocketAddr) -> FetchOutcome {
 
 /// Detailed local health classification used by `greggd status`.
 ///
-/// Unlike [`CroncheckProbe`], which answers only "definitely running /
+/// Unlike `CroncheckProbe`, which answers only "definitely running /
 /// definitely absent / ambiguous", this distinguishes a valid Gregg
 /// readiness state from an unreachable endpoint and from a peer that
 /// answered but is not a valid Gregg health endpoint. It never infers

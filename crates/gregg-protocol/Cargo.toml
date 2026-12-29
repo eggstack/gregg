@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 description = "Versioned JSON wire types, metric capabilities, and identity structures shared by the gregg daemon and client."
 keywords = ["metrics", "monitoring", "system", "protocol", "serde"]

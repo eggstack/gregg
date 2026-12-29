@@ -117,7 +117,7 @@ pub struct EggpoolSummary {
 
 /// A safe, stable classification of one `EggPool` fetch attempt.
 ///
-/// Plan 164: `Serialize`/`Deserialize` let the client daemon publish the real
+/// `Serialize`/`Deserialize` let the client daemon publish the real
 /// classification to frontends instead of a pre-rendered string, so the TUI
 /// keeps choosing its own wording for a transport failure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +128,8 @@ pub enum EggpoolFetchOutcome {
     MissingApiKeyEnv { name: String },
     /// `EggPool` rejected the API key.
     Unauthorized,
+    /// The configured key is present but cannot be used as a credential.
+    InvalidApiKey,
     /// The API key lacks permission.
     Forbidden,
     /// The statistics routes are disabled or unavailable.
@@ -430,11 +432,12 @@ impl EggpoolClient {
     ) -> EggpoolFetchOutcome {
         let auth = match self.credential(endpoint) {
             Ok(auth) => auth,
-            // A present-but-unencodable secret is surfaced as an invalid
-            // summary rather than a missing-key misclassification. The
+            // A present-but-unencodable secret is a local credential fault,
+            // not a missing key and not a malformed server response. It is
+            // reported the same way the health plane reports it, and the
             // secret is dropped here and never retained in the outcome.
             Err(CredentialError::Missing(name)) => return missing_key(&name),
-            Err(CredentialError::Unusable) => return EggpoolFetchOutcome::InvalidSummary,
+            Err(CredentialError::Unusable) => return EggpoolFetchOutcome::InvalidApiKey,
         };
 
         let Ok(url) = summary_url(endpoint, period) else {
@@ -778,7 +781,7 @@ fn classify_health_body_error(error: &EggfetchError) -> EggpoolHealthFetchOutcom
 
 /// The single latest `EggPool` worker intent owned by the reducer.
 ///
-/// Plan 151: the pane already tracks `active`, `period`, and a refresh
+/// The pane already tracks `active`, `period`, and a refresh
 /// nonce in one place, so the worker contract is one retained latest
 /// desired state rather than a lossy command queue. Publication is
 /// synchronous and capacity-free, therefore it can never drop a
@@ -1000,45 +1003,13 @@ where
     }
 }
 
-/// Deliver one completed result, yielding to shutdown **and to newer intent**
-/// while it blocks.
+/// Deliver a completed result without losing latest-desired-state convergence
+/// while the bounded result channel is backpressured.
 ///
-/// The fetch has already finished, so a full result channel is ordinary
-/// backpressure — the worker must wait for a slot rather than buffer without
-/// bound. Awaiting `send` in the worker loop's branch body parked the whole
-/// loop, leaving cancellation, a newer desired state, and the passive refresh
-/// deadline unpolled until a slot happened to free. Selecting inside this
-/// primitive keeps that wait bounded by the same signals as every other worker
-/// branch, and keeps the completed result losslessly abandoned when the daemon
-/// is shutting down.
-///
-/// Selecting only on cancellation was not enough. While the fifth result waits
-/// for a slot the worker is *inside* this helper and no longer polling
-/// `control_rx.changed()`, so a newly published desired state — deactivation, a
-/// period change, a refresh generation — stayed unapplied until the daemon
-/// drained a result slot. That is the Plan-151 contract that the worker converges
-/// onto the *newest* state rather than replaying stale work, and full backpressure
-/// is exactly when it matters most: leaving the `EggPool` pane could otherwise be
-/// delayed behind a completed fetch nobody is reading. So the newest retained
-/// desired state is inspected with `borrow_and_update()` and, when it supersedes
-/// this result, the result is abandoned and that state is handed back to the
-/// worker loop to converge on.
-///
-/// A notification carrying an *equivalent* state is consumed and the wait
-/// continues: the completed result is still authoritative for it, and dropping
-/// it would turn a redundant publication into a lost result.
-///
-/// The reservation is taken with `reserve()` rather than by sending directly so
-/// a lost race returns the value instead of consuming it — the loop needs the
-/// same result to retry with.
-///
-/// `biased` ordering makes shutdown win a race against a slot that frees at the
-/// same instant: once this worker is ending, no pane can be waiting for the
-/// result. The newest intent is authoritative for the same reason — an obsolete
-/// completed result need not be delivered ahead of intent already known to be
-/// newer.
-///
-/// Same shape the cron worker uses for its own observation hand-off.
+/// The select order is cancel → control change → reservation. A superseding
+/// state abandons the result and returns that state to the worker; an equivalent
+/// publication is consumed while the wait continues. `reserve()` retains the
+/// result if the reservation race is lost. See `architecture/gregg-client.md`.
 async fn deliver_result_or_interrupt(
     sender: &tokio::sync::mpsc::Sender<EggpoolResult>,
     cancel: &tokio_util::sync::CancellationToken,
@@ -1112,7 +1083,7 @@ type RequestTask = tokio::task::JoinHandle<(
     EggpoolHealthFetchOutcome,
 )>;
 
-/// Plan 151: worker-side convergence onto the latest desired state.
+/// Worker-side convergence onto the latest desired state.
 ///
 /// Desired states the worker never observed individually are coalesced:
 /// only the newest state is authoritative.
@@ -1347,9 +1318,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn header_with_control_chars_is_invalid_summary_not_missing_key() {
-        // A present-but-unencodable secret must surface as InvalidSummary
-        // rather than being misreported as a missing API key.
+    async fn header_with_control_chars_is_an_invalid_api_key_not_a_missing_key() {
+        // A present-but-unencodable secret must surface as InvalidApiKey,
+        // the same outcome the health plane reports, rather than being
+        // misreported as a missing API key or as a malformed response body.
         let client = EggpoolClient::with_env_lookup(
             Duration::from_secs(2),
             Arc::new(|_| Some(OsString::from("bad\nvalue"))),
@@ -1357,7 +1329,7 @@ mod tests {
         let result = client
             .fetch(&endpoint(1, Some("KEY")), EggpoolPeriod::Hour)
             .await;
-        assert_eq!(result, EggpoolFetchOutcome::InvalidSummary);
+        assert_eq!(result, EggpoolFetchOutcome::InvalidApiKey);
     }
 
     #[tokio::test]
@@ -1541,30 +1513,12 @@ mod tests {
             .map(|at| at + 4)
     }
 
-    /// A valid schema-version-1 status payload in `EggPool`'s own serialized
-    /// shape.
-    ///
-    /// Upstream provenance for every passing status fixture in this module:
-    ///
-    /// ```text
-    /// repo:          eggstack/eggpool
-    /// commit:        43c987ea458bd563d5108fd8051ad31185704bb0
-    /// type:          rust/src/operations/status.rs::ProxyStatusSnapshot
-    /// nested types:  ProxyHealthSummary / ProviderHealthSummary / RuntimeHealthSummary
-    /// serialization: serde JSON
-    /// ```
-    ///
-    /// Field names and placement follow that type: account counts are nested
-    /// under `proxy`, and provider rows carry `provider_id` /
-    /// `last_observation`. The payload also carries the canonical fields Gregg
-    /// does not display (`observed_at`, `runtime`, `proxy.ready`,
-    /// `proxy.version`, `proxy.base_url`, provider account/probe details, and
-    /// the provider reason code), which must decode as ignored. This is a
-    /// structurally canonical synthetic fixture, not a byte-for-byte capture
-    /// from a live `EggPool` response.
-    /// A payload that does not match this shape is not a passing schema, so
-    /// this constructor is the single source of the status matrix instead of
-    /// a locally invented variant.
+    /// Canonical synthetic schema-v1 status fixture, based on
+    /// `eggstack/eggpool` commit `43c987ea458bd563d5108fd8051ad31185704bb0`,
+    /// `rust/src/operations/status.rs::ProxyStatusSnapshot` and its nested
+    /// health summaries. It preserves canonical field placement—including
+    /// ignored fields—and is not a byte-for-byte live response; keeping one
+    /// shape makes the status matrix match the upstream schema.
     fn canonical_status_body(proxy: &str, provider: &str, observation: &str) -> String {
         format!(
             "{{\"schema_version\":1,\"observed_at\":\"2026-10-02T12:00:00Z\",\"runtime\":{{\"generation\":17,\"digest_prefix\":\"0123456789ab\",\"reload\":\"idle\",\"tasks\":\"4/4\",\"db\":\"ok\",\"retiring\":0}},\"proxy\":{{\"status\":\"{proxy}\",\"available\":true,\"ready\":true,\"version\":\"0.9.1\",\"base_url\":\"http://127.0.0.1:11300\",\"uptime_seconds\":42.5,\"model_count\":3,\"routable_accounts\":5,\"enabled_accounts\":6}},\"providers\":[{{\"provider_id\":\"openai\",\"status\":\"{provider}\",\"last_observation\":\"{observation}\",\"enabled_accounts\":2,\"total_accounts\":2,\"routable_accounts\":1,\"backoff_accounts\":1,\"unavailable_accounts\":1,\"model_count\":3,\"last_probe_age_seconds\":2,\"last_probe_latency_ms\":31,\"last_probe_status_code\":200,\"reason_code\":\"slow\"}}]}}"
@@ -2072,15 +2026,14 @@ mod tests {
 
     /// A full result channel must not delay **deactivation**.
     ///
-    /// This is the defect Plan 176 left open: cancellation was already first in
-    /// the select, but the control watch was not polled at all while delivery
-    /// was blocked. So closing the `EggPool` pane could leave the worker still
-    /// trying to hand over a completed result — deactivation stuck behind
-    /// receiver capacity.
+    /// Cancellation was already first in the select, but the control watch was
+    /// not polled at all while delivery was blocked. So closing the `EggPool`
+    /// pane could leave the worker still trying to hand over a completed
+    /// result — deactivation stuck behind receiver capacity.
     ///
     /// The full-channel precondition is built by filling the real bounded
-    /// channel, as Plan 176 established: a closed port or OS connection timing
-    /// proves nothing about the hand-off.
+    /// channel: a closed port or OS connection timing proves nothing about the
+    /// hand-off.
     #[tokio::test]
     async fn a_full_result_channel_never_delays_deactivation() {
         let (result_tx, result_rx) = mpsc::channel(RESULT_CHANNEL_CAPACITY);

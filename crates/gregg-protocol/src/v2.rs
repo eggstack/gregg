@@ -1,14 +1,6 @@
-//! Schema-version-2 wire types.
-//!
-//! Version 2 extends the version-1 snapshot with explicit capability flags
-//! for load average, swap, and memory commit. This allows the protocol to
-//! truthfully represent Linux, macOS, and Windows metric differences without
-//! fabricating unsupported values. Optional live-metrics fields are carried
-//! by the flat status payload so old v2 snapshots remain valid.
-//!
-//! V2 snapshots are served from the daemon on a separate endpoint
-//! (`/v2/status`). V1 endpoints remain unchanged. Clients prefer v2 but
-//! fall back to v1 when the daemon does not support v2 (404 response).
+//! Schema-version-2 wire types, including additive live telemetry and capability-aware optional metrics.
+//! A supported metric may be temporarily absent while warming; unsupported metrics remain `None`.
+//! See `architecture/protocol.md` and `architecture/gregg-protocol.md` for compatibility rules.
 
 use serde::{Deserialize, Serialize};
 
@@ -67,11 +59,7 @@ pub const MAX_CPU_FREQUENCY_HZ: u64 = 1 << 34;
 /// bounded allocation.
 const MAX_DESERIALIZE_ENTRIES: usize = 64;
 
-/// Deserialize a `Vec<T>` with a streaming length cap.
-///
-/// The visitor errors as soon as more than [`MAX_DESERIALIZE_ENTRIES`]
-/// elements arrive, so the allocation stays bounded even for hostile input.
-/// Serialization is unchanged.
+/// Deserialize a vector while rejecting more than [`MAX_DESERIALIZE_ENTRIES`] elements before allocation grows further.
 fn deserialize_capped_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -109,10 +97,7 @@ where
     deserializer.deserialize_seq(CappedVecVisitor(std::marker::PhantomData))
 }
 
-/// Deserialize an `Option<Vec<T>>` with the same streaming length cap.
-///
-/// Missing fields are handled by `#[serde(default)]`; explicit `null`
-/// maps to `None` here.
+/// Deserialize an optional vector with the same streaming length cap; explicit `null` maps to `None`.
 fn deserialize_capped_opt_vec<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -450,7 +435,7 @@ pub struct HealthResponseV2 {
 /// Deserialization checks envelope invariants (schema version, snapshot
 /// presence per readiness state) but deliberately does **not** validate the
 /// embedded snapshot. Callers must invoke
-/// [`StatusSnapshotV2::validate`](crate::StatusSnapshotV2::validate) on the
+/// `StatusSnapshotV2::validate` on the
 /// received snapshot themselves.
 impl<'de> Deserialize<'de> for HealthResponseV2 {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -628,6 +613,10 @@ impl HealthResponseV2 {
     /// [`Self::try_failed`] to reject invalid messages instead.
     #[must_use]
     pub fn failed(category: crate::HealthCategory, message: impl Into<String>) -> Self {
+        debug_assert!(
+            category != crate::HealthCategory::Warming,
+            "failed health responses require a terminal category"
+        );
         let message: String = message.into();
         let sanitized = crate::health::sanitize_health_message(&message);
         debug_assert!(
@@ -647,12 +636,15 @@ impl HealthResponseV2 {
     ///
     /// # Errors
     ///
-    /// Returns the wire violation reason when the message exceeds
-    /// [`crate::MAX_HEALTH_MESSAGE_BYTES`] bytes or contains NUL.
+    /// Returns the wire violation reason when the category is `Warming`, the
+    /// message exceeds [`crate::MAX_HEALTH_MESSAGE_BYTES`] bytes, or contains NUL.
     pub fn try_failed(
         category: crate::HealthCategory,
         message: impl Into<String>,
     ) -> Result<Self, &'static str> {
+        if category == crate::HealthCategory::Warming {
+            return Err("failed health responses require a terminal category");
+        }
         let message = message.into();
         if let Some(reason) = crate::health::message_violation(&message) {
             return Err(reason);
@@ -848,6 +840,19 @@ mod tests {
         assert_eq!(health, parsed);
         assert_eq!(parsed.state, ReadinessState::Warming);
         assert!(parsed.snapshot.is_none());
+    }
+
+    #[test]
+    fn v2_failed_constructor_rejects_warming_category() {
+        assert!(HealthResponseV2::try_failed(HealthCategory::Warming, "still warming").is_err());
+        // The panicking constructor only asserts in debug builds; in release it
+        // publishes the invalid pair as-is, so the panic is not part of the
+        // contract there and the test must not demand one.
+        #[cfg(debug_assertions)]
+        assert!(std::panic::catch_unwind(|| {
+            HealthResponseV2::failed(HealthCategory::Warming, "still warming")
+        })
+        .is_err());
     }
 
     #[test]

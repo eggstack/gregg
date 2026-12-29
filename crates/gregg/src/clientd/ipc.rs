@@ -1,23 +1,6 @@
-//! Plan 164: the local IPC transport.
-//!
-//! A Unix domain socket on Unix and a named pipe on Windows, both speaking the
-//! length-prefixed JSON frames in [`crate::clientd::protocol`]. This module owns
-//! the socket mechanics and the handshake; it has no knowledge of polling, cron,
-//! or rendering.
-//!
-//! # Permissions
-//!
-//! The listener creates the socket with owner-only permissions on Unix and does
-//! nothing special on Windows beyond the default named-pipe ACL, which already
-//! restricts access to the creating user. The channel is same-user by
-//! construction and is not a privilege boundary against other accounts.
-//!
-//! # Connection hygiene
-//!
-//! A client disconnect is detected on the next write and drops that connection
-//! without affecting any other. A daemon shutdown closes every connection
-//! cleanly. Neither a stalled nor a vanished client can keep the daemon's poll
-//! loop from making progress: the poll loop never awaits a socket.
+//! Unix-socket and Windows named-pipe transport for the versioned local IPC
+//! protocol. Unix endpoints are owner-only; each connection is isolated from
+//! the polling loop. See `architecture/gregg-client.md` for platform rules.
 
 use std::io::{self, Write as _};
 // Only the Unix arm of `Stream` reads through the `Read` trait; the Windows arm
@@ -300,7 +283,7 @@ impl Connection {
     /// # Errors
     ///
     /// Returns a [`TransportError`] when the peer has pipelined more than
-    /// [`MAX_BUFFERED_BYTES`] without the serve loop draining it. That peer is
+    /// `MAX_BUFFERED_BYTES` without the serve loop draining it. That peer is
     /// not reading what it sends, and the alternative is unbounded memory for
     /// the daemon's lifetime.
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
@@ -1134,31 +1117,11 @@ mod imp {
         (ok != 0).then_some(duplicate)
     }
 
-    /// Wait for a client on this instance without stalling the runtime.
-    ///
-    /// `ConnectNamedPipe` on a synchronous handle blocks until a client
-    /// connects, and the client daemon runs on a current-thread runtime where
-    /// that would freeze polling, cron, and every other frontend at once. The
-    /// blocking call therefore runs on the blocking pool, the one place it
-    /// cannot take the runtime down with it. The instance is *moved* into the
-    /// closure, so the handle keeps a single owner for the whole wait and is
-    /// closed if the wait is ever abandoned.
-    ///
-    /// The wait is still cancellable, which is what `JoinHandle::abort` is not:
-    /// the closure publishes the thread it parks on into `gate`, so an
-    /// [`AcceptStop`] can cancel the pending `ConnectNamedPipe` and let the
-    /// blocking job — and the runtime — finish. Aborting this task instead would
-    /// drop the future while the thread kept waiting for a client that is never
-    /// coming, and the runtime would then block forever on shutdown.
-    ///
-    /// `ERROR_PIPE_CONNECTED` (535) means a client won the race between
-    /// instance creation and this call. That is a success, not a failure.
-    /// `ERROR_OPERATION_ABORTED` (995) is how a cancelled wait reports itself,
-    /// and is reported as a disconnect rather than a connection: no client
-    /// attached, so handing the pipe on would give the accept loop a dead
-    /// connection to serve. The accept loop already tolerates a disconnect
-    /// without giving up, and its own cancellation check ends it on the next
-    /// pass.
+    /// Run synchronous `ConnectNamedPipe` off the current-thread runtime and
+    /// make the wait cancellable through [`AcceptStop`]. The pipe instance has
+    /// one owner in the blocking closure; aborting only this async task would
+    /// leave the blocking thread waiting and could stall runtime shutdown.
+    /// A pre-connected pipe is success; an aborted wait is a disconnect.
     #[allow(unsafe_code)] // windows-sys ConnectNamedPipe on the owned handle.
     async fn connect_instance(
         stream: Stream,
@@ -1790,7 +1753,7 @@ mod tests {
 // client side, and the `PeekNamedPipe`/`ReadFile` pair that stands in for a
 // non-blocking read. A test that cannot fail is worthless, so each one asserts
 // an observable outcome rather than merely that the calls returned. The last
-// two are Plan 171's: on Unix there is no parked accept to interrupt, so the
+// two are platform-specific: on Unix there is no parked accept to interrupt, so the
 // `AcceptStop` no-op there is correct and only this platform can prove the
 // mechanism that makes `gregg daemon run` exit on Windows.
 #[cfg(all(test, windows))]
@@ -1979,10 +1942,10 @@ mod windows_tests {
 
     /// A stop request ends a wait that no client will ever satisfy.
     ///
-    /// This is the mechanism Plan 171 is built on, asserted directly and with no
-    /// client in sight. If `CancelSynchronousIo` stopped reaching the parked
-    /// `ConnectNamedPipe`, this accept would never return and the bounded wait
-    /// below would say so.
+    /// This is the mechanism the parked accept relies on, asserted directly and
+    /// with no client in sight. If `CancelSynchronousIo` stopped reaching the
+    /// parked `ConnectNamedPipe`, this accept would never return and the bounded
+    /// wait below would say so.
     #[tokio::test]
     async fn a_stop_request_ends_a_parked_accept_wait() {
         let candidates = pipe_candidates("stop");

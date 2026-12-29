@@ -1,14 +1,5 @@
-//! Test helper for cross-process lock contention tests.
-//!
-//! Usage: `lock_helper <lock-file> <signal-file>`
-//!
-//! 1. Opens the lock file at `<lock-file>` and acquires an exclusive OS-level lock.
-//! 2. Creates `<signal-file>` to signal readiness to the parent process.
-//! 3. Waits for stdin to close (parent sends EOF or kills the process).
-//! 4. Releases the lock by closing the file handle.
-//!
-//! This helper is used by `#[cfg(windows)]` and `#[cfg(unix)]` tests in
-//! `src/config/lock.rs` to prove cross-process lock contention behavior.
+//! Test-only helper that holds the OS lock at `<lock-file>` until stdin closes,
+//! signalling readiness through `<signal-file>` for `config/lock.rs` tests.
 
 #![allow(unsafe_code)] // Required for libc::flock and windows-sys LockFileEx/UnlockFileEx.
 

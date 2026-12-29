@@ -1,13 +1,6 @@
-//! Installer-rerun lifecycle coverage for the Unix bootstrap installer
-//! (Plan 112).
-//!
-//! Drives the real `packaging/install.sh` with fake `curl`/`cargo`
-//! commands in an isolated `HOME`, proving same-scope rerun semantics
-//! without network access: first install, same-version rerun,
-//! older-version replacement, pinned-tag honor, foreign-destination
-//! protection, and staging-only Cargo fallback.
-//!
-//! Unix-only: the harness needs `bash`, `mktemp`, and `sha256sum`/`shasum`.
+//! Unix rerun tests for the real bootstrap installer with fake `curl`/`cargo`.
+//! Covers replacement, foreign destinations, pinned versions, and Cargo staging.
+//! See `architecture/scripts-and-packaging.md`.
 
 #![cfg(unix)]
 

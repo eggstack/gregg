@@ -418,12 +418,7 @@ fn native_disk_write_traffic_advances_write_counters() {
     );
 }
 
-/// Native counter-activity proof: loopback ping must advance `lo` counters.
-///
-/// The native loopback smoke proves that the mapped ifmib byte-counter
-/// fields are live and advance under known loopback traffic. RX/TX semantic
-/// ordering is grounded in the field-for-field FreeBSD `struct if_data` ABI
-/// mapping, not inferred from symmetric loopback traffic.
+/// Native loopback traffic must advance `lo` counters; RX/TX ordering follows FreeBSD's `if_data` ABI.
 #[cfg(target_os = "freebsd")]
 #[test]
 fn native_loopback_traffic_advances_lo_counters() {

@@ -1,33 +1,6 @@
-//! Plan 165: user-scoped startup for the Gregg client daemon.
-//!
-//! The client daemon belongs to the user whose config it reads, so its startup
-//! registration must too. This module never writes system manager state, never
-//! calls `sudo`, never creates a service account, and never guesses which human
-//! owns a config.
-//!
-//! # Why not reuse `greggd`'s startup machinery
-//!
-//! `greggd` is a system service. It writes `/etc/systemd/system`,
-//! `/Library/LaunchDaemons`, and a Windows SCM registration, and it needs root
-//! for all three. Copying any of that for the client would produce a *root-owned
-//! client daemon* reading a *user's* config — a privilege inversion, and a
-//! socket in a root-owned directory that the user's TUI could not open. The
-//! ownership rule is absolute here: everything lives under the user's own home.
-//!
-//! # Structure
-//!
-//! Rendering and parsing are pure functions of the target, so ownership
-//! detection is testable on any host and cannot drift from what is written. The
-//! OS calls that actually install are thin wrappers over those, and each one
-//! refuses to touch a manager it cannot parse back.
-//!
-//! # The per-config label
-//!
-//! Every artifact name embeds the config identity digest, so an explicit
-//! `--config` registration cannot collide with the default one, and two configs
-//! never share a manager entry. There is no global registry of active configs:
-//! the artifacts themselves are the only enumeration, and they are only
-//! enumerated inside Gregg's own naming namespace.
+//! User-scoped startup registration for per-config client daemons. Artifacts
+//! encode config identity and are mutated only when ownership can be parsed.
+//! Rules and supported managers are in `architecture/gregg-client.md`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -954,29 +927,41 @@ fn crontab_reports_absence(diagnostics: &str) -> bool {
 }
 
 fn write_crontab(contents: &str) -> Result<(), StartupError> {
-    use std::io::Write as _;
-    let mut child = std::process::Command::new("crontab")
-        .arg("-")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|_| StartupError::MissingManager("crontab"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(contents.as_bytes());
-    }
-    let status = child.wait().map_err(|source| StartupError::Io {
-        path: PathBuf::from("(user crontab)"),
-        source,
-    })?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(StartupError::Manager {
+    use crate::startup_support::{run_with_stdin, ManagerCallError};
+    let result =
+        run_with_stdin("crontab", &["-"], contents.as_bytes()).map_err(|error| match error {
+            ManagerCallError::Unavailable => StartupError::MissingManager("crontab"),
+            ManagerCallError::TimedOut => StartupError::Manager {
+                command: "crontab -".to_owned(),
+                message: "the crontab manager did not finish within the bound".to_owned(),
+            },
+        })?;
+    crontab_write_outcome(&result)
+}
+
+/// Whether a finished `crontab -` call installed the table.
+///
+/// Pure, so the two ways the call can fail are testable without a crontab:
+/// the manager refused the table, or it exited without ever reading the body.
+/// The exit status alone cannot tell the second apart from a successful
+/// install, and reporting success there would claim a table that was never
+/// written.
+fn crontab_write_outcome(
+    result: &crate::startup_support::ManagerWriteOutput,
+) -> Result<(), StartupError> {
+    if !result.output.succeeded() {
+        return Err(StartupError::Manager {
             command: "crontab -".to_owned(),
-            message: status.to_string(),
-        })
+            message: result.output.combined.trim().to_owned(),
+        });
     }
+    if !result.body_delivered {
+        return Err(StartupError::Manager {
+            command: "crontab -".to_owned(),
+            message: "the crontab body was not delivered in full".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Replace or append this config's managed cron block, leaving everything else
@@ -1241,6 +1226,48 @@ mod tests {
     use crate::clientd::startup::{
         ArtifactOwnership, StartupMethod, StartupTarget, UninstallAction,
     };
+
+    /// A `crontab -` call that never delivered its body installed nothing.
+    ///
+    /// The old path discarded the write error, so a manager that exited
+    /// successfully without reading the table reported a successful install.
+    #[test]
+    fn a_crontab_body_that_never_landed_is_an_error_not_a_success() {
+        use crate::startup_support::{ManagerOutput, ManagerWriteOutput};
+        let ok = ManagerOutput {
+            combined: String::new(),
+            code: Some(0),
+            lossless: true,
+        };
+
+        let undelivered = ManagerWriteOutput {
+            output: ok.clone(),
+            body_delivered: false,
+        };
+        assert!(
+            crontab_write_outcome(&undelivered).is_err(),
+            "a body that never reached the manager is not an installed table"
+        );
+
+        let delivered = ManagerWriteOutput {
+            output: ok.clone(),
+            body_delivered: true,
+        };
+        assert!(crontab_write_outcome(&delivered).is_ok());
+
+        let refused = ManagerWriteOutput {
+            output: ManagerOutput {
+                combined: "no crontab for user".to_owned(),
+                code: Some(1),
+                lossless: true,
+            },
+            body_delivered: true,
+        };
+        assert!(
+            crontab_write_outcome(&refused).is_err(),
+            "a refused table is an error"
+        );
+    }
 
     fn target(identity: &str) -> StartupTarget {
         StartupTarget::new(

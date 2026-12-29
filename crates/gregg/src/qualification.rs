@@ -1,17 +1,6 @@
-//! Resource qualification for scheduler observability and the client daemon.
-//!
-//! Each bound is derived from implementation constants and asserted, so a
-//! future change fails a test instead of silently invalidating the qualification.
-//!
-//! # Why derived, not measured
-//!
-//! RSS is the wrong thing to assert on: it depends on the allocator, on what
-//! else the process has done, and on the platform, so a test asserting a byte
-//! count of RSS would be asserting the allocator. What can be bounded exactly
-//! is the *allocation the design permits*, which is a property of the code and
-//! is therefore worth locking. The figures are the upper bounds the design
-//! guarantees; actual RSS may temporarily exceed them while the allocator
-//! reuses pages after eviction, so RSS is an optional observation, not a bound.
+//! Derived resource bounds for scheduler observability and the client daemon.
+//! Tests tie the qualification to implementation constants, not allocator RSS.
+//! Related cache and payload limits are documented in `architecture/gregg-client.md`.
 
 use gregg_protocol::{
     DEFAULT_SCHEDULER_HISTORY_LIMIT, MAX_SCHEDULER_HISTORY_BODY_BYTES, MAX_SCHEDULER_HISTORY_LIMIT,

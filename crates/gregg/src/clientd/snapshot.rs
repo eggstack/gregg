@@ -1,25 +1,6 @@
-//! Plan 164: the serializable mirror of client state handed to frontends.
-//!
-//! The daemon owns fleet data. A frontend needs a *complete, self-contained*
-//! copy it can render from, so this module defines wire-shaped mirrors of the
-//! reducer's types. They are deliberately not the reducer's own types: those
-//! hold `std::time::Instant` values, which mean nothing across a process
-//! boundary.
-//!
-//! # How time is carried
-//!
-//! Every timestamp here is Unix epoch **milliseconds**, taken from the daemon's
-//! wall clock, and the frontend converts to a relative age against its own
-//! clock on the same machine. This preserves the existing "updated 2s ago"
-//! semantics exactly. A monotonic `Instant` cannot be transported at all: its
-//! epoch is process-local, so a deserialized one would either panic or be
-//! silently meaningless.
-//!
-//! # Truthfulness
-//!
-//! Absent facts stay absent. An optional snapshot is `null`, not a
-//! zero-filled record, so "never polled" and "polled and all zeros" remain
-//! distinguishable — the same rule the metrics path already follows.
+//! Serializable, self-contained DTOs sent from the daemon to frontends.
+//! Timestamps cross as Unix milliseconds and absent observations stay absent.
+//! See `architecture/gregg-client.md` for snapshot and reducer contracts.
 
 use serde::{Deserialize, Serialize};
 
@@ -458,7 +439,7 @@ mod tests {
 
     #[test]
     fn presentation_state_starts_unhighlighted() {
-        // Plan 087: the transient highlight must never be on at startup.
+        // The transient highlight must never be on at startup.
         assert!(!PresentationState::default().selection_highlight_active);
         assert_eq!(PresentationState::default().active_pane, Pane::Systems);
     }

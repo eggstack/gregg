@@ -53,6 +53,119 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **The client daemon could stop accepting frontends while it kept running**
+  (`gregg`, `crates/gregg/src/clientd/daemon.rs`): the accept loop returned on
+  *any* accept error, so a transient one — descriptor exhaustion
+  (`EMFILE`/`ENFILE`) above all — retired the loop for the rest of the
+  daemon's life. The daemon stayed alive and kept polling, which is
+  indistinguishable from a healthy daemon nobody has connected to, while
+  every frontend saw an endpoint that was present and unreachable.
+  Transient failures are now retried with a bounded, cancellable delay, and a
+  permanent one ends the daemon with a reported reason instead of a silent
+  one.
+
+- **A dead cron worker froze the cron pane for good** (`gregg`,
+  `crates/gregg/src/clientd/daemon.rs`): the engine's cron arm matched
+  `Some(observation) = cron_rx.recv()`, and a closed channel never matches
+  that pattern, so the branch was disabled and the cron state stopped
+  advancing with nothing in the published document saying so. The arm reads
+  the channel as an `Option` now, and a dead cron worker stops the daemon the
+  way a dead poller always has.
+
+- **A protocol version disagreement was reported as a generic protocol error**
+  (`gregg`, `crates/gregg/src/clientd/daemon.rs`): the daemon's only way to
+  tell a frontend *why* it was disconnecting failed at runtime and the
+  failure was discarded, so the documented rotation was unreachable. An
+  *older* owned daemon could not be replaced, and a *newer* one was not
+  distinguished from a foreign peer. The daemon now answers a mismatched
+  handshake with the version-mismatch frame, carrying both versions and the
+  daemon's identity.
+
+- **`gregg uninstall` stopped the client daemon before handing off to Cargo**
+  (`gregg`, `crates/gregg/src/uninstall.rs`): on the platform that cannot
+  remove a Cargo-owned executable itself, the daemon was stopped and the
+  startup entry removed *before* the handoff to `cargo uninstall` was
+  reported, so a handoff the operator never ran left the machine without a
+  daemon and without a way to finish the uninstall. The handoff now comes
+  first, and the decision is compiled and tested on every platform rather
+  than only on the one that takes that branch.
+
+- **A startup manager that never read its input could hang an operator
+  command forever** (`greggd`, `crates/greggd/src/startup/process.rs`): the
+  bounded executor wrote the whole stdin payload on the calling thread,
+  before arming the deadline and before starting the pipe readers, so a
+  child that never read stdin blocked the command indefinitely. The deadline
+  is armed before the child starts, the pipes are drained while it runs, and
+  the body is written on its own thread with a bounded settle.
+
+- **A committed config write could be reported as a failure** (`greggd`,
+  `crates/greggd/src/config.rs`): the final file mode was applied *after* the
+  rename and a post-rename directory-sync failure was returned as an error,
+  so a write that had already been committed was reported as failed. The
+  mode is now applied to the temporary file before the rename, and a
+  post-commit sync failure is a warning rather than an error.
+
+- **The Windows service instructions named a stale version** (`greggd`,
+  `crates/greggd/src/startup/install.rs`): the printed `New-Service` command
+  pinned `-Version 1.0.11` while the daemon was 1.0.15, so following the
+  instruction installed something other than the running binary. The command
+  is now generated from the running executable's own version.
+
+- **`$EDITOR` was passed to the shell as a single argument** (`gregg`,
+  `crates/gregg/src/cli.rs`): the whole `$VISUAL`/`$EDITOR` string became
+  argv[0], so an editor configured with arguments — `code -w`,
+  `emacsclient -c` — never ran. The editor command is now split into a
+  program and its arguments without a shell, and the configuration file is
+  appended last.
+
+- **The terminal could be left in raw mode when startup failed** (`gregg`,
+  `crates/gregg/src/terminal.rs`): a failure between enabling raw mode and
+  creating the ratatui terminal left the operator's terminal unusable with
+  no way back. The restore is now guarded so it runs on every exit path.
+
+- **A crontab table was written without a bound** (`gregg`,
+  `crates/gregg/src/clientd/startup.rs`): the client wrote the table by
+  spawning `crontab -` directly, discarded the write error, and waited
+  without a bound, so a manager that never read its input could hang the
+  command and a table that was never installed could be reported as
+  installed. The write now goes through the client's single bounded manager
+  allowlist, and a body that did not land in full is an error.
+
+- **The EggPool pane reported an unusable key as a malformed response**
+  (`gregg`, `crates/gregg/src/eggpool.rs`): a present-but-unencodable API
+  key was reported as "invalid summary response" on the statistics plane
+  while the health plane said "invalid api key" — the same key, two
+  different stories, one of them blaming the server for a local credential
+  fault. Both planes now say "invalid api key".
+
+- **The EggPool footer's age always read "for 0ms"** (`gregg`,
+  `crates/gregg/src/ui/eggpool.rs`): the elapsed calculation had its
+  operands reversed, so the footer claimed a fresh refresh no matter how old
+  the data was.
+
+- **Windows CPU frequency was reported a thousand times too small**
+  (`gregg-host`, `crates/gregg-host/src/windows/source.rs`): the reported
+  megahertz value was multiplied by 1,000 instead of 1,000,000, so a 3 GHz
+  core was published as 3 MHz. The commit page size was likewise fabricated
+  as one byte when the native value was unusable, which let a commit charge
+  be validated against a page size that never existed.
+
+- **An empty `/etc/os-release` value was treated as present**
+  (`gregg-host`, `crates/gregg-host/src/linux/identity.rs`): a
+  `PRETTY_NAME=""` entry was published as the system's name instead of
+  falling back to the identity fields.
+
+- **A failed health response could claim to be warming** (`gregg-protocol`,
+  `crates/gregg-protocol/src/health.rs` and `v2.rs`): the `Failed`
+  constructors accepted the `Warming` category, which is not a legal wire
+  pair. The checked constructors now reject it, and the panicking ones
+  assert it in debug builds.
+
+- **A drain timeout was reported as a kill timeout** (`gregg-update`,
+  `crates/gregg-update/src/exec.rs`): a candidate whose output did not close
+  within the post-exit settle bound was reported with the diagnostic for a
+  process that had to be killed, which is a different failure with a
+  different remedy.
 - **The CI Clippy gate was red on `main`** (`crates/gregg/src/startup_support.rs`):
   `assert!(bytes.is_empty())` tripped `clippy::assert_is_empty` under the current
   stable toolchain (1.99.0), so `cargo clippy --workspace --all-targets
@@ -998,6 +1111,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   documents. Publications are now stored unconditionally.
 
 ### Changed
+
+- **The `gregg` client library gained two error variants.** `DaemonError` now
+  carries `CronWorkerStopped` and `AcceptStopped`, so a client daemon whose
+  cron worker or accept loop dies reports which of the two it was instead of
+  a generic protocol failure. Both are fatal: the daemon exits rather than
+  serving documents that can no longer change.
 
 - **Windows-only Rust is now linted in CI (Plan 169):** the Windows job installs
   the `clippy` component and runs the same full-workspace

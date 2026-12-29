@@ -12,17 +12,17 @@ use gregg::state;
 use gregg::terminal;
 use gregg::ui;
 
-/// Plan 087: how long the visual selection highlight remains active
+/// How long the visual selection highlight remains active
 /// after the most recent selection-changing Systems action.
 pub(crate) const SELECTION_HIGHLIGHT_DURATION: Duration = Duration::from_secs(10);
 
-/// Plan 087: a far-future sleep deadline used to keep the highlight
+/// A far-future sleep deadline used to keep the highlight
 /// timer dormant when no selection highlight is active. The value is
 /// chosen to be large enough that no realistic test or operator
 /// session ever crosses it.
 const HIGHLIGHT_DORMANT_DEADLINE: Duration = Duration::from_secs(60 * 60 * 24 * 365);
 
-/// Plan 087: does this action activate or reset the Systems selection
+/// Does this action activate or reset the Systems selection
 /// highlight when the operator is currently on the Systems pane? Used
 /// by the event loop to decide when to reset the highlight deadline.
 fn selection_changing_systems_action(action: action::Action, pane: state::Pane) -> bool {
@@ -93,7 +93,7 @@ fn main() {
 
 /// Attach to the client daemon and run the TUI against it.
 ///
-/// Plan 164: the TUI reads no configuration file and opens no network
+/// The TUI reads no configuration file and opens no network
 /// connection. Everything it renders arrives as a complete document from the
 /// per-config client daemon, and everything it controls — the reload boundary
 /// and the `EggPool` pane's activation and window — is a request across the
@@ -104,7 +104,7 @@ fn main() {
 async fn run_tui(store: &gregg::config::ConfigStore) -> Result<(), Box<dyn std::error::Error>> {
     use tokio_util::sync::CancellationToken;
 
-    // Plan 165: bare `gregg` ensures the daemon exists. The handshake is the
+    // Bare `gregg` ensures the daemon exists. The handshake is the
     // identity check, and a launch only happens when the endpoint is genuinely
     // absent, so this can never overwrite a peer it does not own or start a
     // second daemon for the same config.
@@ -168,7 +168,7 @@ async fn run_event_loop(
     cancel: &tokio_util::sync::CancellationToken,
     sink: &dyn ControlSink,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Plan 087: highlight deadline bookkeeping. The dormant sleep
+    // Highlight deadline bookkeeping. The dormant sleep
     // sits far in the future so the highlight arm never fires while
     // no selection highlight is active.
     let mut highlight_deadline: Option<tokio::time::Instant> = None;
@@ -213,7 +213,7 @@ async fn run_event_loop(
                                 &mut last_intent,
                                 &mut last_cron_intent,
                             );
-                            // Plan 087: a successful Systems selection-
+                            // A successful Systems selection-
                             // changing action always arms/reset the
                             // highlight timer; leaving Systems or
                             // clearing the highlight explicitly disarms
@@ -283,7 +283,7 @@ async fn run_event_loop(
                 highlight_sleep
                     .as_mut()
                     .reset(tokio::time::Instant::now() + HIGHLIGHT_DORMANT_DEADLINE);
-                // Plan 143: clearing an already-clear highlight is a no-op.
+                // Clearing an already-clear highlight is a no-op.
                 dirty = app_state
                     .apply_action_changed(action::Action::ClearSelectionHighlight);
             }

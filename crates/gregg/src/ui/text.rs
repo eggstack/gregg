@@ -10,7 +10,7 @@ const MIB: u64 = KIB * 1024;
 const GIB: u64 = MIB * 1024;
 const TIB: u64 = GIB * 1024;
 
-// Plan 086: structural width constants shared by the drive-table fit
+// Structural width constants shared by the drive-table fit
 // calculation and renderer. Every emitted cell must be accounted for,
 // so the fit math and the rendered text cannot disagree about the
 // fixed-width structural cells.
@@ -136,7 +136,7 @@ pub fn format_load(load: &gregg_protocol::LoadAverage) -> String {
 ///
 /// Priority (dropped as width decreases):
 /// 1. Display name or hostname
-/// 2. I/O-wait value (Plan 087: emitted only when `cpu_iowait_supported`
+/// 2. I/O-wait value (emitted only when `cpu_iowait_supported`
 ///    and a real `iowait_pct` are present; otherwise the entire
 ///    `IO <value>%` token is omitted instead of producing a placeholder)
 /// 3. Load averages, or `L —` when unsupported. An em dash, never a number:
@@ -156,7 +156,7 @@ pub fn header_line(system: &SystemState, width: u16) -> String {
 
     let name = display_name(system);
 
-    // Plan 087: only emit an `IO` token when the platform both
+    // Only emit an `IO` token when the platform both
     // supports and is actually reporting a real value. The UI never
     // infers a zero from a missing measurement.
     let io_str: Option<String> = match (snap.cpu_iowait_supported, snap.iowait_pct) {
@@ -236,7 +236,7 @@ pub(crate) struct DriveDetailRow {
     pub(crate) write_rate: String,
 }
 
-/// Width mode for the drive-detail table. Plan 085 picks one of:
+/// Width mode for the drive-detail table. One of:
 /// 1. `Full` — `name  used / total  (remaining) percent`
 /// 2. `Compact` — `name  (remaining) percent`
 /// 3. `Minimal` — `name  percent`
@@ -346,13 +346,13 @@ fn drive_row_widths(row: &DriveDetailRow) -> (usize, usize, usize, usize, usize,
 /// Compute the drive-detail table layout from every eligible drive's
 /// pre-formatted fields and the available width.
 ///
-/// Layout modes are tried in Plan 085/086's documented order:
+/// Layout modes are tried in documented order:
 /// 1. full `name  used / total  (remaining) percent`;
 /// 2. shrink the name column only while keeping numeric columns intact;
 /// 3. compact `name  (remaining) percent`;
 /// 4. minimal `name  percent`.
 ///
-/// Plan 086: every fit calculation accounts for the indent, gaps, and
+/// Every fit calculation accounts for the indent, gaps, and
 /// the ` / ` separator, and the Compact fallback considers a
 /// truncated name before falling to Minimal.
 pub(crate) fn compute_drive_table_layout(rows: &[DriveDetailRow], width: u16) -> DriveTableLayout {
@@ -1087,7 +1087,7 @@ mod tests {
 
     #[test]
     fn full_mode_natural_width_matches_rendered_width() {
-        // Plan 086: the fit calculation must include every emitted
+        // The fit calculation must include every emitted
         // structural cell (indent, gaps, separator) or the rendered
         // row will overflow the requested display width.
         let rows = vec![build_drive_detail_row(&drive(
@@ -1108,7 +1108,7 @@ mod tests {
 
     #[test]
     fn full_mode_exact_fit_boundary_classifies_correctly() {
-        // Plan 086: at the exact natural Full width the layout must
+        // At the exact natural Full width the layout must
         // classify Full, and one cell narrower must not classify Full
         // with an overflowing row.
         let rows = vec![build_drive_detail_row(&drive(
@@ -1150,7 +1150,7 @@ mod tests {
 
     #[test]
     fn compact_mode_considers_truncated_name_before_minimal() {
-        // Plan 086: a long mount name must not skip Compact just
+        // A long mount name must not skip Compact just
         // because the natural name would overflow. The remaining and
         // percent fields must remain visible.
         let rows = vec![build_drive_detail_row(&drive(
@@ -1181,7 +1181,7 @@ mod tests {
 
     #[test]
     fn minimal_mode_is_only_used_when_compact_cannot_fit() {
-        // Plan 086: Minimal is only the right answer when the fixed
+        // Minimal is only the right answer when the fixed
         // Compact fields plus a usable name still cannot fit.
         let rows = vec![build_drive_detail_row(&drive(
             "/short",
@@ -1201,7 +1201,7 @@ mod tests {
 
     #[test]
     fn compact_mode_renders_within_requested_width() {
-        // Plan 086: the fit calculation must include the indent, so a
+        // The fit calculation must include the indent, so a
         // Compact row at the requested width must not exceed it.
         let rows = vec![build_drive_detail_row(&drive(
             "/some/long/mount/path",
@@ -1222,7 +1222,7 @@ mod tests {
 
     #[test]
     fn unicode_drive_name_uses_display_cells_for_fit_decisions() {
-        // Plan 086: a wide-character name must shrink the name
+        // A wide-character name must shrink the name
         // according to terminal-cell width, not UTF-8 byte length.
         let rows = vec![build_drive_detail_row(&drive(
             "/マウント/ポイント",
@@ -1243,7 +1243,7 @@ mod tests {
 
     #[test]
     fn full_mode_renders_complete_columns_uses_aligned_positions() {
-        // Plan 086: the existing test must actually assert the
+        // The existing test must actually assert the
         // computed alignment positions agree across rows, not merely
         // that the cells are present.
         let rows = vec![

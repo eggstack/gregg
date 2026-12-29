@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 /// `/Library/Application Support/gregg/greggd.toml` and produces the
 /// packaged plist byte-for-byte.
 ///
-/// The plist is rendered from [`LAUNCHD_PLIST_TEMPLATE`] below.
+/// The plist is rendered from the template below.
 pub fn launchd_plist_content(config_path: &Path) -> String {
     LAUNCHD_PLIST_TEMPLATE.replace(
         "        <string>/Library/Application Support/gregg/greggd.toml</string>",

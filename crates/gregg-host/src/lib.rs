@@ -1,21 +1,6 @@
-//! `gregg-host`: native host telemetry acquisition.
-//!
-//! Protocol-neutral, synchronous, runtime-neutral collection for Linux,
-//! macOS, Windows, and FreeBSD with explicit warmup/reset semantics. See
-//! `README.md` for platform support and `model.rs` for the neutral types.
-//!
-//! # Design rules
-//!
-//! - Never spawns external commands. Linux uses procfs/sysfs; macOS uses
-//!   Mach/sysctl/libc/IOKit; Windows uses Win32; FreeBSD uses
-//!   sysctl/libdevstat/ifmib.
-//! - Never owns a clock. `Instant::now()` stays at the existing disk/network
-//!   collection boundary; the caller stamps wall-clock time.
-//! - All percentage normalization, counter-delta handling, and warming state
-//!   live behind the collector trait, not in the protocol crate.
-//! - Errors are typed so callers can distinguish warming baselines from hard
-//!   failures.
-//! - Unsafe is confined to documented platform FFI/source modules.
+//! `gregg-host` owns synchronous, runtime-neutral host telemetry for Linux, macOS, Windows, and FreeBSD.
+//! Collection is protocol-neutral; warming, reset, and typed-error semantics are shared across backends.
+//! Platform interfaces and collector invariants are documented in `architecture/collectors.md`.
 
 pub mod drives;
 pub mod error;

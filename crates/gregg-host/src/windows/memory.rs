@@ -1,13 +1,5 @@
-//! Windows physical memory normalization from `GlobalMemoryStatusEx`.
-//!
-//! ```text
-//! used_bytes = total_bytes - available_bytes
-//! usage_pct  = 100 * used_bytes / total_bytes
-//! ```
-//!
-//! The pagefile fields from `GlobalMemoryStatusEx` are **not** used as
-//! swap. They reflect system commit semantics and are distinct from the
-//! swap metric Gregg exposes on Unix.
+//! Normalizes physical memory from `GlobalMemoryStatusEx`; pagefile values are not Unix-style swap.
+//! See `architecture/collectors.md`.
 
 use crate::model::MemoryMetrics;
 

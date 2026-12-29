@@ -8,10 +8,10 @@ use crate::state::{entry_height, view_header_height, visible_range, AppState};
 pub struct ViewportEntry {
     pub index: usize,
     pub rect: Rect,
-    /// Plan 087: logical selection (the persistent selected system
+    /// Logical selection (the persistent selected system
     /// ID). Drives drive-detail row allocation and the `d` action.
     pub is_selected: bool,
-    /// Plan 087: visual selection. `true` only when the entry is
+    /// Visual selection. `true` only when the entry is
     /// logically selected AND `AppState::selection_highlight_active`.
     /// Drives the reversed-video styling in the renderer.
     pub is_visually_selected: bool,
@@ -89,7 +89,7 @@ pub fn compute_viewport(
             crate::state::SystemViewMode::Normal => crate::state::normal_base_height_for(system),
             crate::state::SystemViewMode::Condensed => 1,
         };
-        // Plan 087: drive-detail visibility is tied to logical
+        // Drive-detail visibility is tied to logical
         // selection, not the transient visual highlight. An expanded
         // drive list must survive a highlight timeout.
         let drive_rows_visible = if is_selected && state.drives_expanded {

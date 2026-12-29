@@ -1,19 +1,5 @@
-//! Generic executable-uninstall primitives shared by `gregg` and `greggd`.
-//!
-//! This module owns only generic executable operations and stays
-//! service-manager-free:
-//!
-//! ```text
-//! current executable resolution
-//! writable-parent preflight with caller-specific elevation hints
-//! self-deletion of the running executable
-//! Cargo-ownership detection via Cargo's own supported interface
-//! ```
-//!
-//! It knows nothing about systemd, launchd, cron, SCM, client config,
-//! daemon config, or TUI state. Teardown of startup integration and
-//! configuration/data removal lives in each application crate beside the
-//! existing owners of those artifacts.
+//! Shared executable-resolution, preflight, self-deletion, and Cargo-ownership primitives.
+//! Startup integration and config/data teardown remain application-owned. See `architecture/gregg-update.md`.
 
 use std::fs;
 use std::path::{Path, PathBuf};

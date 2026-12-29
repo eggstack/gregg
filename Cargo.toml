@@ -15,8 +15,6 @@ rust-version = "1.89"
 license = "MIT"
 authors = ["David Bowman <dbowman91@proton.me>"]
 repository = "https://github.com/eggstack/gregg"
-homepage = "https://github.com/eggstack/gregg"
-readme = "README.md"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

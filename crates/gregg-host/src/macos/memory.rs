@@ -1,21 +1,5 @@
-//! macOS memory normalization from Mach VM statistics.
-//!
-//! Uses `host_statistics64` with `HOST_VM_INFO64` for page counts and
-//! `host_page_size` for the page size. Physical memory total comes from
-//! `hw.memsize`.
-//!
-//! Version-1 normalization:
-//!
-//! ```text
-//! available_pages = free_count + inactive_count
-//! available_bytes = available_pages * page_size
-//! total_bytes = physical_memory (from hw.memsize)
-//! used_bytes = total_bytes - min(available_bytes, total_bytes)
-//! ```
-//!
-//! This definition favors availability-oriented semantics suitable for a
-//! compact cross-platform utilization bar. It does not claim exact equality
-//! with Activity Monitor's "Memory Used" or memory-pressure model.
+//! Normalizes macOS VM page counts using an availability-oriented definition, not Activity Monitor's pressure model.
+//! See `architecture/collectors.md`.
 
 use crate::model::MemoryMetrics;
 

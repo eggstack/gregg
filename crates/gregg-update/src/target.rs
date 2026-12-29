@@ -1,17 +1,5 @@
-//! Supported-target mapping and release asset naming.
-//!
-//! The public asset contract:
-//!
-//! ```text
-//! tag: vX.Y.Z
-//! asset: <program>-<target>[.exe]
-//! checksum: <asset>.sha256
-//! ```
-//!
-//! These constants must stay in sync with `scripts/release-targets.txt`,
-//! the Unix/Windows bootstrap installers, and the release workflow. The
-//! `supported_targets_match_release_table` test enforces that drift fails
-//! loudly instead of shipping divergent names.
+//! Supported-target mapping and release asset naming shared by both binaries.
+//! Asset names must match the release table and installers. See `architecture/gregg-update.md` and `architecture/scripts-and-packaging.md`.
 
 /// GitHub repository owning the releases, without URL scheme.
 pub const GITHUB_REPO: &str = "eggstack/gregg";

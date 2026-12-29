@@ -1,42 +1,6 @@
-//! Plan 166: remote scheduler observability as the client sees it.
-//!
-//! `greggd` publishes two additive read-only routes (Plan 162/163): a compact
-//! `/v2/scheduler` summary and a larger `/v2/scheduler/history`. This module is
-//! the client's model of them: what capability a remote has, the latest
-//! summary, why the last read failed, and a **memory-only** history cache that
-//! is deeper than the remote ring.
-//!
-//! # Why the client keeps its own history at all
-//!
-//! The remote ring retains [`DEFAULT_SCHEDULER_HISTORY_LIMIT`] records per job
-//! by default and is the authority. The client daemon, however, is *always
-//! running* while TUIs come and go, and it observes successive remote rings.
-//! Keeping a deeper local cache is what makes "closing and reopening the TUI
-//! does not reset what Gregg has observed" true rather than aspirational.
-//!
-//! # Why that cache is bounded three ways
-//!
-//! Per-job depth alone is not a bound. The fleet shape multiplies: endpoints ×
-//! jobs × depth. A 64-endpoint fleet of 64-job daemons at depth 50 would be
-//! 204,800 records, so the cache is bounded by
-//!
-//! 1. a per-job depth (`cache_history`, hard maximum),
-//! 2. a global record ceiling across *every* system and job, and
-//! 3. the remote contract's own per-stream output cap, which makes a single
-//!    record's size bounded and therefore makes a record *count* a real memory
-//!    bound rather than an approximation.
-//!
-//! Nothing is written to disk. Plan 166 adds no history database: a restart
-//! reseeds the cache from whatever the remote still retains.
-//!
-//! # Epochs, not sequence numbers
-//!
-//! Deduplication identity is `(epoch, sequence)`, never `sequence` alone. A
-//! restarted `greggd` legitimately reissues sequences from zero, so a
-//! sequence-only cache would silently drop a new epoch's records as duplicates
-//! — or, worse, keep claiming a stale pending job is still pending. Every
-//! locally retained record therefore carries the epoch it was observed under,
-//! and a new epoch never rewrites the old one.
+//! Client models for remote scheduler capability, summary, errors, and a
+//! bounded memory-only history cache. Record identity includes the daemon epoch;
+//! cache limits and rendering contracts are in `architecture/gregg-client.md`.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -81,9 +45,9 @@ pub const MAX_TOTAL_CRON_RECORDS: usize = 4096;
 /// stale job removed from a remote's configuration must not accumulate forever
 /// across reloads, *and* a remote configured with more than this many jobs is a
 /// supported configuration whose per-job depth must not be multiplied past the
-/// global ceiling's intent. The second case is the ordinary steady state, so the
-/// cap cannot sit behind the stale sweep's "everything is still live" early
-/// return; see [`CronSystemState::evict_stale_jobs`].
+/// global ceiling's intent. The second case is ordinary, so the cap cannot sit
+/// behind the stale sweep's "everything is still live" early return; the clamp
+/// therefore runs unconditionally.
 pub const MAX_CRON_JOBS_PER_SYSTEM: usize = 64;
 
 /// Whether a remote daemon serves the Plan-162 scheduler routes.

@@ -1,23 +1,5 @@
-//! Startup installation, instruction rendering, and restart helpers for `greggd`.
-//!
-//! The foreground daemon (`greggd run`) remains unaware of who supervises it.
-//! This module owns the explicit deployment boundary: installing system
-//! services, rendering cron entries, and restarting through the appropriate
-//! manager. No collector, sampler, or HTTP code depends on this module.
-//!
-//! Ownership split:
-//!
-//! - [`method`] — method identity, standard paths, detection, selection;
-//! - [`process`] — bounded child-process execution shared by probes/commands;
-//! - [`systemd`] — unit content, installation, restart;
-//! - [`launchd`] — plist content, installation, restart;
-//! - [`cron`] — shell quoting, watchdog block rendering/merging, installation;
-//! - [`state`] — detected manager state for restart/update decisions;
-//! - [`install`] — install errors, atomic writes, privilege guidance,
-//!   install dispatch, instruction rendering, restart coordination.
-//!
-//! The re-exports below preserve the historical `crate::startup::X` paths
-//! so no call site changes with the move.
+//! Startup installation, instruction, and restart facade for `greggd`.
+//! Manager ownership and lifecycle rules are documented in `architecture/greggd-daemon.md`.
 
 pub mod cron;
 pub mod install;

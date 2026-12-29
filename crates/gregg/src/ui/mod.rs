@@ -59,7 +59,7 @@ pub fn render(f: &mut Frame, state: &AppState) {
         return;
     }
 
-    // Plan 143: condensed values are reused across unchanged redraws via a
+    // Condensed values are reused across unchanged redraws via a
     // bounded per-system cache keyed by render-relevant fields. Fleet-wide
     // scanning for geometry remains per render; only formatting is memoized.
     let condensed_values = if state.system_view_mode == SystemViewMode::Condensed {
@@ -223,7 +223,7 @@ thread_local! {
 /// (compared by full value, immune to any mutation path) or membership
 /// changed. Returns `(system index, rows)` pairs in configured order.
 ///
-/// Plan 143: on a cache miss the already-derived drive/network aggregates in
+/// On a cache miss the already-derived drive/network aggregates in
 /// the render key are passed into the row builder so the same snapshot is
 /// not aggregated twice.
 fn metric_rows_for_fleet(state: &AppState) -> Vec<Option<Rc<MetricRows>>> {
@@ -281,7 +281,7 @@ fn metric_rows_for_fleet(state: &AppState) -> Vec<Option<Rc<MetricRows>>> {
     online_rows
 }
 
-/// Plan 143: bounded cross-render condensed value cache.
+/// Bounded cross-render condensed value cache.
 ///
 /// Reuses preformatted condensed strings when the render key is unchanged,
 /// avoiding up to seven `format!` calls per online system on unchanged
@@ -597,7 +597,7 @@ mod tests {
             header.contains("mac1"),
             "header should contain 'mac1', got: {header}"
         );
-        // Plan 087: macOS has cpu_iowait = false so the IO token is
+        // MacOS has cpu_iowait = false so the IO token is
         // omitted entirely. There must be no placeholder, no
         // separator artifact, and no fabricated percentage.
         assert!(
@@ -785,7 +785,7 @@ mod tests {
         });
         // First system (a) is selected by default.
         assert_eq!(state.selected_id.as_deref(), Some("id-0"));
-        // Plan 087: visual highlight is independent of logical selection.
+        // Visual highlight is independent of logical selection.
         // Activate the highlight so the renderer applies REVERSED.
         state.selection_highlight_active = true;
 
@@ -809,7 +809,7 @@ mod tests {
         let config = test_config(&["a"]);
         let mut state = AppState::synthetic(&config);
         apply_offline(&mut state, 0);
-        // Plan 087: visual highlight must be explicitly activated to
+        // Visual highlight must be explicitly activated to
         // render the REVERSED modifier.
         state.selection_highlight_active = true;
 
@@ -828,7 +828,7 @@ mod tests {
 
     #[test]
     fn startup_does_not_render_logical_selection_with_reversed_style() {
-        // Plan 087: at startup no system may be visually reversed even
+        // At startup no system may be visually reversed even
         // though `selected_id` is already populated deterministically.
         let config = test_config(&["a", "b"]);
         let mut state = AppState::synthetic(&config);
@@ -875,7 +875,7 @@ mod tests {
 
     #[test]
     fn clear_selection_highlight_leaves_logical_selection_intact() {
-        // Plan 087: dispatching the clear-highlight action (as the
+        // Dispatching the clear-highlight action (as the
         // event-loop timer does) must remove the visual highlight
         // without touching the logical `selected_id`. The renderer
         // then renders the system block without `REVERSED`.
@@ -915,7 +915,7 @@ mod tests {
 
     #[test]
     fn navigation_action_activates_visual_highlight() {
-        // Plan 087: the visual highlight activates when the operator
+        // The visual highlight activates when the operator
         // navigates, even if `selected_id` is logically unchanged (for
         // example when `MoveDown` is clamped at the last row).
         let config = test_config(&["a", "b"]);
@@ -1318,7 +1318,7 @@ mod tests {
         apply_online(&mut state, 0, macos_snap());
         let output = render_state(&state, 80, 8);
         let header = output.lines().next().unwrap();
-        // Plan 087: macOS has cpu_iowait_supported = false so the IO
+        // MacOS has cpu_iowait_supported = false so the IO
         // token is omitted entirely. There must be no placeholder or
         // separator artifact where the token would have lived.
         assert!(
@@ -1329,7 +1329,7 @@ mod tests {
 
     #[test]
     fn io_wait_unsupported_omits_token_without_separator_artifact() {
-        // Plan 087: with `cpu_iowait_supported == false` the header
+        // With `cpu_iowait_supported == false` the header
         // must not leave a separator artifact where the IO token
         // would have been. The remaining fields are joined by the
         // ordinary single separator gap (the previous/next component
@@ -1343,7 +1343,7 @@ mod tests {
         let output = render_state(&state, 120, 8);
         let header = output.lines().next().unwrap().trim_end();
         assert!(!header.contains("IO "));
-        // Plan 087: a separator artifact would mean "srv   " (three
+        // A separator artifact would mean "srv   " (three
         // spaces after the name) because the IO token was omitted but
         // its leading separator was kept. The trimmed header must not
         // start with that pattern.
@@ -1355,7 +1355,7 @@ mod tests {
 
     #[test]
     fn io_wait_supported_with_missing_value_omits_token() {
-        // Plan 087: a v2 snapshot that advertises `cpu_iowait =
+        // A v2 snapshot that advertises `cpu_iowait =
         // true` capability but reports `iowait_pct = None` must also
         // omit the IO token. The UI does not infer a zero from a
         // missing measurement. The protocol validator enforces
@@ -1478,7 +1478,7 @@ mod tests {
             }],
         });
 
-        // Plan 087: width 120 keeps suffixes visible for the
+        // Width 120 keeps suffixes visible for the
         // default Linux snapshot.
         let output = render_state(&state, 200, 16);
         let lines: Vec<&str> = output.lines().collect();
@@ -1568,7 +1568,7 @@ mod tests {
             }],
         });
 
-        // Plan 087: even with logical selection populated at startup,
+        // Even with logical selection populated at startup,
         // no system is visually reversed until the operator navigates.
         let backend = TestBackend::new(80, 12);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -1613,7 +1613,7 @@ mod tests {
 
     #[test]
     fn toggle_drives_works_after_visual_highlight_expires() {
-        // Plan 087: `d` (drive expansion) is bound to logical
+        // `d` (drive expansion) is bound to logical
         // selection, not the transient highlight. After the highlight
         // is cleared the drives must still expand/collapse for the
         // logically selected system.
@@ -1638,7 +1638,7 @@ mod tests {
 
     #[test]
     fn pane_switch_clears_selection_highlight() {
-        // Plan 087: leaving the Systems pane clears the visual
+        // Leaving the Systems pane clears the visual
         // highlight so a stale reversed row does not reappear when the
         // operator comes back. Logical selection itself is untouched.
         let mut config = test_config(&["a"]);
@@ -1675,7 +1675,7 @@ mod tests {
 
     #[test]
     fn eggpool_period_change_does_not_activate_systems_highlight() {
-        // Plan 087: `j/k` while the EggPool pane is active must not
+        // `j/k` while the EggPool pane is active must not
         // arm the Systems selection highlight.
         let mut config = test_config(&["a"]);
         config.eggpool = Some(crate::config::EggpoolEntry {
@@ -2122,7 +2122,7 @@ mod tests {
                 "closing brackets drifted at width {width}: {closing_columns:?}\n{output}"
             );
 
-            // Plan 087: the default Linux snapshot's MEM detail is 24
+            // The default Linux snapshot's MEM detail is 24
             // cells, so compact mode (suppress suffixes) engages when
             // width/4 < 24, i.e. at every width in this loop. The
             // percentage must NOT survive in compact mode.
@@ -2150,7 +2150,7 @@ mod tests {
                 );
             }
             let disk = rows[3];
-            // Plan 087: in compact mode the suffix is suppressed so
+            // In compact mode the suffix is suppressed so
             // the unavailable em-dash never appears. The compact
             // shape itself is the truthful unavailable rendering.
             if compact_mode {
@@ -2206,7 +2206,7 @@ mod tests {
                 "closing brackets drifted at width {width}: {closing_columns:?}\n{output}"
             );
 
-            // Plan 087: at widths below the natural-suffix threshold
+            // At widths below the natural-suffix threshold
             // compact mode engages and the suffix (including %) is
             // suppressed fleet-wide.
             let compact_mode = width < 96;
@@ -2439,7 +2439,7 @@ mod tests {
         let normal = render_state(&state, 120, 30);
         assert!(normal.contains("DISK"));
         assert!(normal.contains("COMMIT"));
-        // Plan 087: macOS systems have cpu_iowait_supported = false,
+        // MacOS systems have cpu_iowait_supported = false,
         // so the IO token must be absent from the macOS header. The
         // Linux system still emits "IO 0.4%" by default, so we look
         // for the macOS-specific sentinel name rather than blanket
@@ -2841,7 +2841,7 @@ mod tests {
 
     #[test]
     fn drive_detail_columns_unchanged_when_some_rows_are_clipped() {
-        // Plan 085: vertical clipping must not shift horizontal columns.
+        // Vertical clipping must not shift horizontal columns.
         // A drive list that scrolls in one row should not move the
         // separator or percent columns.
         let config = test_config(&["storage"]);
@@ -3279,7 +3279,7 @@ mod tests {
 
     // ===== Cross-render condensed reuse and aggregate sharing =====
 
-    fn plan143_condensed_state() -> AppState {
+    fn condensed_state() -> AppState {
         let mut config = Config::default();
         config.systems.push(SystemEntry {
             id: "a".into(),
@@ -3305,9 +3305,9 @@ mod tests {
     }
 
     #[test]
-    fn plan143_identical_condensed_snapshots_reuse_cached_values() {
+    fn identical_condensed_snapshots_reuse_cached_values() {
         use std::rc::Rc;
-        let state = plan143_condensed_state();
+        let state = condensed_state();
         let first = super::preformat_fleet_cached(&state);
         let second = super::preformat_fleet_cached(&state);
         assert_eq!(first.len(), second.len());
@@ -3321,9 +3321,9 @@ mod tests {
     }
 
     #[test]
-    fn plan143_condensed_key_changes_invalidate_each_field() {
+    fn condensed_key_changes_invalidate_each_field() {
         use std::rc::Rc;
-        let mut state = plan143_condensed_state();
+        let mut state = condensed_state();
         let baseline = super::preformat_fleet_cached(&state);
         let baseline_rc = baseline[0].as_ref().unwrap().clone();
         // Display host/name change invalidates.
@@ -3349,7 +3349,7 @@ mod tests {
     }
 
     #[test]
-    fn plan143_condensed_cache_prunes_departed_ids() {
+    fn condensed_cache_prunes_departed_ids() {
         // Fill the cache with many churned IDs, then verify the bounded
         // principle keeps it from growing without bound.
         let mut last_state = None;
@@ -3395,7 +3395,7 @@ mod tests {
     }
 
     #[test]
-    fn plan143_normal_cache_miss_reuses_aggregate_without_recompute() {
+    fn normal_cache_miss_reuses_aggregate_without_recompute() {
         let snapshot =
             crate::normalized::NormalizedSnapshot::from_v1(&linux_snap_custom(25.0, 1.0, 4));
         let key = super::MetricRenderKey::from_snapshot(&snapshot);
@@ -3415,8 +3415,8 @@ mod tests {
     }
 
     #[test]
-    fn plan143_consecutive_condensed_renders_are_identical() {
-        let state = plan143_condensed_state();
+    fn consecutive_condensed_renders_are_identical() {
+        let state = condensed_state();
         let first = render_state(&state, 80, 10);
         let second = render_state(&state, 80, 10);
         assert_eq!(first, second, "cached second render must match the first");

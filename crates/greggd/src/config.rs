@@ -15,7 +15,7 @@ static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 
-/// Plan 162: frozen per-job scheduler history depth.
+/// Frozen per-job scheduler history depth.
 pub use gregg_protocol::{
     DEFAULT_SCHEDULER_HISTORY_LIMIT, MAX_SCHEDULER_HISTORY_LIMIT, MAX_SCHEDULER_JOBS,
 };
@@ -103,7 +103,7 @@ pub struct Config {
     /// Locally scheduled argv commands. Missing means no scheduled jobs.
     #[serde(default)]
     pub jobs: Vec<ScheduledJobConfig>,
-    /// Plan 162: retained terminal scheduler records kept per job in memory.
+    /// Retained terminal scheduler records kept per job in memory.
     ///
     /// `None` means [`DEFAULT_SCHEDULER_HISTORY_LIMIT`]. `Some(0)` disables
     /// record retention entirely while keeping the live scheduler summary
@@ -193,7 +193,7 @@ fn temp_is_stale(modified: Option<std::time::SystemTime>) -> bool {
 }
 
 impl Config {
-    /// Plan 162: effective per-job terminal history depth.
+    /// Effective per-job terminal history depth.
     ///
     /// Missing configuration retains the default of exactly five records; an
     /// explicit `0` means "keep live state, retain no records".
@@ -517,7 +517,33 @@ impl Config {
             });
         }
 
-        // 6. Rename atomically over the destination.
+        // 6. Relax the final mode to world-readable *before* the rename.
+        // The temp file is 0600 during the write so partial content is never
+        // exposed, but the daemon config carries no secrets
+        // (name/host/port/intervals) and read-only diagnostics (`croncheck`,
+        // `status`, `configprint`) must work for unprivileged operators and
+        // cron. A user-local parent created 0700 above still protects that
+        // case; a system directory such as /etc/gregg is 0755 so 0644 is
+        // actually readable.
+        //
+        // Setting the mode here keeps the permission change inside the
+        // atomic step: a chmod after the rename could fail, and it would
+        // then report a failure for a write that is already committed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o644)).map_err(|e| {
+                let _ = fs::remove_file(&temp_path);
+                ConfigError::AtomicWrite {
+                    path: path.to_path_buf(),
+                    source: AtomicWriteError::Io(e),
+                }
+            })?;
+        }
+
+        // 7. Rename atomically over the destination. This is the commit
+        // point: everything after it is durability bookkeeping, not the
+        // write itself.
         fs::rename(&temp_path, path).map_err(|e| {
             let _ = fs::remove_file(&temp_path);
             ConfigError::AtomicWrite {
@@ -526,29 +552,16 @@ impl Config {
             }
         })?;
 
-        // 6b. Relax the final mode to world-readable. The temp file is
-        // 0600 during the write so partial content is never exposed, but
-        // the daemon config carries no secrets (name/host/port/intervals)
-        // and read-only diagnostics (`croncheck`, `status`, `configprint`)
-        // must work for unprivileged operators and cron. A user-local
-        // parent created 0700 above still protects that case; a system
-        // directory such as /etc/gregg is 0755 so 0644 is actually
-        // readable.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).map_err(|e| {
-                ConfigError::AtomicWrite {
-                    path: path.to_path_buf(),
-                    source: AtomicWriteError::Io(e),
-                }
-            })?;
+        // 8. Sync the parent directory so the rename survives a crash. A
+        // failure here cannot undo the committed write, so it is reported
+        // as a warning rather than as a failed mutation.
+        if let Err(error) = sync_parent_directory(dir) {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "config written, but the parent directory could not be synced for durability"
+            );
         }
-
-        sync_parent_directory(dir).map_err(|e| ConfigError::AtomicWrite {
-            path: path.to_path_buf(),
-            source: AtomicWriteError::Io(e),
-        })?;
 
         Ok(())
     }
@@ -743,10 +756,10 @@ fn sync_parent_directory(dir: &Path) -> std::io::Result<()> {
     let file = match options.open(dir) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            eprintln!(
-                "warning: sync_parent_directory could not open {}: {}",
-                dir.display(),
-                error
+            tracing::warn!(
+                %error,
+                path = %dir.display(),
+                "could not open the parent directory to sync it; the write is committed but not durable"
             );
             return Ok(());
         }
@@ -755,10 +768,10 @@ fn sync_parent_directory(dir: &Path) -> std::io::Result<()> {
     match file.sync_all() {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            eprintln!(
-                "warning: sync_parent_directory sync failed for {}: {}",
-                dir.display(),
-                error
+            tracing::warn!(
+                %error,
+                path = %dir.display(),
+                "could not sync the parent directory; the write is committed but not durable"
             );
             Ok(())
         }
@@ -1011,7 +1024,7 @@ mod tests {
 
     #[test]
     fn missing_scheduler_history_limit_retains_the_default() {
-        // Plan 162: missing configuration means exactly five records per job.
+        // Missing configuration means exactly five records per job.
         let config = Config::parse(
             "name = 'greggd'\nhost = '127.0.0.1'\nport = 11310\nsample_interval_ms = 1000\nstale_after_ms = 10000\n",
             None,

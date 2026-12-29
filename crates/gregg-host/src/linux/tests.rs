@@ -264,15 +264,7 @@ fn optional_families_absent_preserve_core_sample() {
     assert_eq!(metrics.drives, None);
 }
 
-/// An absent `SwapTotal` is a malformed read, not "this machine has no
-/// swap".
-///
-/// The protocol requires `swap` to be `Some(_)` whenever the `swap`
-/// capability is asserted, so defaulting the absent total to `0` published a
-/// confident "0 bytes, 0.0% used" for a host that does have swap, with nothing
-/// the client could use to tell the two apart. Swap now meets the same bar
-/// `compute_memory` sets for an absent `MemTotal`: it fails closed. A genuine
-/// `SwapTotal: 0` is still the legitimate zero sample.
+/// Missing `SwapTotal` is a malformed read, not zero swap; only an explicit `SwapTotal: 0` is a valid zero sample.
 #[test]
 fn absent_swap_total_fails_closed_instead_of_reporting_zero_swap() {
     let truncated = parse_meminfo("MemTotal:        8000000 kB\nMemAvailable:     4000000 kB\n")
@@ -321,7 +313,7 @@ fn identity_uses_pretty_name_when_present() {
 }
 
 #[test]
-fn plan141_collector_steady_cpufreq_reuses_structure() {
+fn collector_steady_cpufreq_reuses_structure() {
     use super::source::MemorySource;
     use super::source::ProcSource;
     // Pre-populate three stat snapshots and switch `stat_path` between

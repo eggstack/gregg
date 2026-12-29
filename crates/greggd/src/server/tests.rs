@@ -1617,10 +1617,10 @@ async fn ipv6_loopback_if_available() {
     completion.wait().await.unwrap();
 }
 
-// ===== Plan 139: ready-health memoization and borrowed dispatch =====
+// ===== ready-health memoization and borrowed dispatch =====
 
 #[tokio::test]
-async fn plan139_repeated_ready_v1_health_serializes_once() {
+async fn repeated_ready_v1_health_serializes_once() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     assert_eq!(
@@ -1646,7 +1646,7 @@ async fn plan139_repeated_ready_v1_health_serializes_once() {
 }
 
 #[tokio::test]
-async fn plan139_repeated_ready_v2_health_serializes_once() {
+async fn repeated_ready_v2_health_serializes_once() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     for _ in 0..10 {
@@ -1666,7 +1666,7 @@ async fn plan139_repeated_ready_v2_health_serializes_once() {
 }
 
 #[tokio::test]
-async fn plan139_new_publication_rearms_health_memo() {
+async fn new_publication_rearms_health_memo() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     let _ = call(&state, get("/healthz")).await;
@@ -1707,7 +1707,7 @@ async fn plan139_new_publication_rearms_health_memo() {
 }
 
 #[tokio::test]
-async fn plan139_stale_transition_never_serves_cached_ready_bytes() {
+async fn stale_transition_never_serves_cached_ready_bytes() {
     let state = ServerState::with_stale_policy(0, std::time::Duration::from_millis(100));
     update_both(
         &state,
@@ -1738,7 +1738,7 @@ async fn plan139_stale_transition_never_serves_cached_ready_bytes() {
 }
 
 #[tokio::test]
-async fn plan139_failure_after_cached_ready_preserves_exact_message() {
+async fn failure_after_cached_ready_preserves_exact_message() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     let _ = call(&state, get("/healthz")).await;
@@ -1760,7 +1760,7 @@ async fn plan139_failure_after_cached_ready_preserves_exact_message() {
 }
 
 #[tokio::test]
-async fn plan139_not_serving_survives_later_failures() {
+async fn not_serving_survives_later_failures() {
     let state = ServerState::new();
     state
         .update_snapshot_v2_only(WindowsSnapshotV2Builder::default().build_payload())
@@ -1787,7 +1787,7 @@ async fn plan139_not_serving_survives_later_failures() {
 }
 
 #[test]
-fn plan139_borrowed_ready_health_matches_public_types() {
+fn borrowed_ready_health_matches_public_types() {
     for builder in [
         LinuxSnapshotBuilder::default().build(),
         LinuxSnapshotBuilder::default()
@@ -1810,7 +1810,7 @@ fn plan139_borrowed_ready_health_matches_public_types() {
 }
 
 #[tokio::test]
-async fn plan139_status_cache_unchanged_by_health_memo() {
+async fn status_cache_unchanged_by_health_memo() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     for _ in 0..5 {
@@ -1834,7 +1834,7 @@ async fn plan139_status_cache_unchanged_by_health_memo() {
 }
 
 #[tokio::test]
-async fn plan139_known_routes_avoid_fallback_allocation() {
+async fn known_routes_avoid_fallback_allocation() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     let before = state
@@ -1901,14 +1901,14 @@ async fn malformed_http_version_is_handled_gracefully() {
     completion.wait().await.unwrap();
 }
 
-// ===== Plan 144: ready-health single-flight memoization =====
+// ===== ready-health single-flight memoization =====
 
 fn assert_response_status(response: &TestResponse, expected_status: StatusCode) {
     assert_eq!(response.status(), expected_status);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn plan144_concurrent_v1_health_serializes_once() {
+async fn concurrent_v1_health_serializes_once() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     // Deterministic concurrency gate: arm for 8 so all eight tasks reach
@@ -1958,7 +1958,7 @@ async fn plan144_concurrent_v1_health_serializes_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn plan144_concurrent_v2_health_serializes_once() {
+async fn concurrent_v2_health_serializes_once() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     state.test_gate.arm(8);
@@ -2006,7 +2006,7 @@ async fn plan144_concurrent_v2_health_serializes_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn plan144_concurrent_mixed_v1_and_v2_serializes_each_once() {
+async fn concurrent_mixed_v1_and_v2_serializes_each_once() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     state.test_gate.arm(8);
@@ -2067,7 +2067,7 @@ async fn plan144_concurrent_mixed_v1_and_v2_serializes_each_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn plan144_new_publication_owns_fresh_cells() {
+async fn new_publication_owns_fresh_cells() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     assert_response_status(&call(&state, get("/healthz")).await, StatusCode::OK);
@@ -2193,7 +2193,7 @@ async fn v2_health_memo_waiter_does_not_serve_ready_after_failure_transition() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn plan144_old_publication_cell_cannot_contaminate_new() {
+async fn old_publication_cell_cannot_contaminate_new() {
     let state = ServerState::new();
     update_both(
         &state,
@@ -2242,7 +2242,7 @@ async fn plan144_old_publication_cell_cannot_contaminate_new() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn plan144_serialization_error_leaves_cell_retryable() {
+async fn serialization_error_leaves_cell_retryable() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
 
@@ -2350,7 +2350,7 @@ async fn call_raw(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn plan144_failure_after_concurrent_ready_preserves_exact_messages() {
+async fn failure_after_concurrent_ready_preserves_exact_messages() {
     let state = ServerState::new();
     update_both(&state, LinuxSnapshotBuilder::default().build()).await;
     state.test_gate.arm(8);
@@ -2387,7 +2387,7 @@ async fn plan144_failure_after_concurrent_ready_preserves_exact_messages() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn plan144_concurrent_warming_does_not_initialize_cell() {
+async fn concurrent_warming_does_not_initialize_cell() {
     let state = ServerState::new();
     // No publication: state is Warming.
     state.test_gate.arm(8);
@@ -2420,7 +2420,7 @@ async fn plan144_concurrent_warming_does_not_initialize_cell() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn plan144_publication_replaces_cell_under_concurrency() {
+async fn publication_replaces_cell_under_concurrency() {
     let state = ServerState::new();
     update_both(
         &state,
@@ -2485,7 +2485,7 @@ async fn plan144_publication_replaces_cell_under_concurrency() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn plan144_no_lock_held_across_init_for_concurrent_burst() {
+async fn no_lock_held_across_init_for_concurrent_burst() {
     // This test exercises the readiness response path under heavy
     // concurrency without a gate; it proves that single-flight holds
     // without deterministic barriers and that follow-up requests remain
@@ -2529,7 +2529,7 @@ async fn plan144_no_lock_held_across_init_for_concurrent_burst() {
     );
 }
 
-// ===== Plan 163: scheduler observability routes =====
+// ===== scheduler observability routes =====
 
 /// Build a scheduler publication handle serving a representative live state
 /// plus two bounded terminal records, without a real child process.

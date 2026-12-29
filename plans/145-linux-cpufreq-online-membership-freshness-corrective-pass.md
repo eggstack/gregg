@@ -337,7 +337,7 @@ Completed at implementation `e7f6256`:
   cache; `parse_cpu_list_ids` handles single IDs, comma/whitespace,
   and inclusive ranges under the then-current `MAX_CPU_ID` ceiling
   (Plan 146 replaced that ceiling; see its closed scope record);
-- updated `plan141_collector_steady_cpufreq_reuses_structure`
+- updated `collector_steady_cpufreq_reuses_structure`
   (collector-level integration) to use `related_cpus` and the online
   file.
 

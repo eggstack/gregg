@@ -31,7 +31,7 @@ impl FileLockGuard {
     /// Acquire an exclusive advisory lock on `path`, waiting at most
     /// `timeout`.
     ///
-    /// Exposed at the path level because Plan 165 needs a *second*, unrelated
+    /// Exposed at the path level because the launcher needs a *second*, unrelated
     /// lock: the config mutation lock protects the file, while the client
     /// daemon's launch lock protects the "exactly one spawn" decision. Sharing
     /// one lock would make an ordinary `gregg add` contend with a TUI launch.

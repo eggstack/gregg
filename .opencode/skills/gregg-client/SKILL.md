@@ -193,12 +193,25 @@ Config → Endpoint list → PollScheduler → PollBatch channel → FleetState 
   `offline_endpoint_is_retried_and_recovers_on_next_generation` and
   `offline_endpoint_remains_in_scheduler_across_generations` tests in
   `scheduler.rs` lock in one ordered result per endpoint per generation.
-- A dead poll or `EggPool` task stops the daemon (`SchedulerStopped` /
-  `EggpoolWorkerStopped`). A closed channel unambiguously means the task ended:
-  the scheduler stays alive with zero endpoints so `Ctrl-R` can add systems, and
-  the `EggPool` receiver is only replaced on a worker rewire. Retiring the
-  receiver instead would serve documents whose numbers can never change again,
-  which an operator cannot distinguish from a healthy quiet fleet.
+- A dead poll, `EggPool`, cron, or accept task stops the daemon
+  (`SchedulerStopped` / `EggpoolWorkerStopped` / `CronWorkerStopped` /
+  `AcceptStopped`). A closed channel unambiguously means the task ended: the
+  scheduler stays alive with zero endpoints so `Ctrl-R` can add systems, the
+  `EggPool` receiver is only replaced on a worker rewire, and the cron worker
+  holds its sender for its whole life. Retiring the receiver instead would
+  serve documents whose numbers can never change again, which an operator
+  cannot distinguish from a healthy quiet fleet. The cron arm reads the
+  channel as an `Option`: a `Some(observation) = cron_rx.recv()` pattern never
+  matches a closed channel, so the branch would be disabled and the cron plane
+  would freeze with nothing in the document saying so.
+- A transient accept failure is retried and a permanent one ends the daemon.
+  Descriptor exhaustion (`EMFILE`/`ENFILE`) clears as soon as another
+  connection closes, so the accept loop must survive it: a daemon that stopped
+  accepting would keep polling for a frontend that can never reach it.
+- A version disagreement is answered with `FrontendFrame::VersionMismatch`,
+  never a generic protocol error. The frontend's rotation depends on the
+  difference between an *older* owned daemon (replaceable) and a *newer* one
+  (reported with upgrade guidance, and left running).
 
 Endpoint normalization rejects an IPv6 `%25` zone separator with no zone
 name, and invalid hosts are excluded from duplicate-address indexing so one
@@ -257,7 +270,7 @@ struct AppState {
     system_view_mode: SystemViewMode, // Normal or Condensed
     drives_expanded: bool,
     network_expanded: bool,
-    selection_highlight_active: bool,  // Plan 087: transient reverse-video highlight
+    selection_highlight_active: bool,  // transient reverse-video highlight
     eggpool: Option<EggpoolState>,
 }
 ```

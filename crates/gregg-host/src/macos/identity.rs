@@ -1,12 +1,5 @@
-//! macOS identity collection.
-//!
-//! Reads hostname, product name/version, Darwin kernel name/release,
-//! architecture, and logical core count from native sysctl APIs. No
-//! external commands (`sw_vers`, `sysctl`, etc.) are invoked.
-//!
-//! Product version comes from `/System/Library/CoreServices/SystemVersion.plist`
-//! which is read as a plain file. If the plist is unavailable, the version
-//! falls back to `"unknown"` rather than fabricating a value.
+//! macOS identity from native sysctl APIs and `SystemVersion.plist`; no external commands are used.
+//! Missing product-version metadata remains `unknown`, not a fabricated version. See `architecture/collectors.md`.
 
 use crate::model::HostIdentity;
 

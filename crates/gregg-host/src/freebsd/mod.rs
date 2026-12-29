@@ -1,23 +1,6 @@
-//! FreeBSD collector entry point.
-//!
-//! Native FreeBSD backend for `gregg-host`.
-//! Gathers identity, CPU, load, memory, and local filesystems from FreeBSD
-//! sysctl/libc interfaces, with disk I/O from base `libdevstat` and network
-//! from `ifmib(4)`. No shell commands, no privilege escalation, no generic
-//! Unix/BSD abstraction: this backend has its own explicit source seam.
-//!
-//! Memory semantics (documented from FreeBSD VM accounting, not transplanted
-//! from Linux/macOS):
-//!
-//! ```text
-//! available = (free + inactive + cache + laundry) * page_size
-//! used = total - min(available, total)
-//! ```
-//!
-//! Swap and CPU frequency are truthfully unsupported in the first backend:
-//! `kvm_getswapinfo` needs unprivileged validation across the supported
-//! floor first, and no validated unprivileged frequency source was found.
-//! Follow-ups are recorded in Plan 136 rather than scraping commands.
+//! FreeBSD collector entry point using its own native source seam, not a generic BSD abstraction.
+//! Swap and CPU frequency remain unsupported until validated native sources are available.
+//! See `architecture/collectors.md`.
 
 use std::time::Instant;
 

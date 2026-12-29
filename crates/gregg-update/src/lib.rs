@@ -1,36 +1,7 @@
-//! Shared binary-first self-update mechanics for `gregg` and `greggd`.
-//!
-//! This crate is workspace-internal infrastructure, not a
-//! user-facing product. It owns cross-program update mechanics only:
-//!
-//! ```text
-//! stable-version parsing/comparison
-//! supported-target mapping
-//! release asset naming/URL construction
-//! curl and Cargo discovery
-//! bounded download/build execution
-//! SHA-256 verification
-//! staged candidate validation
-//! executable replacement
-//! shared update error/outcome primitives
-//! ```
-//!
-//! A caller provides an [`UpdateSpec`] identifying its program and receives
-//! a prepared or replaced result. The crate knows nothing about systemd,
-//! launchd, cron, SCM, TUI state, or `EggPool` — daemon activation/restart
-//! policy stays in `greggd`, CLI presentation stays in each application
-//! crate, and the wire contract stays in `gregg-protocol`.
-//!
-//! Update contract:
-//!
-//! - crates.io `max_stable_version` is the version authority;
-//! - the exact tagged GitHub Release asset is the binary candidate;
-//! - Cargo is the fallback only when the asset is absent (HTTP 404);
-//! - checksum and candidate `version` are verified before any replacement;
-//! - Unix replacement uses `self-replace` (same-filesystem atomic rename
-//!   where practical); Windows uses the same helper for running-image
-//!   semantics;
-//! - no `sudo` is invoked internally.
+//! Shared binary-first update mechanics for `gregg` and `greggd`; activation policy remains in the callers.
+//! The crate owns target/version policy, bounded acquisition, checksum and candidate verification, staging, and replacement.
+//! Crates.io is authoritative and Cargo fallback is limited to a missing release asset (HTTP 404).
+//! See `architecture/gregg-update.md`.
 
 pub mod error;
 pub mod exec;

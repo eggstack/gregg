@@ -912,11 +912,23 @@ fn validate_drive_string_count(required: u32) -> Result<usize, CollectError> {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::{
-        ctl_code, is_aggregate_member_type, validate_drive_string_count, DISK_HANDLE_ACCESS,
-        FILE_DEVICE_DISK, FILE_READ_ACCESS, IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
-        IOCTL_DISK_PERFORMANCE, METHOD_BUFFERED,
+        ctl_code, is_aggregate_member_type, mhz_to_hz, page_size_bytes,
+        validate_drive_string_count, DISK_HANDLE_ACCESS, FILE_DEVICE_DISK, FILE_READ_ACCESS,
+        IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IOCTL_DISK_PERFORMANCE,
+        METHOD_BUFFERED,
     };
     use crate::error::CollectErrorKind;
+
+    #[test]
+    fn processor_frequency_mhz_converts_to_hz() {
+        assert_eq!(mhz_to_hz(3_000), Some(3_000_000_000));
+    }
+
+    #[test]
+    fn invalid_page_size_stays_invalid_for_commit_validation() {
+        assert_eq!(page_size_bytes(0), 0);
+        assert_eq!(page_size_bytes(4096), 4096);
+    }
 
     #[test]
     fn zero_initial_length_is_source_failure() {
@@ -930,11 +942,7 @@ mod tests {
         assert_eq!(error.kind, CollectErrorKind::SourceUnavailable);
     }
 
-    /// `IOCTL_DISK_PERFORMANCE` recomputed from its four `CTL_CODE` parts.
-    ///
-    /// The literal is pinned against the published Win32 value and against the
-    /// composition itself, so a future edit cannot reintroduce a code that
-    /// decodes to some other request.
+    /// Pin the literal and its `CTL_CODE` composition to the published `IOCTL_DISK_PERFORMANCE` value.
     #[test]
     fn disk_performance_ioctl_matches_ctl_code_composition() {
         assert_eq!(IOCTL_DISK_PERFORMANCE, 0x0007_4080);
@@ -950,11 +958,7 @@ mod tests {
         assert_eq!(IOCTL_DISK_PERFORMANCE & 0x3, METHOD_BUFFERED);
     }
 
-    /// The code this collector used to send is a *different* request.
-    ///
-    /// `0x0007_0020` decodes as `FILE_DEVICE_DISK` function `0x08` with
-    /// `FILE_ANY_ACCESS` (`0`) — `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` — which
-    /// returns a geometry structure, never `DISK_PERFORMANCE` counters.
+    /// `0x0007_0020` is `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`, not the performance-counter request.
     #[test]
     fn geometry_ex_literal_is_not_the_performance_ioctl() {
         const FILE_ANY_ACCESS: u32 = 0;
@@ -969,11 +973,7 @@ mod tests {
         );
     }
 
-    /// The handle access must satisfy the IOCTL's own access requirement.
-    ///
-    /// `DeviceIoControl`'s `RequiresFileAccess` is checked against the access
-    /// already granted to the handle before the driver runs, so a handle opened
-    /// without `FILE_READ_ACCESS` never reaches `DISK_PERFORMANCE` at all.
+    /// The I/O manager checks `RequiresFileAccess` before dispatch; the handle therefore needs `FILE_READ_ACCESS`.
     #[test]
     fn disk_handle_access_satisfies_the_ioctl_requirement() {
         assert_eq!(DISK_HANDLE_ACCESS, FILE_READ_ACCESS);
@@ -1001,10 +1001,7 @@ mod tests {
     }
 }
 
-/// Read cumulative CPU time counters from `GetSystemTimes`.
-///
-/// Returns 100-nanosecond interval counts for idle, kernel (including
-/// idle), and user time.
+/// Read `GetSystemTimes` counters in 100-nanosecond units; kernel time includes idle.
 fn cpu_times() -> Result<RawCpuTimes, CollectError> {
     #[cfg(target_os = "windows")]
     {
@@ -1130,6 +1127,16 @@ fn physical_memory() -> Result<RawPhysicalMemory, CollectError> {
     }
 }
 
+/// Preserve the native page size; zero and unrepresentable values fail closed in `compute_commit`.
+fn page_size_bytes(page_size: usize) -> u64 {
+    u64::try_from(page_size).unwrap_or(0)
+}
+
+/// Convert the Windows native processor frequency from MHz to Hz.
+fn mhz_to_hz(mhz: u64) -> Option<u64> {
+    mhz.checked_mul(1_000_000)
+}
+
 /// Read commit charge from `GetPerformanceInfo`.
 fn commit() -> Result<RawCommit, CollectError> {
     #[cfg(target_os = "windows")]
@@ -1170,7 +1177,7 @@ fn commit() -> Result<RawCommit, CollectError> {
             Ok(RawCommit {
                 commit_total_pages: u64::try_from(info.commit_total).unwrap_or(u64::MAX),
                 commit_limit_pages: u64::try_from(info.commit_limit).unwrap_or(u64::MAX),
-                page_size_bytes: u64::try_from(info.page_size).unwrap_or(1).max(1),
+                page_size_bytes: page_size_bytes(info.page_size),
             })
         }
     }
@@ -1242,7 +1249,7 @@ fn cpu_frequency_hz() -> Result<Option<u64>, CollectError> {
         let Some(mean_mhz) = (valid > 0).then_some(sum / valid) else {
             return Ok(None);
         };
-        Ok(mean_mhz.checked_mul(1_000))
+        Ok(mhz_to_hz(mean_mhz))
     }
     #[cfg(not(target_os = "windows"))]
     {

@@ -1,27 +1,8 @@
 #![allow(dead_code)]
 
-//! Normal-view system block rendering.
-//!
-//! The online block is laid out in this fixed order:
-//!
-//! 1. Header line (priority-aware in `text::header_line`)
-//! 2. CPU row
-//! 3. MEM row
-//! 4. SWP or COMMIT row (platform-determined)
-//! 5. DISK aggregate row
-//! 6. NET aggregate row when the current snapshot has network telemetry,
-//!    optionally followed by per-drive and network detail rows
-//!
-//! Rows 2 through 5 share one fleet-wide geometry so the opening and
-//! closing brackets line up exactly across every online system. The
-//! shared [`MetricFleetLayout`] (label width and bar width) is computed
-//! once per render in `ui::render` via [`compute_fleet_metric_layout`]
-//! and reused by every online system block. The DISK aggregate suffix
-//! is rendered as `<used bytes> / <total bytes>` to keep the slash
-//! denominator consistent with the percentage calculation; explicit
-//! caller-available capacity (`available_bytes`) is preserved by the
-//! normalized model and surfaced through the expanded drive detail
-//! rows.
+//! Normal-view system metrics and optional drive/network details. One
+//! fleet-wide layout aligns active metric bars; disk suffixes show used/total.
+//! Rendering rules are in `architecture/gregg-client.md`.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -48,7 +29,7 @@ fn metric_prefix_width(label_width: u16) -> u16 {
 }
 
 /// Number of cells reserved between the closing `]` and the suffix
-/// text when suffixes are visible. Plan 087: when suffixes are
+/// text when suffixes are visible. When suffixes are
 /// suppressed, the cell that would otherwise be the suffix separator
 /// is returned to the bar budget.
 const METRIC_SUFFIX_GAP_CELLS: u16 = 2; // "] "
@@ -314,7 +295,7 @@ pub(crate) fn build_metric_rows(snap: &NormalizedSnapshot) -> MetricRows {
     )
 }
 
-/// Plan 143: cache-miss row builder reusing the drive/network aggregates
+/// Cache-miss row builder reusing the drive/network aggregates
 /// already derived for the render key, avoiding a second aggregate pass
 /// over the same snapshot on the same miss.
 pub(crate) fn build_metric_rows_with_aggregates(
@@ -447,7 +428,7 @@ pub(crate) struct MetricFleetLayout {
     /// Common bar width shared by all active metric rows and every
     /// online system block in the same render.
     pub bar_width: u16,
-    /// Plan 087: when false, normal metric rows render as bar-only —
+    /// When false, normal metric rows render as bar-only —
     /// the text after the closing `]` (percentage, byte counts) is
     /// suppressed fleet-wide. The decision is made once per render
     /// from the longest natural suffix across the entire online fleet.
@@ -476,11 +457,11 @@ impl MetricFleetLayout {
 /// fleet (so mixed Linux/Windows fleets keep `COMMIT` wider than `SWP`)
 /// and reserves a bar width that is uniform across every system.
 ///
-/// Plan 087: when the longest *natural* suffix across the fleet would
+/// When the longest *natural* suffix across the fleet would
 /// occupy more than one quarter of the available terminal width, the
 /// entire normal-view suffix region disappears. The fleet then renders
 /// pure bar-only rows, the bar grows by the cell that would otherwise
-/// be the suffix separator, and the existing Plan 085/086 percentage
+/// be the suffix separator, and the existing percentage
 /// fallback is not consulted for visible output (no suffix is rendered).
 pub(crate) fn compute_fleet_metric_layout<'a, I, T>(rows: I, width: u16) -> MetricFleetLayout
 where
@@ -496,7 +477,7 @@ where
         }
     }
 
-    // Plan 087: compute the longest natural (full-detail) suffix
+    // Compute the longest natural (full-detail) suffix
     // across every participating system before deciding whether to
     // suppress suffixes at all. The decision uses the natural width
     // so it describes the content the operator is trying to hide, not
@@ -557,7 +538,7 @@ where
     }
 }
 
-/// Plan 087: decide whether the fleet's normal-view suffix region
+/// Decide whether the fleet's normal-view suffix region
 /// should be suppressed.
 ///
 /// Suppression is strict and integer-safe:
@@ -582,7 +563,7 @@ pub(crate) fn should_suppress_suffix(width: u16, longest_suffix_width: usize) ->
 /// `COMMIT` widens the label column) do not silently let the Linux
 /// row retain detail that overflows the rendered fleet geometry.
 ///
-/// Plan 087: when the fleet layout chose `show_suffix == false`,
+/// When the fleet layout chose `show_suffix == false`,
 /// every row renders empty suffixes and the renderer omits the `] `
 /// separator so the bar can claim the cells that would otherwise be
 /// the suffix budget.
@@ -694,7 +675,7 @@ fn render_metric_row(
             format!("{label_padded}  {suffix}")
         }
     } else if !layout.show_suffix {
-        // Plan 087: bar-only fleet mode suppresses every cell after the
+        // Bar-only fleet mode suppresses every cell after the
         // closing `]`. The suffix separator that would normally follow
         // is returned to the bar budget, so the rendered shape is
         // exactly `<label prefix> [<bar>]` with no trailing space.
@@ -743,7 +724,7 @@ fn render_drive_details(
         return;
     }
     let drives = snap.drives.as_deref().unwrap_or(&[]);
-    // Plan 085: compute the table layout from every eligible drive so
+    // Compute the table layout from every eligible drive so
     // vertical clipping never shifts horizontal columns.
     let lines = text::render_drive_detail_lines_with_io(drives, snap.disk_io.as_ref(), area.width);
     for (offset, line) in lines.into_iter().take(drive_rows_visible).enumerate() {
@@ -961,7 +942,7 @@ mod tests {
                 format!("{label_padded}  {suffix}")
             }
         } else if !layout.show_suffix {
-            // Plan 087: bar-only fleet mode suppresses the suffix
+            // Bar-only fleet mode suppresses the suffix
             // separator; the row terminates at `]` with no trailing
             // space.
             format!(
@@ -978,7 +959,7 @@ mod tests {
 
     #[test]
     fn compact_mode_suppresses_suffixes_when_natural_exceeds_one_quarter() {
-        // Plan 087: at narrow widths the natural metric suffix already
+        // At narrow widths the natural metric suffix already
         // exceeds one quarter of the terminal width, so the entire
         // fleet drops every suffix and the metric rows render as pure
         // bar-only rows.
@@ -1017,7 +998,7 @@ mod tests {
 
     #[test]
     fn should_suppress_suffix_one_quarter_boundary_keeps_suffix() {
-        // Plan 087: the strict integer-safe boundary
+        // The strict integer-safe boundary
         // `longest * 4 > width` means a suffix exactly one quarter of
         // the terminal width must keep suffixes visible.
         assert!(!should_suppress_suffix(80, 20));
@@ -1027,7 +1008,7 @@ mod tests {
 
     #[test]
     fn should_suppress_suffix_one_cell_above_quarter_disables_suffix() {
-        // Plan 087: one cell above the one-quarter boundary trips
+        // One cell above the one-quarter boundary trips
         // suppression.
         assert!(should_suppress_suffix(80, 21));
         assert!(should_suppress_suffix(40, 11));
@@ -1036,7 +1017,7 @@ mod tests {
 
     #[test]
     fn should_suppress_suffix_helper_compares_in_display_cells() {
-        // Plan 087: the helper applies `longest * 4 > width` in
+        // The helper applies `longest * 4 > width` in
         // integer arithmetic. The caller is responsible for measuring
         // the suffix in terminal display cells, which the production
         // site does via `UnicodeWidthStr::width`. Verify the boundary
@@ -1055,7 +1036,7 @@ mod tests {
 
     #[test]
     fn compact_mode_off_viewport_systems_participate_in_fleet_decision() {
-        // Plan 087: an off-viewport system with the longest natural
+        // An off-viewport system with the longest natural
         // suffix must drive the fleet-wide compact-mode decision the
         // same way an in-viewport system would, because the fleet
         // layout is computed from every online system with a snapshot.
@@ -1084,7 +1065,7 @@ mod tests {
 
     #[test]
     fn compact_mode_renders_no_trailing_separator_after_bracket() {
-        // Plan 087: in compact mode the row must terminate exactly at
+        // In compact mode the row must terminate exactly at
         // the closing `]`. There must be no trailing suffix separator
         // (no " " or "  ") between `]` and the line terminator.
         let rows = [
@@ -1109,7 +1090,7 @@ mod tests {
 
     #[test]
     fn compact_mode_returns_to_full_suffixes_when_resized_wider() {
-        // Plan 087: the threshold is computed from the terminal width
+        // The threshold is computed from the terminal width
         // per render, so resizing a terminal from a narrow width that
         // suppresses suffixes back to a wide width must restore
         // suffixes without touching application state.
@@ -1247,16 +1228,16 @@ mod tests {
 
     #[test]
     fn mixed_label_fleet_suffix_budget_uses_fleet_label_width() {
-        // Plan 086: a Linux system with a long detail must have its
+        // A Linux system with a long detail must have its
         // suffix budget computed from the fleet-wide `COMMIT` label
         // width, not the local `SWP` label width. Otherwise the
         // rendered line will exceed the terminal width and be clipped
         // by the backend.
         //
-        // Plan 087: at width=80 the Linux MEM detail would push the
+        // At width=80 the Linux MEM detail would push the
         // natural suffix past one quarter of the terminal width and
         // trip compact mode, leaving the resolver without a suffix to
-        // budget. Verify the Plan 086 invariant at a width where the
+        // budget. Verify the invariant at a width where the
         // suffix remains visible (compact mode off).
         let linux = [
             row("CPU", 25.0, Some("128 cores")),
@@ -1307,7 +1288,7 @@ mod tests {
 
     #[test]
     fn compact_mode_engages_for_mixed_label_fleet_at_narrow_width() {
-        // Plan 087: in a mixed Linux/Windows fleet, the Linux system
+        // In a mixed Linux/Windows fleet, the Linux system
         // is the one most likely to push the natural suffix past the
         // quarter-width boundary. Compact mode must engage fleet-wide
         // (not just on the wide-suffix system) so the bracket columns
@@ -1348,7 +1329,7 @@ mod tests {
 
     #[test]
     fn disk_suffix_uses_total_not_available_when_they_differ() {
-        // Plan 085: The percentage is computed against `used/total`, so the
+        // The percentage is computed against `used/total`, so the
         // slash denominator must match `total_bytes`, not `available_bytes`,
         // even when explicit caller-available capacity differs from the
         // filesystem reservation semantics.
@@ -1388,7 +1369,7 @@ mod tests {
     #[test]
     fn disk_suffix_uses_total_when_drive_falls_back_to_total_minus_used() {
         // The compatibility fallback (`total_bytes - used_bytes`) must
-        // remain untouched by Plan 085: it is computed downstream only when
+        // remain untouched: it is computed downstream only when
         // `available_bytes` is `None`. The aggregate still uses total as the
         // slash denominator.
         use crate::normalized::NormalizedDrive;

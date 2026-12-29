@@ -1,18 +1,5 @@
-//! Read-only local diagnostic status for `greggd status`.
-//!
-//! `status` composes information Gregg already computes: the resolved
-//! config path and bind address, the binary version, the authoritative
-//! bounded `/v2/healthz` probe shared with `croncheck`, and the detected
-//! startup-manager state. It never starts, stops, restarts, installs, or
-//! mutates configuration or service-manager state, and it never invokes
-//! `sudo` or authorization.
-//!
-//! Exit contract: exit 0 when a valid Gregg health endpoint answered
-//! (`ready`, `warming`, or `failed` — the same "running" definition
-//! `croncheck` uses); nonzero when configuration is invalid/unreadable or
-//! no valid Gregg endpoint answered (see [`status_is_present`]). The printed
-//! report always shows the classification, so `failed` health is visible
-//! even though the endpoint counts as present.
+//! Read-only local diagnostics for `greggd status`.
+//! Probe authority, exit classification, and CLI behavior are documented in `architecture/greggd-daemon.md`.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -54,7 +41,7 @@ pub fn health_token(health: HealthProbe) -> &'static str {
 ///
 /// `probe` receives the loopback probe target derived from `config`
 /// (wildcards become loopback, as in `croncheck`) and returns the
-/// classified health. Production callers pass [`crate::cli::probe_health`]
+/// classified health. Production callers pass `probe_health`
 /// and [`crate::startup::startup_state`].
 pub fn gather_status(
     config: &Config,

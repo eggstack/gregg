@@ -1,17 +1,5 @@
-//! macOS CPU counter parsing and delta normalization.
-//!
-//! Reads cumulative user, system, idle, and nice ticks from Mach
-//! `host_statistics` with `HOST_CPU_LOAD_INFO` and computes interval
-//! CPU busy percentage.
-//!
-//! macOS does not expose an aggregate CPU I/O-wait state. The normalized
-//! output always reports `iowait_pct = None`.
-//!
-//! ```text
-//! busy  = user + system + nice
-//! total = user + system + nice + idle
-//! usage_pct = delta(busy) / delta(total) * 100
-//! ```
+//! Derives macOS CPU utilization from Mach tick deltas; macOS has no aggregate I/O-wait metric.
+//! See `architecture/collectors.md`.
 
 use crate::error::CollectError;
 use crate::macos::ffi::RawCpuTicks;

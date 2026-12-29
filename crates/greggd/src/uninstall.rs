@@ -1,25 +1,5 @@
-//! Component-safe uninstall for the `greggd` daemon.
-//!
-//! `greggd uninstall` removes only the exact invoked daemon executable
-//! plus the Gregg-owned startup integration actually present for it.
-//! Configuration is preserved by default; `--purge` additionally removes
-//! the resolved daemon config (and the macOS daemon log). `--dry-run`
-//! plans without mutating anything.
-//!
-//! Ownership rules:
-//!
-//! - Startup artifacts are discovered independently (a stale systemd unit
-//!   plus a managed cron block are both removed); auto-detection alone
-//!   never hides an artifact.
-//! - Only canonical Gregg identities are addressed (`greggd` unit,
-//!   `com.eggstack.greggd` label, `# greggd managed watchdog` block,
-//!   `greggd` SCM registration). No process-name scanning, no `pkill`,
-//!   no PID files, no other users' crontabs, no recursive directory
-//!   removal, no user/group deletion.
-//! - Permissions are preflighted before any teardown mutation; nothing
-//!   invokes `sudo` internally.
-//! - An uncertain direct-stop outcome blocks binary deletion rather than
-//!   orphaning a running daemon.
+//! Exact-executable-aware `greggd uninstall` planning and teardown.
+//! Ownership, preflight, purge, and uncertain-stop rules are in `architecture/greggd-daemon.md` and `architecture/scripts-and-packaging.md`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -1049,7 +1029,7 @@ fn execute_plan(plan: &UninstallPlan) -> Result<(), UninstallError> {
 /// Retained for unit tests pinning plan classification; the production
 /// deletion gate re-probes the endpoint unconditionally (TOCTOU), so it no
 /// longer consults this predicate.
-#[allow(dead_code)]
+#[cfg(test)]
 fn managed_stop_performed(plan: &UninstallPlan) -> bool {
     (plan.systemd_teardown && plan.discovery.systemd_active)
         || (plan.launchd_teardown && plan.discovery.launchd_loaded)

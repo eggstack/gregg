@@ -1,12 +1,6 @@
-//! In-process source abstraction for procfs reads.
-//!
-//! Production code reads from `/proc/stat`, `/proc/loadavg`, `/proc/meminfo`,
-//! `/proc/sys/kernel/{osrelease,hostname}`, `/sys/devices/system/cpu`, and
-//! `/etc/os-release` through the [`ProcSource::production`] constructor.
-//! Tests construct a [`ProcSource`] with explicit file contents so they can
-//! exercise edge cases without depending on the host `/proc` filesystem.
-//!
-//! No external commands are invoked for metrics collection.
+//! Procfs/sysfs source seam for Linux collection and fixture-driven tests.
+//! Metrics are read in-process; CPU-list identities remain bounded and are not treated as dense indexes.
+//! See `architecture/collectors.md`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -16,7 +10,7 @@ use std::sync::Arc;
 
 use crate::error::{CollectError, CollectErrorKind};
 
-/// Plan 146: maximum number of distinct CPU identities Gregg will materialize
+/// Maximum number of distinct CPU identities Gregg will materialize
 /// from a single CPU-list source file.
 ///
 /// This is a *cardinality* bound, not a maximum numeric CPU ID. Linux CPU
@@ -67,7 +61,7 @@ pub trait FileSource: Send + Sync + std::fmt::Debug {
     }
 }
 
-/// Plan 145: parsed CPU identity set, bounded by [`MAX_CPU_SET_MEMBERS`].
+/// Parsed CPU identity set, bounded by [`MAX_CPU_SET_MEMBERS`].
 ///
 /// Implements the cpulist grammar accepted by `affected_cpus`,
 /// `related_cpus`, and `online`: single IDs, comma- or whitespace-separated
@@ -75,7 +69,7 @@ pub trait FileSource: Send + Sync + std::fmt::Debug {
 /// sparse Linux CPU numbering is represented without remapping or clamping.
 /// The set keeps its members sorted so intersections are deterministic.
 ///
-/// Plan 146: this type is private to the Linux source implementation. It is
+/// This type is private to the Linux source implementation. It is
 /// an internal representation detail, not part of Gregg's reusable API.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CpuIdSet {
@@ -101,7 +95,7 @@ impl CpuIdSet {
     }
 }
 
-/// Plan 145: cached Linux `CPUFreq` policy structure.
+/// Cached Linux `CPUFreq` policy structure.
 ///
 /// Membership is structural (the `related_cpus` identity set) while
 /// `cpuinfo_cur_freq` / `scaling_cur_freq` are current values read every
@@ -125,10 +119,7 @@ pub struct CpuFreqStructuralCache {
 }
 
 impl CpuFreqStructuralCache {
-    /// Plan 146: static intersection count between two identity sets, using
-    /// the smaller set as the iteration driver so the result is
-    /// `O(min(|a|, |b|))`. Private because the live weighting decision is an
-    /// internal implementation detail.
+    /// Count shared identities by iterating the smaller set.
     fn intersection_count(a: &CpuIdSet, b: &CpuIdSet) -> usize {
         if a.len() <= b.len() {
             a.iter().filter(|id| b.contains(*id)).count()
@@ -228,7 +219,7 @@ impl ProcSource {
         self
     }
 
-    /// Plan 141: switch the stat path on a live collector without
+    /// Switch the stat path on a live collector without
     /// requiring unique ownership of the inner fixture source.
     #[cfg(test)]
     pub fn set_stat_path(&mut self, path: PathBuf) {
@@ -273,7 +264,7 @@ impl ProcSource {
         self.cpu_frequency_hz_with_cache(&mut cold_cache)
     }
 
-    /// Plan 145: structural `CPUFreq` cache with live online-membership.
+    /// Structural `CPUFreq` cache with live online-membership.
     ///
     /// Policy-root enumeration and current-frequency reads stay live every
     /// sample. The cached `related_cpus` identity set is reused only while
@@ -296,7 +287,7 @@ impl ProcSource {
             .collect();
         eligible.sort();
 
-        // Plan 145: the global online set is the single live dynamic input;
+        // The global online set is the single live dynamic input;
         // a failed read fails closed to the legacy membership path so we
         // never reuse stale dynamic weights.
         let Some(online) = self.read_online_cpus() else {
@@ -332,7 +323,7 @@ impl ProcSource {
         for policy in &eligible {
             let weight = match cache.related.get(policy) {
                 Some(related) => CpuFreqStructuralCache::intersection_count(related, &online),
-                // Plan 145: per-policy fail-closed fallback when structural
+                // Per-policy fail-closed fallback when structural
                 // membership cannot be read or parsed.
                 None => self.cpufreq_policy_weight(policy),
             };
@@ -351,7 +342,7 @@ impl ProcSource {
         u64::try_from(weighted_sum.checked_div(weight_sum)?).ok()
     }
 
-    /// Plan 145: legacy live-membership fallback.
+    /// Legacy live-membership fallback.
     ///
     /// Used when the global online source is unreadable so we never reuse
     /// stale dynamic weights after the authoritative input is missing.
@@ -375,7 +366,7 @@ impl ProcSource {
         u64::try_from(weighted_sum.checked_div(weight_sum)?).ok()
     }
 
-    /// Plan 145: read the global `/sys/devices/system/cpu/online` set.
+    /// Read the global `/sys/devices/system/cpu/online` set.
     fn read_online_cpus(&self) -> Option<CpuIdSet> {
         let raw = self
             .inner
@@ -384,7 +375,7 @@ impl ProcSource {
         parse_cpu_list_ids(&raw)
     }
 
-    /// Plan 145: read a policy's structural `related_cpus` membership.
+    /// Read a policy's structural `related_cpus` membership.
     fn read_related_cpus(&self, policy: &Path) -> Option<CpuIdSet> {
         let raw = self
             .inner
@@ -393,7 +384,7 @@ impl ProcSource {
         parse_cpu_list_ids(&raw)
     }
 
-    /// Plan 146: legacy live-membership policy weight.
+    /// Legacy live-membership policy weight.
     ///
     /// Preserves the pre-Plan-141 sequence `affected_cpus -> related_cpus ->
     /// bounded default`, but derives each weight from the parsed identity set
@@ -412,7 +403,7 @@ impl ProcSource {
         }
     }
 
-    /// Plan 146: membership weight taken from a policy's `related_cpus`.
+    /// Membership weight taken from a policy's `related_cpus`.
     fn cpufreq_related_cpus_weight(&self, policy: &Path) -> Option<usize> {
         let raw = self
             .inner
@@ -768,7 +759,7 @@ fn map_io_error(path: &Path, err: io::Error) -> CollectError {
     }
 }
 
-/// Plan 141: deterministic source-call accounting.
+/// Deterministic source-call accounting.
 ///
 /// Counts fixture reads per absolute path so steady-state versus
 /// topology-change behavior can be asserted structurally without timing.
@@ -874,7 +865,7 @@ impl MemorySource {
         self.logical_cores = Some(cores);
     }
 
-    /// Plan 141: snapshot of deterministic fixture call counts.
+    /// Snapshot of deterministic fixture call counts.
     #[cfg(test)]
     #[must_use]
     pub fn call_counts(&self) -> CallCounts {
@@ -1002,22 +993,8 @@ fn parse_link_speed(raw: Option<String>) -> Option<u64> {
     mbps.checked_mul(1_000_000)
 }
 
-/// Plan 146: parse a Linux CPU list into a bounded set of CPU identities.
-///
-/// Accepts the kernel cpulist grammar Gregg already supports: single IDs,
-/// comma- or whitespace-separated values, and inclusive ranges. CPU numbers
-/// are identities rather than dense positions, so each ID is preserved
-/// exactly; nothing is remapped, clamped, or otherwise interpreted as a
-/// count-derived index.
-///
-/// The list is accepted only when it yields at most
-/// [`MAX_CPU_SET_MEMBERS`] distinct identities. The whole list is rejected
-/// (never silently truncated) when a token or range is reversed, when an ID
-/// overflows `u32`, when the input is empty or malformed, or when adding a
-/// token or range would exceed the member bound. An oversized declared
-/// range is rejected from its own span before any member is materialized, so
-/// cost is bounded by the accepted cardinality rather than by an
-/// attacker-controlled byte length.
+/// Parse Linux cpulist syntax into at most [`MAX_CPU_SET_MEMBERS`] exact CPU identities.
+/// Reject malformed/reversed/overflowing ranges and oversized spans without truncation or materializing excess members.
 fn parse_cpu_list_ids(raw: &str) -> Option<CpuIdSet> {
     let mut ids = BTreeSet::new();
     let bound = MAX_CPU_SET_MEMBERS as u64;
@@ -1227,14 +1204,7 @@ mod tests {
         );
     }
 
-    /// An unreadable or unparseable `flags` file leaves loopback status
-    /// *unknown*, and an unknown interface must not join the aggregate.
-    ///
-    /// Defaulting the failed read to `0` classified every such interface as a
-    /// non-loopback member, and because `lo` has no `master` symlink that
-    /// folded loopback traffic into the fleet-wide aggregate on any host where
-    /// `/proc/net/dev` is readable but `/sys/class/net/<if>/flags` is not —
-    /// `/sys` masked or unmounted, or `EACCES` on a hardened host.
+    /// Unreadable flags leave loopback status unknown; unknown interfaces must not join aggregate capacity.
     #[test]
     fn unreadable_interface_flags_do_not_make_an_unknown_link_an_aggregate_member() {
         let net_dev = "Inter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast |bytes packets errs drop fifo colls carrier compressed\nlo: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0\neth0: 300 0 0 0 0 0 0 0 400 0 0 0 0 0 0 0\n";
@@ -1304,14 +1274,7 @@ mod tests {
         );
     }
 
-    /// `logical_cores` is the kernel's core count, not the calling process's
-    /// CPU allotment.
-    ///
-    /// The wire field is documented as *"Number of logical CPU cores available
-    /// to the kernel"*, but it was sourced from
-    /// `std::thread::available_parallelism`, which honours a `taskset` mask or
-    /// cpuset: a restricted daemon published `logical_cores: 1` on a 16-core
-    /// machine, disagreeing with the Windows collector's kernel total.
+    /// `logical_cores` is the kernel-visible count, independent of `taskset` or cpuset process limits.
     #[test]
     fn logical_core_count_ignores_the_process_cpu_allotment() {
         // sysfs: the kernel's own online-CPU list wins over the allotment.
@@ -1372,7 +1335,7 @@ mod tests {
     // ===== Source-call accounting and CPUFreq structural cache =====
 
     #[test]
-    fn plan141_source_call_accounting_covers_hot_paths() {
+    fn source_call_accounting_covers_hot_paths() {
         let mut mem = MemorySource::new().with_logical_cores(4);
         for (path, content) in [
             ("/proc/stat", "cpu  100 0 50 8000 30 5 2 1 0 0\n"),
@@ -1423,10 +1386,11 @@ mod tests {
     }
 
     #[test]
-    fn plan141_steady_cpufreq_avoids_membership_reads_but_stays_live() {
+    fn steady_cpufreq_avoids_membership_reads_but_stays_live() {
         // Rebuild the CPUFreq fixture here with a shared probe so call
         // counts stay observable (`source_with` moves its map).
-        // `plan141_cpufreq_source` documents the canonical fixture shape.
+        // shape is the canonical one: two policies, each with its own
+        // `related_cpus` set, over a fully online machine.
         let mut mem = MemorySource::new().with_logical_cores(4);
         for (path, content) in [
             ("/sys/devices/system/cpu/online", "0-3\n"),
@@ -1489,7 +1453,7 @@ mod tests {
     }
 
     #[test]
-    fn plan141_cpufreq_policy_and_core_changes_force_refresh() {
+    fn cpufreq_policy_and_core_changes_force_refresh() {
         let mut mem = MemorySource::new().with_logical_cores(4);
         mem.add_file("/sys/devices/system/cpu/online", "0-3\n");
         mem.add_file(
@@ -1544,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn plan141_once_lock_pattern_retries_failure_then_caches_success() {
+    fn once_lock_pattern_retries_failure_then_caches_success() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let cell: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1598,7 +1562,7 @@ mod tests {
     }
 
     #[test]
-    fn plan145_same_count_membership_swap_changes_weighted_average() {
+    fn same_count_membership_swap_changes_weighted_average() {
         let mut mem = cpufreq_two_policy_fixture();
         mem.add_file("/sys/devices/system/cpu/online", "0-1\n");
         let mut source = ProcSource::for_memory(mem);
@@ -1653,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn plan145_ordinary_steady_state_keeps_live_current_freq_and_online() {
+    fn ordinary_steady_state_keeps_live_current_freq_and_online() {
         let mut mem = cpufreq_two_policy_fixture();
         mem.add_file("/sys/devices/system/cpu/online", "0-3\n");
         let probe = mem.clone();
@@ -1699,7 +1663,7 @@ mod tests {
     }
 
     #[test]
-    fn plan145_policy_topology_change_invalidates_structural_cache() {
+    fn policy_topology_change_invalidates_structural_cache() {
         let mut mem = cpufreq_two_policy_fixture();
         mem.add_file("/sys/devices/system/cpu/online", "0-3\n");
         let mut source = ProcSource::for_memory(mem);
@@ -1757,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn plan145_online_set_failure_falls_back_to_live_membership() {
+    fn online_set_failure_falls_back_to_live_membership() {
         let mut mem = cpufreq_two_policy_fixture();
         mem.add_file("/sys/devices/system/cpu/online", "0-3\n");
         let mut source = ProcSource::for_memory(mem);
@@ -1801,7 +1765,7 @@ mod tests {
     }
 
     #[test]
-    fn plan145_zero_online_policy_does_not_distort_weighted_average() {
+    fn zero_online_policy_does_not_distort_weighted_average() {
         let mut mem = MemorySource::new().with_logical_cores(4);
         mem.add_file("/sys/devices/system/cpu/online", "0-1\n");
         mem.add_file(
@@ -1834,7 +1798,7 @@ mod tests {
     }
 
     #[test]
-    fn plan145_per_policy_related_cpus_failure_uses_legacy_weight() {
+    fn per_policy_related_cpus_failure_uses_legacy_weight() {
         let mut mem = cpufreq_two_policy_fixture();
         mem.add_file("/sys/devices/system/cpu/online", "0-3\n");
         // Drop policy0's related_cpus so the cache cannot use it; the
@@ -1856,7 +1820,7 @@ mod tests {
     }
 
     #[test]
-    fn plan145_cpulist_parser_supports_single_id_comma_range_whitespace() {
+    fn cpulist_parser_supports_single_id_comma_range_whitespace() {
         let ids = parse_cpu_list_ids("0-3\n").expect("parseable");
         assert_eq!(ids.len(), 4);
         assert!(ids.contains(0));
@@ -1889,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn plan146_cpulist_accepts_exactly_max_members_and_rejects_one_more() {
+    fn cpulist_accepts_exactly_max_members_and_rejects_one_more() {
         let at_bound = parse_cpu_list_ids(&dense_range_list(0, 8_191)).expect("bounded accept");
         assert_eq!(at_bound.len(), MAX_CPU_SET_MEMBERS);
 
@@ -1901,7 +1865,7 @@ mod tests {
     }
 
     #[test]
-    fn plan146_cpulist_preserves_sparse_high_cpu_identities() {
+    fn cpulist_preserves_sparse_high_cpu_identities() {
         let sparse = parse_cpu_list_ids("0,2,10000").expect("sparse list parses");
         assert_eq!(sparse.len(), 3);
         assert_eq!(sparse.iter().collect::<Vec<_>>(), vec![0, 2, 10_000]);
@@ -1919,7 +1883,7 @@ mod tests {
     }
 
     #[test]
-    fn plan146_cpulist_rejects_oversized_range_without_materializing_members() {
+    fn cpulist_rejects_oversized_range_without_materializing_members() {
         // A declared range far beyond the member bound fails from its span,
         // so no 8192/8193-member partial set is ever constructed.
         assert!(parse_cpu_list_ids("0-999999").is_none());
@@ -1935,7 +1899,7 @@ mod tests {
     }
 
     #[test]
-    fn plan146_cpulist_rejects_reversed_overflow_and_malformed_input() {
+    fn cpulist_rejects_reversed_overflow_and_malformed_input() {
         assert!(parse_cpu_list_ids("5-2").is_none());
         assert!(parse_cpu_list_ids("0-1,4-3").is_none());
         // Values beyond the ordinary Linux CPU index width are rejected
@@ -1953,7 +1917,7 @@ mod tests {
     }
 
     #[test]
-    fn plan146_cpulist_duplicates_count_distinct_members_only() {
+    fn cpulist_duplicates_count_distinct_members_only() {
         let repeated = parse_cpu_list_ids("0-3,0-3,2,2-3").expect("duplicates parse");
         assert_eq!(repeated.len(), 4);
         assert_eq!(repeated.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
@@ -1970,7 +1934,7 @@ mod tests {
     }
 
     #[test]
-    fn plan146_legacy_fallback_weight_is_unbounded_by_core_count() {
+    fn legacy_fallback_weight_is_unbounded_by_core_count() {
         // Sparse membership whose identities exceed the online/logical core
         // count must not be dropped: the fallback weight is the distinct
         // identity count, not a clamp to the core count.
@@ -2046,7 +2010,7 @@ mod tests {
     }
 
     #[test]
-    fn plan146_sparse_related_cpus_keeps_identity_weight_in_structural_path() {
+    fn sparse_related_cpus_keeps_identity_weight_in_structural_path() {
         // Structural membership with sparse identities intersects against the
         // live online set by identity, so a CPU whose number exceeds the
         // host core count still contributes its own weight.

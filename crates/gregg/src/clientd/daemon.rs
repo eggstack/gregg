@@ -1,46 +1,7 @@
-//! Plan 164: the per-config Gregg client daemon.
+//! Per-config foreground daemon owning polling, fleet reduction, `EggPool` work,
+//! config reload, and complete state publication to local IPC frontends.
 //!
-//! `gregg daemon run` is a foreground process that owns everything derived
-//! from the network for one configuration file: the endpoint HTTP client, the
-//! poll scheduler and its generation loop, normalized fleet state, the
-//! `EggPool` worker, and the `Ctrl-R` config-reload boundary. Frontends attach
-//! over local IPC and receive complete state documents.
-//!
-//! # Why the split exists
-//!
-//! A TUI that owns its own poller multiplies the fleet's request budget by the
-//! number of open windows, and closing one window silently stops a fraction of
-//! what the operator is watching. Moving ownership here means closing every TUI
-//! changes nothing about polling, and a second window costs a socket rather
-//! than a poll generation.
-//!
-//! # Fan-out discipline
-//!
-//! State is published through a [`watch`] channel, which is a *latest value*
-//! slot rather than a queue. A frontend that cannot keep up observes a newer
-//! generation and skips the ones it missed, which is safe because every
-//! document is complete and self-contained. The alternative — queueing each
-//! generation per frontend — would let one slow window hold memory
-//! proportional to fleet size times poll cadence, and would let it delay
-//! publication for everyone else.
-//!
-//! Each document is serialized **once**, at publication time, and every
-//! frontend is handed the same bytes. Serialization therefore costs the same
-//! with one TUI open as with five, which is the same discipline `greggd`
-//! already uses for its scheduler publication cell.
-//!
-//! Control acknowledgements are the one non-latest-state message, because a
-//! caller needs a definite answer. They ride a small per-connection channel
-//! rather than the shared slot, so one frontend's request cannot displace
-//! another's state.
-//!
-//! # Failure semantics
-//!
-//! Losing every frontend is not a reason to stop. The daemon keeps polling
-//! with no TUI attached, because continuous background observation is the
-//! point of the architecture. A dead poll or `EggPool` task *is* a reason to
-//! stop: continuing would publish stale state indefinitely, which is
-//! indistinguishable from a healthy fleet that happens not to be changing.
+//! Fan-out and failure semantics are governed by `architecture/gregg-client.md`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -52,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use crate::clientd::identity::ClientDaemonIdentity;
 use crate::clientd::ipc::{self, BoundEndpoint, Connection, TransportError};
 use crate::clientd::protocol::{
-    encode_frame, DaemonRequest, FrontendFrame, HelloPayload, PROTOCOL_VERSION,
+    encode_frame, DaemonRequest, FrontendFrame, HelloPayload, VersionMismatchPayload,
+    PROTOCOL_VERSION,
 };
 use crate::clientd::snapshot::FrontendSnapshot;
 use crate::config::{ConfigError, ConfigStore};
@@ -103,6 +65,13 @@ const READ_BUFFER_BYTES: usize = 8192;
 /// `ConnectNamedPipe` returns as soon as the cancellation is marked. The bound
 /// exists so a transport regression fails as a bounded error instead of a hang.
 const ACCEPT_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// How long the accept loop waits before retrying a transient accept failure.
+///
+/// Descriptor exhaustion (`EMFILE`) clears as soon as another connection
+/// closes, so the daemon has to survive it: stopping the accept loop would
+/// leave a live daemon that no frontend can ever reach.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// How many buffered state documents `stop` skips while looking for the
 /// acknowledgement to its own request.
@@ -204,6 +173,16 @@ pub enum DaemonError {
     /// The `EggPool` worker task died.
     #[error("the EggPool worker stopped unexpectedly")]
     EggpoolWorkerStopped,
+    /// The cron worker task died, so the cron plane can no longer advance.
+    #[error("the cron worker stopped unexpectedly")]
+    CronWorkerStopped,
+    /// The accept loop stopped, so no frontend can attach any more.
+    ///
+    /// The daemon would otherwise keep polling and publishing documents that
+    /// no new frontend can ever receive, which an operator cannot tell apart
+    /// from a healthy daemon that nobody has connected to.
+    #[error("the client daemon stopped accepting frontends: {0}")]
+    AcceptStopped(String),
 }
 
 /// What a closed poll or `EggPool` channel means.
@@ -241,7 +220,7 @@ impl DaemonError {
 
 /// Run the client daemon in the foreground until `cancel` fires.
 ///
-/// This never forks or self-daemonizes: a supervisor (or Plan 165's user
+/// This never forks or self-daemonizes: a supervisor (or user
 /// startup registration) owns the process lifetime, and a test harness can
 /// drive it directly.
 pub async fn run_daemon(
@@ -312,10 +291,14 @@ pub async fn run_daemon(
     // Taken before the listener is moved into the accept task: that task is the
     // only other owner of the listener, and shutdown is driven from here.
     let accept_stop = listener.stop_handle();
+    // A permanent accept failure ends the daemon instead of retiring the
+    // accept loop behind the operator's back. The channel is bounded at one
+    // because the loop reports at most once, by ending.
+    let (fatal_tx, mut fatal_rx) = mpsc::channel::<DaemonError>(1);
     let mut accept_task = tokio::spawn({
         let hub = Arc::clone(&hub);
         let cancel = tasks.clone();
-        async move { accept_loop(listener, hub, cancel).await }
+        async move { accept_loop(listener, hub, cancel, fatal_tx).await }
     });
 
     // The scheduler plane runs whether or not a TUI is attached, because
@@ -352,6 +335,7 @@ pub async fn run_daemon(
             &scheduler_tx,
             &mut request_rx,
             &mut cron_rx,
+            &mut fatal_rx,
             &cancel,
             &tasks,
         )
@@ -473,6 +457,7 @@ impl Engine {
         scheduler_tx: &mpsc::Sender<SchedulerCommand>,
         request_rx: &mut mpsc::Receiver<Inbound>,
         cron_rx: &mut mpsc::Receiver<crate::clientd::cron::CronObservation>,
+        fatal_rx: &mut mpsc::Receiver<DaemonError>,
         cancel: &CancellationToken,
         tasks: &CancellationToken,
     ) -> Result<(), DaemonError> {
@@ -551,13 +536,49 @@ impl Engine {
                 // than in the worker, because this is where the current
                 // configuration lives: the worker knows what it polled, and only
                 // the fleet knows what is still configured.
-                Some(observation) = cron_rx.recv() => {
+                maybe = cron_rx.recv() => {
+                    let Some(observation) = maybe else {
+                        // The cron worker holds its sender for as long as the
+                        // task lives, so a closed channel means the task
+                        // *ended*. Under shutdown that is orderly; otherwise
+                        // the cron plane is dead, and retiring the receiver
+                        // would freeze cron state for good — indistinguishable
+                        // from a system that simply has no cron jobs.
+                        match task_ended(
+                            cancel.is_cancelled() || tasks.is_cancelled(),
+                            DaemonError::CronWorkerStopped,
+                        ) {
+                            Ok(control) => stop = control,
+                            Err(fatal) => return Err(fatal),
+                        }
+                        continue;
+                    };
                     // Silently on purpose, like every other best-effort nudge
                     // in this daemon: a discarded answer is not an operator
                     // problem, and the frontend never learns that a repoint
                     // happened.
                     if fleet.accepts_cron_observation(&observation) {
                         dirty |= observation.apply(&mut fleet.cron);
+                    }
+                }
+
+                // The accept loop reported a permanent failure, or ended
+                // without one. Either way no frontend can attach any more,
+                // so the daemon stops rather than serving documents that no
+                // new window can ever receive.
+                maybe = fatal_rx.recv() => {
+                    let reason = maybe.map_or_else(
+                        || "the accept loop ended".to_owned(),
+                        |error| error.to_string(),
+                    );
+                    // Under shutdown the accept loop ends without a reason,
+                    // and that is orderly.
+                    match task_ended(
+                        cancel.is_cancelled() || tasks.is_cancelled(),
+                        DaemonError::AcceptStopped(reason),
+                    ) {
+                        Ok(control) => stop = control,
+                        Err(fatal) => return Err(fatal),
                     }
                 }
 
@@ -935,7 +956,15 @@ async fn recv_opt<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
 }
 
 /// Accept connections until cancelled.
-async fn accept_loop(mut listener: ipc::Listener, hub: Arc<Hub>, cancel: CancellationToken) {
+///
+/// A permanent failure is reported to the engine rather than swallowed: the
+/// daemon must not keep polling with no way for a frontend to attach.
+async fn accept_loop(
+    mut listener: ipc::Listener,
+    hub: Arc<Hub>,
+    cancel: CancellationToken,
+    fatal: mpsc::Sender<DaemonError>,
+) {
     let mut next_subscriber = 1_u64;
     loop {
         if cancel.is_cancelled() {
@@ -957,9 +986,49 @@ async fn accept_loop(mut listener: ipc::Listener, hub: Arc<Hub>, cancel: Cancell
             // A pipe instance can legitimately be taken by a client that
             // disconnects between instance creation and the connect call.
             Err(TransportError::Disconnected) => {}
-            Err(_) => return,
+            Err(TransportError::Io(error)) => {
+                // Descriptor exhaustion clears on its own, so the loop retries
+                // instead of retiring: a daemon that stopped accepting would
+                // keep polling for a frontend that can never reach it.
+                if accept_error_is_transient(&error) {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                    }
+                    continue;
+                }
+                let _ = fatal.try_send(DaemonError::AcceptStopped(error.to_string()));
+                return;
+            }
+            Err(other) => {
+                let _ = fatal.try_send(DaemonError::AcceptStopped(other.to_string()));
+                return;
+            }
         }
     }
+}
+
+/// Whether an accept failure is transient and worth retrying.
+///
+/// `EMFILE`/`ENFILE` are the interesting ones: the descriptor table is
+/// full, it drains as soon as another connection closes, and the daemon must
+/// not read that as a reason to stop accepting frontends for the rest of its
+/// life.
+fn accept_error_is_transient(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        return matches!(
+            code,
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOMEM
+                | libc::ENOBUFS
+                | libc::EINTR
+                | libc::ECONNABORTED
+                | libc::EAGAIN
+        );
+    }
+    matches!(error.kind(), std::io::ErrorKind::Interrupted)
 }
 
 /// Serve one frontend for its whole lifetime.
@@ -968,12 +1037,29 @@ async fn serve(mut connection: Connection, hub: Arc<Hub>, subscriber: u64) {
         // One frontend's protocol failure is that frontend's problem. The
         // daemon keeps polling and other frontends keep their state.
         //
+        // A version disagreement is the one failure the frontend has to be
+        // told about specifically: it is what separates "this daemon is older,
+        // and may be replaced" from "this daemon is newer," which must be
+        // left running. A generic protocol error loses that distinction, and
+        // the frontend then treats the peer as foreign and refuses to rotate
+        // an owned daemon it could have replaced.
+        //
         // The write is best-effort: a frontend that has already gone away
         // cannot be told anything, and that is not a second failure worth
         // reporting over the first.
-        let _ = connection.write_frame(&FrontendFrame::ProtocolError {
-            message: error.to_string(),
-        });
+        let frame = match &error {
+            TransportError::VersionMismatch { daemon, frontend } => {
+                FrontendFrame::VersionMismatch(VersionMismatchPayload {
+                    frontend: *frontend,
+                    daemon: *daemon,
+                    daemon_id: hub.daemon_id.clone(),
+                })
+            }
+            _ => FrontendFrame::ProtocolError {
+                message: error.to_string(),
+            },
+        };
+        let _ = connection.write_frame(&frame);
     }
     // A departed frontend must stop shaping the `EggPool` worker, or the
     // worker would stay activated for a window nobody is watching.
@@ -1166,11 +1252,11 @@ pub struct Attachment {
 
 /// Attach to the client daemon for one configuration.
 ///
-/// Plan 164's contract is narrow on purpose. A frontend that cannot reach a
+/// The contract is narrow on purpose. A frontend that cannot reach a
 /// compatible daemon must **fail** rather than quietly resume direct remote
 /// polling: a silent fallback would recreate the duplicate ownership this
 /// architecture removes, and would hide the daemon's failure from the operator
-/// entirely. Plan 165 turns an *absent* endpoint into a bounded lazy launch; it
+/// entirely. An *absent* endpoint becomes a bounded lazy launch; it
 /// does not relax anything here.
 pub async fn attach(
     identity: &ClientDaemonIdentity,
@@ -1373,7 +1459,7 @@ pub fn empty_document() -> FrontendSnapshot {
 
 /// The daemon test harness, shared by every platform.
 ///
-/// Plan 169 found the Windows half of this module had never been compiled,
+/// The Windows half of this module had never been compiled,
 /// because the whole module sat behind `#[cfg(unix)]` for a reason that turned
 /// out to be three lines: a raw-`UnixStream` byte-ordering probe, a socket-file
 /// unlink assertion, and nothing else. Everything here — the temporary config,
@@ -1586,7 +1672,7 @@ mod test_support {
     /// A fully-counting remote: serves metrics *and* both scheduler routes and
     /// records how many times each was asked.
     ///
-    /// Plan 167's primary architectural proof needs request counts, not
+    /// The primary architectural proof needs request counts, not
     /// publication counts. Two subscribers receiving the same generation only
     /// shows the fan-out is shared; it does not show the *remote* was not
     /// polled twice.
@@ -2553,7 +2639,7 @@ mod tests {
 
     #[tokio::test]
     async fn several_windows_cost_the_fleet_exactly_one_polling_plane() {
-        // Plan 167's primary architectural proof. The remote is counted, not the
+        // The primary architectural proof. The remote is counted, not the
         // publication, because a shared generation is necessary but not
         // sufficient: two frontends polling in parallel would still share
         // generations while doubling the fleet's requests.
@@ -2905,6 +2991,49 @@ mod tests {
             !saw_snapshot,
             "a frontend for another config must never receive this daemon's state"
         );
+
+        running.shutdown().await;
+    }
+
+    /// A frontend on a different protocol version is told so explicitly.
+    ///
+    /// The daemon used to answer every handshake failure with a generic
+    /// protocol error, which is indistinguishable from a refusal for any
+    /// other reason. The frontend's documented rotation depends on the
+    /// difference: an *older* owned daemon may be replaced, a *newer* one must
+    /// be left running. A generic error loses that distinction, so the
+    /// frontend treated the peer as foreign and refused to rotate a daemon it
+    /// could have replaced.
+    #[tokio::test]
+    async fn a_version_mismatch_is_answered_with_the_mismatch_frame() {
+        let dir = TempDir::new("version-mismatch");
+        let running = Running::start(&dir, write_empty_config(&dir));
+        running.ready().await;
+
+        let mut link = FrontendLink::connect(&running.identity.candidates()).expect("connects");
+        link.send(&crate::clientd::protocol::DaemonRequest::Handshake {
+            protocol_version: PROTOCOL_VERSION + 1,
+            version: "test".to_owned(),
+            daemon_id: running.identity.id().to_owned(),
+        })
+        .expect("writes");
+        let (_sender, mut frames) = link.split();
+
+        let mut mismatch = None;
+        for _ in 0..50 {
+            match frames.next().await {
+                Ok(FrontendFrame::VersionMismatch(payload)) => {
+                    mismatch = Some(payload);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let payload = mismatch.expect("the daemon must name the version disagreement");
+        assert_eq!(payload.daemon, PROTOCOL_VERSION);
+        assert_eq!(payload.frontend, PROTOCOL_VERSION + 1);
+        assert_eq!(payload.daemon_id, running.identity.id().to_owned());
 
         running.shutdown().await;
     }
@@ -3332,6 +3461,181 @@ mod tests {
         ));
         assert!(DaemonError::SchedulerStopped.is_fatal());
         assert!(DaemonError::EggpoolWorkerStopped.is_fatal());
+        assert!(DaemonError::CronWorkerStopped.is_fatal());
+        assert!(DaemonError::AcceptStopped(String::new()).is_fatal());
+    }
+
+    /// A dead cron worker stops the daemon instead of freezing the cron plane.
+    ///
+    /// The engine's cron arm read `Some(observation) = cron_rx.recv()`. A
+    /// closed channel never matches that pattern, so the branch was disabled
+    /// and the cron plane froze for good: the daemon kept publishing, and
+    /// nothing in the document said the cron state could no longer advance.
+    #[tokio::test]
+    async fn a_dead_cron_task_stops_the_daemon() {
+        let dir = TempDir::new("cron-worker-stopped");
+        let store = write_empty_config(&dir);
+        let config = store.load_existing().expect("loads");
+        let (snapshots, _) = watch::channel(
+            encode_document(
+                &FleetState::from_config(&config),
+                1,
+                &CronIntents::default(),
+            )
+            .expect("encodes"),
+        );
+        let (requests, mut request_rx) = mpsc::channel(1);
+        let hub = Arc::new(Hub {
+            snapshots,
+            requests,
+            intents: Arc::new(Mutex::new(EggpoolIntents::default())),
+            cron_intents: Arc::new(Mutex::new(CronIntents::default())),
+            cron_endpoints: Arc::new(Mutex::new(Vec::new())),
+            cron_reload: Arc::new(Notify::new()),
+            daemon_id: "test".to_owned(),
+            shutdown: CancellationToken::new(),
+        });
+        let mut fleet = FleetState::from_config(&config);
+        let mut engine = Engine {
+            generation: 0,
+            converged: None,
+            eggpool_worker: None,
+            eggpool_client: eggpool::EggpoolClient::new(Duration::from_secs(1)),
+            cron_dirty: false,
+            cron_revision: 0,
+            store: ConfigStore::new(dir.config_path()),
+        };
+
+        // The cron worker is gone: it held the only sender.
+        let (cron_tx, mut cron_rx) = mpsc::channel::<crate::clientd::cron::CronObservation>(1);
+        drop(cron_tx);
+        // Every other channel stays open, so the cron arm is the only one that
+        // can end the loop.
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel::<SchedulerCommand>(1);
+        let (_fatal_tx, mut fatal_rx) = mpsc::channel::<DaemonError>(1);
+        let mut batch_rx: Option<mpsc::Receiver<crate::poller::PollBatch>> = None;
+        let mut eggpool_results: Option<mpsc::Receiver<eggpool::EggpoolResult>> = None;
+        let cancel = CancellationToken::new();
+        let tasks = CancellationToken::new();
+
+        let result = engine
+            .run(
+                &hub,
+                &mut fleet,
+                &mut batch_rx,
+                &mut eggpool_results,
+                &scheduler_tx,
+                &mut request_rx,
+                &mut cron_rx,
+                &mut fatal_rx,
+                &cancel,
+                &tasks,
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(DaemonError::CronWorkerStopped)),
+            "a dead cron worker must stop the daemon, not freeze the cron plane"
+        );
+    }
+
+    /// A permanent accept failure stops the daemon.
+    ///
+    /// The daemon that cannot accept a frontend is still polling and still
+    /// publishing, so from the outside it looks exactly like a healthy daemon
+    /// nobody has connected to. The frontend, meanwhile, reports an endpoint
+    /// it cannot reach. Ending the daemon lets the next attach find an absent
+    /// endpoint and start a fresh one.
+    #[tokio::test]
+    async fn a_dead_accept_loop_stops_the_daemon() {
+        let dir = TempDir::new("accept-stopped");
+        let store = write_empty_config(&dir);
+        let config = store.load_existing().expect("loads");
+        let (snapshots, _) = watch::channel(
+            encode_document(
+                &FleetState::from_config(&config),
+                1,
+                &CronIntents::default(),
+            )
+            .expect("encodes"),
+        );
+        let (requests, mut request_rx) = mpsc::channel(1);
+        let hub = Arc::new(Hub {
+            snapshots,
+            requests,
+            intents: Arc::new(Mutex::new(EggpoolIntents::default())),
+            cron_intents: Arc::new(Mutex::new(CronIntents::default())),
+            cron_endpoints: Arc::new(Mutex::new(Vec::new())),
+            cron_reload: Arc::new(Notify::new()),
+            daemon_id: "test".to_owned(),
+            shutdown: CancellationToken::new(),
+        });
+        let mut fleet = FleetState::from_config(&config);
+        let mut engine = Engine {
+            generation: 0,
+            converged: None,
+            eggpool_worker: None,
+            eggpool_client: eggpool::EggpoolClient::new(Duration::from_secs(1)),
+            cron_dirty: false,
+            cron_revision: 0,
+            store: ConfigStore::new(dir.config_path()),
+        };
+
+        // The cron worker is alive, so the cron arm cannot end the loop.
+        let (_cron_tx, mut cron_rx) = mpsc::channel::<crate::clientd::cron::CronObservation>(1);
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel::<SchedulerCommand>(1);
+        let (fatal_tx, mut fatal_rx) = mpsc::channel::<DaemonError>(1);
+        fatal_tx
+            .try_send(DaemonError::AcceptStopped("accept failed".to_owned()))
+            .expect("the slot is free");
+        let mut batch_rx: Option<mpsc::Receiver<crate::poller::PollBatch>> = None;
+        let mut eggpool_results: Option<mpsc::Receiver<eggpool::EggpoolResult>> = None;
+        let cancel = CancellationToken::new();
+        let tasks = CancellationToken::new();
+
+        let result = engine
+            .run(
+                &hub,
+                &mut fleet,
+                &mut batch_rx,
+                &mut eggpool_results,
+                &scheduler_tx,
+                &mut request_rx,
+                &mut cron_rx,
+                &mut fatal_rx,
+                &cancel,
+                &tasks,
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(DaemonError::AcceptStopped(_))),
+            "a daemon that cannot accept a frontend must stop instead of polling in silence"
+        );
+    }
+
+    /// A transient accept failure is retried; a permanent one is not.
+    ///
+    /// Descriptor exhaustion clears as soon as another connection closes, so
+    /// the loop used to return on *any* accept error and leave a live daemon
+    /// that no frontend could ever reach.
+    #[test]
+    fn a_transient_accept_error_is_retried_and_a_permanent_one_is_not() {
+        assert!(
+            accept_error_is_transient(&std::io::Error::from_raw_os_error(libc::EMFILE)),
+            "a full descriptor table clears on its own"
+        );
+        assert!(
+            accept_error_is_transient(&std::io::Error::from_raw_os_error(libc::ENFILE)),
+            "a full system descriptor table clears on its own"
+        );
+        assert!(
+            !accept_error_is_transient(&std::io::Error::from_raw_os_error(libc::EBADF)),
+            "a closed descriptor never clears"
+        );
+        assert!(accept_error_is_transient(&std::io::Error::from(
+            std::io::ErrorKind::Interrupted
+        )));
     }
 
     #[tokio::test]
@@ -3426,7 +3730,7 @@ mod tests {
 
 /// The Windows half of the fan-out proof.
 ///
-/// Plan 168 closed the Windows transport but left "two TUIs on one Windows
+/// The Windows transport was closed but left "two TUIs on one Windows
 /// client daemon" argued from the shared code path rather than demonstrated,
 /// because the whole daemon harness sat behind `#[cfg(unix)]`. The harness is
 /// now platform-neutral, so these tests drive `run_daemon` and `attach` for
@@ -3614,7 +3918,7 @@ mod windows_tests {
         running.shutdown().await;
     }
 
-    /// Plan 171's regression test: the daemon process must actually exit.
+    /// Regression test: the daemon process must actually exit.
     ///
     /// `run_daemon` *returning* is not the claim. The claim is that the
     /// **runtime is released**, because `dispatch_daemon` drops the runtime as

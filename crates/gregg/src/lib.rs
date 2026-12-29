@@ -1,13 +1,7 @@
-//! `gregg` — compact keyboard-first terminal monitor.
-//!
-//! Polls [`greggd`](https://crates.io/crates/greggd) endpoints and renders
-//! per-system CPU, memory, swap, and disk usage in a live TUI built with
-//! [`ratatui`](https://crates.io/crates/ratatui).
-//!
-//! The crate exposes its internal modules as a library so that
-//! [docs.rs](https://docs.rs/gregg) can generate API documentation and
-//! downstream tools can reuse individual components (configuration,
-//! polling, state management, and rendering).
+//! `gregg` is a keyboard-driven terminal monitor for [`greggd`](https://crates.io/crates/greggd),
+//! built with [`ratatui`](https://crates.io/crates/ratatui). It exposes client
+//! components for configuration, polling, state, and rendering. See
+//! `architecture/gregg-client.md` for the client design.
 
 pub mod action;
 pub mod cli;

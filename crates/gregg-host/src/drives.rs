@@ -1,6 +1,6 @@
 //! Shared validation and bounding for native drive results.
 //!
-//! Bounds come from [`CollectionLimits`](crate::model::CollectionLimits)
+//! Bounds come from [`CollectionLimits`]
 //! instead of `gregg-protocol` constants.
 
 use crate::model::{CollectionLimits, DriveMetrics};

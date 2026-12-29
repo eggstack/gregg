@@ -1,13 +1,5 @@
-//! Schedule-validation determinism for configured maintenance jobs (Plan 158).
-//!
-//! Calendar satisfiability must be a pure function of the cron fields, so this
-//! binary holds a single test: it re-validates the same expressions under two
-//! different `TZ` values and proves the verdicts are identical. Running the
-//! cases in a dedicated binary also keeps the environment mutation from racing
-//! any other test that reads local time.
-//!
-//! Unix-only: the harness mutates the process environment, which is only
-//! meaningful for the POSIX `TZ` names this proof uses.
+//! Proves configured-job calendar satisfiability is independent of host timezone.
+//! A dedicated test binary isolates the process-wide `TZ` mutation; see `architecture/greggd-daemon.md`.
 
 #![cfg(unix)]
 

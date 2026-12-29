@@ -259,7 +259,7 @@ fn format_duration(value: f64) -> String {
 /// was hours ago is stale, and an unconditional "recently" states the opposite
 /// of what the footer exists to report.
 fn clock_text(at: Instant) -> String {
-    let age = at.saturating_duration_since(Instant::now());
+    let age = Instant::now().saturating_duration_since(at);
     let millis = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
     format!("for {}", crate::ui::cron::duration_label(millis))
 }
@@ -295,6 +295,7 @@ fn outcome_text(outcome: &EggpoolFetchOutcome) -> String {
             format!("API key environment variable {name} is not set")
         }
         EggpoolFetchOutcome::Unauthorized => "authentication required or key rejected".into(),
+        EggpoolFetchOutcome::InvalidApiKey => "invalid api key".into(),
         EggpoolFetchOutcome::Forbidden => "access forbidden".into(),
         EggpoolFetchOutcome::StatsUnavailable => {
             "stats unavailable — enable EggPool dashboard/statistics routes".into()
@@ -317,6 +318,28 @@ fn outcome_text(outcome: &EggpoolFetchOutcome) -> String {
 mod tests {
     use super::*;
     use crate::config::{Config, EggpoolEntry, EggpoolScheme};
+    use std::time::Duration;
+
+    /// The footer's age counts up from the last success.
+    ///
+    /// The subtraction had its operands reversed, so every age saturated to
+    /// zero and the footer always read "for 0ms" — the pane claimed a fresh
+    /// refresh no matter how old the data was.
+    #[test]
+    fn the_elapsed_label_counts_up_from_the_last_success() {
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(90))
+            .expect("a minute ago is representable");
+        let label = clock_text(past);
+        assert_eq!(label, "for 1m30s", "a minute-old refresh reads in minutes");
+    }
+
+    /// A clock that jumps backwards reads as zero, never as a wrapped age.
+    #[test]
+    fn a_stamp_in_the_future_reads_as_fresh_rather_than_wrapping() {
+        let label = clock_text(Instant::now() + Duration::from_secs(60));
+        assert_eq!(label, "for 0ms", "a future stamp saturates to zero");
+    }
     use crate::eggpool::{EggpoolHealthSnapshot, EggpoolProviderHealth, EggpoolProxyHealth};
     use crate::state::AppState;
     use ratatui::backend::TestBackend;

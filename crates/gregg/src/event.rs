@@ -305,7 +305,7 @@ mod tests {
             })
             .is_none());
         }
-        // `Ctrl-D` is deliberately the page-down alias (Plan 184), so it is
+        // `Ctrl-D` is deliberately the page-down alias, so it is
         // the one view-control key that ctrl no longer leaves unmapped.
         // Every other modified view control stays unmapped.
         for key in [

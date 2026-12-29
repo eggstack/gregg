@@ -1,13 +1,5 @@
-//! Plan 165: the only place Gregg shells out to a startup manager.
-//!
-//! Every manager invocation in the client goes through here, which keeps three
-//! properties checkable by reading one file: the command is looked up on a
-//! fixed allowlist (never on `PATH` from a variable), the call is bounded, and
-//! nothing is ever run through a shell — arguments are passed as a vector, so a
-//! config path containing a space, a quote, or a `;` is a path, not a command.
-//!
-//! There is no `sudo` here, and there is no way to add one: the allowlist does
-//! not contain it.
+//! Bounded, no-shell execution for the client's allowlisted startup managers.
+//! Manager invocations stay user-scoped; see `architecture/gregg-client.md`.
 
 use std::io::Read;
 use std::path::Path;
@@ -30,6 +22,13 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 /// truncated crontab read would be rewritten into a shorter crontab.
 const MAX_MANAGER_OUTPUT_BYTES: usize = 1024 * 1024;
 
+/// How long a finished manager call waits for its stdin writer to finish.
+///
+/// The manager has already exited by then, so the writer is only waiting on a
+/// pipe that will never be read again. The wait is bounded so a descendant
+/// that inherited the write end cannot keep the caller waiting.
+const STDIN_WRITE_SETTLE: Duration = Duration::from_secs(2);
+
 /// What a bounded manager call produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerOutput {
@@ -43,7 +42,7 @@ pub struct ManagerOutput {
     /// Whether `combined` is the manager's bytes verbatim.
     ///
     /// False when the bytes were not valid UTF-8, or when either pipe exceeded
-    /// [`MAX_MANAGER_OUTPUT_BYTES`]. Callers that rewrite a file from this output
+    /// `MAX_MANAGER_OUTPUT_BYTES`. Callers that rewrite a file from this output
     /// must fail closed instead of proceeding on a mangled read.
     pub lossless: bool,
 }
@@ -112,6 +111,116 @@ pub fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<Ma
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Why a bounded manager call did not produce a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerCallError {
+    /// The manager is not on the allowlist, or its binary could not start.
+    Unavailable,
+    /// The manager did not finish within the bound and was killed.
+    TimedOut,
+}
+/// What a bounded manager call that was fed a body produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerWriteOutput {
+    /// What the manager produced, for diagnostics.
+    pub output: ManagerOutput,
+    /// Whether the whole body reached the manager.
+    ///
+    /// A manager that exits successfully without consuming its input would
+    /// otherwise report success for a table that was never installed, so this
+    /// is checked separately from the exit status.
+    pub body_delivered: bool,
+}
+
+/// Run one allowlisted manager command with a body on its standard input.
+///
+/// Same allowlist, same bound, and the same no-shell rule as
+/// [`run_bounded`]; the difference is that the child is fed a body. The body
+/// is written on its own thread, because a child that never reads stdin
+/// blocks the write once the pipe buffer fills and that must not be able to
+/// outlive the caller's deadline. A write that fails is reported, never
+/// discarded.
+pub fn run_bounded_with_stdin(
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    timeout: Duration,
+) -> Result<ManagerWriteOutput, ManagerCallError> {
+    if !ALLOWED.contains(&program) {
+        return Err(ManagerCallError::Unavailable);
+    }
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| ManagerCallError::Unavailable)?;
+
+    // Drain both pipes while the child runs, exactly as run_bounded does.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+
+    // Feed the body from its own thread. Dropping the handle when the thread
+    // ends closes the pipe, so the manager sees EOF and stops reading.
+    let payload = input.to_vec();
+    let mut stdin = child.stdin.take();
+    let (write_tx, write_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        let result = match stdin.as_mut() {
+            Some(stdin) => stdin.write_all(&payload),
+            None => Err(std::io::Error::other("child stdin was not piped")),
+        };
+        let _ = write_tx.send(result);
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let (out, out_clipped) = settle(stdout);
+                let (err, err_clipped) = settle(stderr);
+                // The writer normally finished before the manager exited. If it
+                // has not, the manager left without consuming its input.
+                let body_delivered = match write_rx.recv_timeout(STDIN_WRITE_SETTLE) {
+                    Ok(result) => result.is_ok(),
+                    Err(_) => false,
+                };
+                return Ok(ManagerWriteOutput {
+                    output: ManagerOutput {
+                        combined: format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&out),
+                            String::from_utf8_lossy(&err)
+                        ),
+                        code: status.code(),
+                        lossless: is_lossless(&out, &err, out_clipped, err_clipped),
+                    },
+                    body_delivered,
+                });
+            }
+            Ok(None) => {}
+            Err(_) => return Err(ManagerCallError::Unavailable),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ManagerCallError::TimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// The bounded call with this module's default timeout, feeding a body.
+pub fn run_with_stdin(
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+) -> Result<ManagerWriteOutput, ManagerCallError> {
+    run_bounded_with_stdin(program, args, input, DEFAULT_TIMEOUT)
 }
 
 /// A detached reader draining one pipe into a bounded buffer.
@@ -238,6 +347,37 @@ mod tests {
         assert!(!clipped, "a body under the cap must not report clipping");
         assert_eq!(bytes.len(), OVERFILL_BYTES, "every byte must be collected");
         assert_eq!(bytes, vec![b'x'; OVERFILL_BYTES]);
+    }
+
+    /// A body the manager never reads is reported as *not* delivered.
+    ///
+    /// The old path wrote the body and discarded the write error, so a
+    /// `crontab -` that exited without consuming its input reported success
+    /// for a table that was never installed.
+    #[cfg(unix)]
+    #[test]
+    fn a_body_the_manager_never_reads_is_reported_as_not_delivered() {
+        // `id` is on the allowlist, never reads its standard input, and exits
+        // immediately — so the body cannot land.
+        let body = vec![b'x'; OVERFILL_BYTES];
+        let Ok(result) = run_bounded_with_stdin("id", &[], &body, Duration::from_secs(10)) else {
+            // `id` is absent on this host; the allowlist rejection below still
+            // applies.
+            return;
+        };
+        assert!(
+            !result.body_delivered,
+            "a manager that never read the body must not be reported as having received it"
+        );
+    }
+
+    /// Nothing outside the allowlist runs, and no shell is involved.
+    #[test]
+    fn a_program_outside_the_allowlist_is_refused() {
+        assert_eq!(
+            run_bounded_with_stdin("sh", &["-c", "cat"], b"body", Duration::from_secs(1)),
+            Err(ManagerCallError::Unavailable)
+        );
     }
 
     #[test]

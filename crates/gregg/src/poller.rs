@@ -141,7 +141,7 @@ pub enum PollOutcome {
     Cancelled,
 }
 
-/// Stable application-level category for a failed poll (Plan 106).
+/// Stable application-level category for a failed poll.
 ///
 /// Transport-specific details stay at the poller boundary: the renderer
 /// consumes only this category plus a short bounded detail string, never
@@ -377,7 +377,7 @@ impl HttpClient {
         }
     }
 
-    /// Plan 140: owned result constructor moving one generation-owned
+    /// Owned result constructor moving one generation-owned
     /// endpoint into the result. Only the stable-ID string is duplicated,
     /// as required by the public `PollResult` shape.
     fn make_result_owned(
@@ -394,7 +394,7 @@ impl HttpClient {
         }
     }
 
-    /// Plan 140: scheduler-internal polling path using prepared v1/v2
+    /// Scheduler-internal polling path using prepared v1/v2
     /// targets. Moves the generation-owned endpoint into the result and
     /// never rebuilds URLs. Invalid prepared targets reproduce the public
     /// `poll` network-error outcome per generation.
@@ -436,7 +436,7 @@ impl HttpClient {
         v2_result
     }
 
-    /// Plan 140: owned single-URL poll moving the endpoint into the result.
+    /// Owned single-URL poll moving the endpoint into the result.
     async fn poll_single_url_owned(
         &self,
         url: &str,
@@ -495,7 +495,7 @@ impl HttpClient {
         Self::parse_response_owned(&body, endpoint, expected_schema, start, clock)
     }
 
-    /// Plan 140: owned response parsing moving the endpoint into the result.
+    /// Owned response parsing moving the endpoint into the result.
     fn parse_response_owned(
         body: &[u8],
         endpoint: Endpoint,
@@ -1988,7 +1988,7 @@ mod tests {
     #[ignore = "live probe against a real daemon; run with --ignored --nocapture"]
     async fn live_probe_classifies_real_response() {
         // Default to loopback so no private-LAN address remains as a default
-        // anywhere in the tree (Plan 105); override with PROBE_HOST for a
+        // Anywhere in the tree; override with PROBE_HOST for a
         // real daemon on the LAN.
         let host = std::env::var("PROBE_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
         let port: u16 = std::env::var("PROBE_PORT")

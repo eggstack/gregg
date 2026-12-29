@@ -1,59 +1,8 @@
-//! Plan 166: rendering remote command output as inert text.
+//! Render untrusted remote text as inert terminal content while preserving it.
 //!
-//! `greggd` captures a bounded stdout/stderr tail for each scheduled job and
-//! publishes it on `/v2/scheduler/history`. That text came from an arbitrary
-//! program on a remote machine, so it is **hostile terminal input**, not
-//! display text: a build script that prints `ESC [ 2 J` would otherwise clear
-//! the operator's screen, `ESC ] 0 ; … BEL` would retitle their terminal, and
-//! a bare `\r` would rewrite a line they were reading.
-//!
-//! # Why a pure helper
-//!
-//! This is deliberately a small, pure, dependency-free function rather than a
-//! terminal-emulation layer. It has one job — make a string contain no
-//! character a terminal would interpret — and it must be provable by unit test
-//! rather than by inspection of a rendering path. It does no I/O, holds no
-//! state, and never mutates what it is given.
-//!
-//! # The strategy: make the introducer visible, keep the payload literal
-//!
-//! The obvious alternative is to *strip* control characters, or to maintain a
-//! full state machine that consumes a whole escape sequence and drops it. Both
-//! lose information: a stripped string claims the remote output said nothing,
-//! when in fact it said something unusual. This module instead renders each
-//! control in the classic `cat -v` caret notation — `ESC` becomes the two
-//! printable characters `^[`, `BEL` becomes `^G` — and lets the rest of the
-//! sequence fall through as the ordinary printable text it already was:
-//!
-//! ~~~text
-//! "\x1b[2J"  ->  "^[[2J"
-//! "\x1b]0;pwn\x07" ->  "^[]0;pwn^G"
-//! ~~~
-//!
-//! Both are inert: there is no `ESC` byte left for a terminal to act on, so no
-//! sequence can be interpreted no matter how it is split. Both are also exactly
-//! what the remote program emitted, so the operator sees the anomaly instead of
-//! a quietly mangled log.
-//!
-//! # One rule, two modes: what a newline means
-//!
-//! [`sanitize`] treats `\n` as a **separator**, because job stdout and stderr
-//! are multi-line bodies and the caller wants their lines.
-//!
-//! [`sanitize_single_line`] treats it as an **anomaly** and renders it `^J`,
-//! because a drive name, job name, interface name, or hostname occupies exactly
-//! one row. That distinction is load-bearing rather than stylistic: the cell
-//! builder drops control graphemes instead of breaking the row, so an unescaped
-//! newline in a one-row field is *deleted* and the text on either side of it
-//! fuses into an identifier the remote never reported. Caret notation is what
-//! keeps that from being a silent merge.
-//!
-//! # What is *not* escaped
-//!
-//! Printable Unicode passes through untouched, including wide (double-cell)
-//! CJK and emoji, because a monitor that mangles legitimate output from a
-//! localized build is not being safer — it is being useless. The escaping is
-//! therefore about *interpretation*, never about non-ASCII content.
+//! Controls use `cat -v` notation; `sanitize` preserves newlines as separators,
+//! while `sanitize_single_line` marks them so one-row identifiers cannot merge.
+//! The broader rendering rules are in `architecture/gregg-client.md`.
 
 use std::fmt::Write as _;
 

@@ -1,21 +1,6 @@
-//! Windows daemon smoke tests.
-//!
-//! - `windows_daemon_binary_compiles_and_runs`: verifies `--help` works.
-//! - `foreground_daemon_serves_v2_status`: starts the daemon, polls
-//!   health, fetches `/v2/status`, validates the response, and shuts
-//!   down cleanly.
-//!
-//! Both tests run only on Windows.
-//!
-//! Cargo builds the `greggd` binary before this integration test starts and
-//! exposes the exact path through `CARGO_BIN_EXE_greggd`, so the harness never
-//! runs a nested `cargo build`.
-//!
-//! The foreground smoke is written so a failure is diagnosable rather than a
-//! bare timeout: the port comes from an OS `127.0.0.1:0` allocation, child
-//! stdout/stderr are captured in files inside the test's temporary directory
-//! instead of unread pipes, readiness polling fails immediately when the child
-//! exits, and every exit path terminates and reaps the child.
+//! Windows CLI and foreground-health smoke tests for the daemon.
+//! File-backed child output, readiness checks, and cleanup keep failures diagnosable.
+//! Service/runtime behavior is documented in `architecture/greggd-daemon.md` and `architecture/scripts-and-packaging.md`.
 
 #![cfg(target_os = "windows")]
 

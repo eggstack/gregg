@@ -907,9 +907,10 @@ fn identity_empty_os_release_fields() {
     mem.add_file(Path::new("/proc/sys/kernel/hostname"), "test-host\n");
     let source = ProcSource::for_memory(mem);
     let identity = collect_identity(&source, None).expect("identity");
-    // Empty fields should produce empty strings, not errors.
-    assert_eq!(identity.os_name, "");
-    assert_eq!(identity.os_version, "");
+    // An empty value is an absent value, not a present-but-empty one: the
+    // identity falls back rather than publishing a blank system name.
+    assert_eq!(identity.os_name, "linux");
+    assert_eq!(identity.os_version, "unknown");
 }
 
 #[test]

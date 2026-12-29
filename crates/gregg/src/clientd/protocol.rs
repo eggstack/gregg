@@ -1,43 +1,7 @@
-//! Plan 164: the local client-daemon IPC protocol.
-//!
-//! A length-prefixed, newline-delimited JSON channel between a `gregg` TUI
-//! frontend and the per-config client daemon. These DTOs are **deliberately not
-//! in `gregg-protocol`**: that crate is the cross-version remote wire contract
-//! shared with every daemin in a fleet, while this is a same-binary, same-host,
-//! local-only channel between two halves of one `gregg` install. Putting it in
-//! the protocol crate would imply a compatibility obligation the local channel
-//! does not have — the version handshake exists precisely so a mismatched pair
-//! can be *detected and refused* rather than forward-compatible.
-//!
-//! # Versioned handshake
-//!
-//! [`PROTOCOL_VERSION`] must match on both ends. A mismatch is reported as an
-//! explicit [`FrontendFrame::VersionMismatch`] and the frontend exits with
-//! actionable guidance. The daemon is **not** asked to serve an older protocol
-//! or to translate frames: that would keep a stale TUI alive against a daemon
-//! it cannot correctly drive, which is exactly the failure the handshake exists
-//! to prevent.
-//!
-//! # Bounded frames
-//!
-//! Every frame is bounded by [`MAX_FRAME_BYTES`] and rejected with
-//! [`FrontendFrame::ProtocolError`] before any allocation grows past it, so a
-//! confused or hostile peer cannot exhaust memory. The bound is a hard
-//! invariant of the channel, not an advisory limit.
-//!
-//! # Latest state, not an event log
-//!
-//! The daemon pushes [`FrontendFrame::Snapshot`] documents, each complete and
-//! self-contained. A slow client **skips** intermediate snapshots rather than
-//! queueing them: only the newest state is ever interesting, so backpressure
-//! is resolved by dropping stale frames, never by delaying the daemon. This is
-//! the direct opposite of the metrics `PollBatch` channel, which must not lose
-//! an ordered result.
-//!
-//! The one non-latest-state message is [`FrontendFrame::ControlAck`], which
-//! acknowledges a specific request generation. A frontend that wants a definite
-//! answer to a command matches the generation; it never infers completion from
-//! the absence of new state.
+//! Same-binary local IPC between the client daemon and TUI: versioned,
+//! length-prefixed JSON frames with bounded payloads and latest-state snapshots.
+//! Control acknowledgements remain request-specific; poll batches do not.
+//! Frame compatibility rules are in `architecture/gregg-client.md`.
 
 use serde::{Deserialize, Serialize};
 

@@ -1,14 +1,5 @@
-//! Windows commit charge normalization from `GetPerformanceInfo`.
-//!
-//! ```text
-//! used_bytes  = commit_total_pages * page_size_bytes
-//! limit_bytes = commit_limit_pages  * page_size_bytes
-//! usage_pct   = 100 * used_bytes / limit_bytes
-//! ```
-//!
-//! Commit charge is conceptually distinct from swap. The pagefile fields
-//! from `GlobalMemoryStatusEx` reflect commit semantics and must not be
-//! conflated with Unix swap.
+//! Normalizes Windows commit charge from `GetPerformanceInfo`, distinct from Unix swap.
+//! See `architecture/collectors.md`.
 
 use crate::model::CommitMetrics;
 

@@ -1,4 +1,4 @@
-//! Windows collector compatibility facade (Plan 135).
+//! Windows collector compatibility facade.
 //!
 //! Production telemetry comes from [`gregg_host::windows`]. This module
 //! preserves the `greggd::collector::windows::*` paths and adapts the

@@ -1,12 +1,5 @@
-//! Schema-version-2 snapshot validation.
-//!
-//! Validation is deliberately separate from serde deserialization so that
-//! forward-compatible additive changes do not silently change how strict the
-//! crate is about individual fields.
-//!
-//! Accepted risk: as in v1, percentage values are validated independently of
-//! their byte-count counterparts; no cross-check exists between a derived
-//! `usage_pct` and its `used_bytes`/`total_bytes` inputs.
+//! Semantic validation for schema-version-2 snapshots, separate from serde decoding.
+//! Derived percentages and their byte counts are validated independently. See `architecture/gregg-protocol.md`.
 
 use std::collections::HashSet;
 use std::fmt;

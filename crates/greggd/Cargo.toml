@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 description = "Lightweight Linux, macOS, and Windows metrics daemon that exposes a read-only JSON API for the gregg client."
 keywords = ["metrics", "daemon", "system", "monitoring"]

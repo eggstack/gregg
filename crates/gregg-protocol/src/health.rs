@@ -297,6 +297,10 @@ impl HealthResponse {
     /// [`Self::try_failed`] to reject invalid messages instead.
     #[must_use]
     pub fn failed(category: HealthCategory, message: impl Into<String>) -> Self {
+        debug_assert!(
+            category != HealthCategory::Warming,
+            "failed health responses require a terminal category"
+        );
         let message: String = message.into();
         let sanitized = sanitize_health_message(&message);
         debug_assert!(
@@ -316,12 +320,15 @@ impl HealthResponse {
     ///
     /// # Errors
     ///
-    /// Returns the wire violation reason when the message exceeds
-    /// [`crate::MAX_HEALTH_MESSAGE_BYTES`] bytes or contains NUL.
+    /// Returns the wire violation reason when the category is `Warming`, the
+    /// message exceeds [`crate::MAX_HEALTH_MESSAGE_BYTES`] bytes, or contains NUL.
     pub fn try_failed(
         category: HealthCategory,
         message: impl Into<String>,
     ) -> Result<Self, &'static str> {
+        if category == HealthCategory::Warming {
+            return Err("failed health responses require a terminal category");
+        }
         let message = message.into();
         if let Some(reason) = message_violation(&message) {
             return Err(reason);
@@ -369,6 +376,19 @@ mod tests {
     fn non_ready_health_forbids_snapshot() {
         let json = r#"{"schema_version":1,"state":"warming","snapshot":{"schema_version":1,"observed_at_unix_ms":1,"sample_interval_ms":1000,"capabilities":{"cpu_iowait":false},"system":{"name":"n","hostname":"h","os_name":"linux","os_version":"1","kernel_name":"Linux","kernel_release":"6","architecture":"x86_64"},"cpu":{"logical_cores":1,"usage_pct":0.0,"iowait_pct":null},"load":{"one":0.0,"five":0.0,"fifteen":0.0},"memory":{"used_bytes":0,"total_bytes":1,"usage_pct":0.0},"swap":{"used_bytes":0,"total_bytes":1,"usage_pct":0.0}}}"#;
         assert!(serde_json::from_str::<HealthResponse>(json).is_err());
+    }
+
+    #[test]
+    fn failed_constructor_rejects_warming_category() {
+        assert!(HealthResponse::try_failed(HealthCategory::Warming, "still warming").is_err());
+        // The panicking constructor only asserts in debug builds; in release it
+        // publishes the invalid pair as-is, so the panic is not part of the
+        // contract there and the test must not demand one.
+        #[cfg(debug_assertions)]
+        assert!(std::panic::catch_unwind(|| {
+            HealthResponse::failed(HealthCategory::Warming, "still warming")
+        })
+        .is_err());
     }
 
     #[test]

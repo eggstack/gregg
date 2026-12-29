@@ -1073,13 +1073,13 @@ fn cmd_edit(store: &ConfigStore) -> Result<(), Box<dyn std::error::Error>> {
         })?;
 
         // Launch editor on the temporary file (never the live file).
-        let status = std::process::Command::new(&editor)
-            .arg(path)
-            .status()
-            .map_err(|e| ConfigError::EditorFailed {
-                path: path.to_path_buf(),
-                message: format!("failed to launch editor: {e}"),
-            })?;
+        let status =
+            editor_command(&editor, path)?
+                .status()
+                .map_err(|e| ConfigError::EditorFailed {
+                    path: path.to_path_buf(),
+                    message: format!("failed to launch editor: {e}"),
+                })?;
 
         if !status.success() {
             return Err(ConfigError::EditorFailed {
@@ -1096,7 +1096,7 @@ fn cmd_edit(store: &ConfigStore) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_update(store: &ConfigStore) -> Result<(), Box<dyn std::error::Error>> {
-    // Plan 165: the client daemon is quiesced only if one is actually running
+    // The client daemon is quiesced only if one is actually running
     // for this config, and only *after* the replacement candidate is fully
     // prepared and verified. Acquisition first, then stop, then relaunch --
     // never stop-then-discover-nothing-to-install.
@@ -1148,6 +1148,70 @@ fn cmd_uninstall(
         }
         Err(e) => Err(Box::new(e)),
     }
+}
+
+/// Build a direct editor command from a configured command string.
+///
+/// Whitespace separates arguments; single or double quotes group whitespace.
+/// This is tokenization only: no shell, expansion, or command substitution is
+/// performed. The file path is always appended as the final argument.
+fn editor_command(
+    editor: &str,
+    path: &std::path::Path,
+) -> Result<std::process::Command, ConfigError> {
+    let tokens = split_editor_command(editor).map_err(|message| ConfigError::EditorFailed {
+        path: path.to_path_buf(),
+        message: format!("invalid editor command: {message}"),
+    })?;
+    let (program, args) = tokens
+        .split_first()
+        .ok_or_else(|| ConfigError::EditorFailed {
+            path: path.to_path_buf(),
+            message: "invalid editor command: command is empty".to_string(),
+        })?;
+    let mut command = std::process::Command::new(program);
+    command.args(args).arg(path);
+    Ok(command)
+}
+
+/// Split editor command text into argv without invoking a shell.
+fn split_editor_command(editor: &str) -> Result<Vec<String>, &'static str> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut quote = None;
+    let mut token_started = false;
+
+    for character in editor.chars() {
+        match quote {
+            Some(delimiter) if character == delimiter => quote = None,
+            Some(_) => token.push(character),
+            None if character == '\'' || character == '"' => {
+                quote = Some(character);
+                token_started = true;
+            }
+            None if character.is_whitespace() => {
+                if token_started {
+                    tokens.push(std::mem::take(&mut token));
+                    token_started = false;
+                }
+            }
+            None => {
+                token.push(character);
+                token_started = true;
+            }
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unmatched quote");
+    }
+    if token_started {
+        tokens.push(token);
+    }
+    if tokens.is_empty() {
+        return Err("command is empty");
+    }
+    Ok(tokens)
 }
 
 /// Resolve the editor to use, checking $VISUAL, $EDITOR, then fallbacks.
@@ -2095,6 +2159,37 @@ mod tests {
     }
 
     // --- Editor resolution ---
+
+    #[test]
+    fn editor_command_tokenizes_arguments_without_a_shell() {
+        let path = PathBuf::from("/tmp/config with spaces.toml");
+        let command = editor_command("code --wait", &path).unwrap();
+        assert_eq!(command.get_program(), "code");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("--wait"), path.as_os_str()]
+        );
+    }
+
+    #[test]
+    fn editor_command_preserves_quoted_program_paths_and_argument_order() {
+        let path = PathBuf::from("/tmp/config.toml");
+        let command = editor_command("\"/opt/My Editor/editor\" --reuse-window", &path).unwrap();
+        assert_eq!(command.get_program(), "/opt/My Editor/editor");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("--reuse-window"), path.as_os_str()]
+        );
+    }
+
+    #[test]
+    fn editor_command_rejects_unmatched_quotes_clearly() {
+        let path = PathBuf::from("/tmp/config.toml");
+        let error = editor_command("\"code --wait", &path).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("invalid editor command: unmatched quote"));
+    }
 
     #[test]
     fn resolve_editor_returns_something() {

@@ -1,9 +1,9 @@
-//! Linux collector compatibility facade (Plan 135).
+//! Linux collector compatibility facade.
 //!
 //! Production telemetry comes from [`gregg_host::linux`]. This module
 //! preserves the `greggd::collector::linux::*` paths used by the sampler,
 //! `run`, and tests, and adapts the protocol-neutral host sample into the
-//! Gregg-owned [`CollectedMetrics`](crate::collector::CollectedMetrics).
+//! Gregg-owned [`crate::collector::CollectedMetrics`].
 
 use gregg_host::linux::LinuxCollector as HostLinuxCollector;
 use gregg_host::model::CollectionLimits;

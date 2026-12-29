@@ -1,17 +1,5 @@
-//! Linux memory and swap normalization from `/proc/meminfo`.
-//!
-//! - `MemTotal` is the canonical total. Used = total - available.
-//! - `MemAvailable` is preferred for availability when present; if missing
-//!   (older kernels), a conservative fallback sums `MemFree + Buffers +
-//!   Cached + SReclaimable`. Avoids double-counting by using the same
-//!   categorization the kernel uses for `MemAvailable` minus inactive file
-//!   pages, but the version-1 collector does not need to mirror the kernel
-//!   exactly; we only need a safe, monotonic lower bound.
-//! - `SwapTotal - SwapFree` yields `swap_used`. Zero swap produces a valid
-//!   zero reading with no division by zero.
-//!
-//! All kilobyte values are converted to bytes with checked multiplication
-//! so a malicious or corrupt source cannot silently overflow `u64`.
+//! Linux memory and swap parsing from `/proc/meminfo`, with checked kB-to-byte conversion.
+//! Prefer `MemAvailable`; use the documented conservative fallback when it is absent. See `architecture/collectors.md`.
 
 use crate::model::{MemoryMetrics, SwapMetrics};
 

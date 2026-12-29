@@ -1,19 +1,5 @@
-//! Windows CPU counter parsing and delta normalization.
-//!
-//! Reads cumulative idle, kernel, and user time counters from
-//! `GetSystemTimes` and computes interval CPU busy percentage.
-//!
-//! Windows aggregate system-time semantics include idle time within kernel
-//! time. The normalization uses:
-//!
-//! ```text
-//! total = kernel + user
-//! busy  = total - idle
-//! usage_pct = delta(busy) / delta(total) * 100
-//! ```
-//!
-//! CPU utilization requires two valid samples. The first sample returns
-//! [`crate::error::CollectErrorKind::Warming`].
+//! Derives Windows CPU utilization from `GetSystemTimes`; kernel time includes idle time.
+//! The first sample establishes a baseline and returns `Warming`. See `architecture/collectors.md`.
 
 use crate::error::CollectError;
 use crate::windows::source::RawCpuTimes;

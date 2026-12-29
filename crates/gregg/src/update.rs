@@ -1,14 +1,6 @@
-//! Binary-first self-update for `gregg`.
-//!
-//! Thin CLI adapter over the shared [`gregg_update`] mechanism:
-//! crates.io is the version authority, the exact tagged GitHub Release
-//! asset is the binary candidate, and Cargo is the fallback only when the
-//! asset is absent (HTTP 404). Checksum and candidate `version` are
-//! verified before any replacement. No `sudo` is invoked internally.
-//!
-//! `gregg` performs no daemon restart, so the full flow delegates to
-//! [`gregg_update::run_simple_update`]; this module only binds the program
-//! identity and preserves the exact user-facing outcome strings.
+//! Client adapter for the shared binary-first update mechanism. The candidate
+//! is prepared and verified before replacing the executable; this module also
+//! reconciles the selected config's client daemon. See `architecture/gregg-client.md`.
 
 pub use gregg_update::UpdateError;
 
@@ -125,23 +117,11 @@ impl fmt::Display for UpdateReport {
     }
 }
 
-/// Update the client, reconciling the client daemon for `store`'s config.
-///
-/// The order is the whole point:
-///
-/// 1. Identify whether an owned daemon is running for this config. Nothing is
-///    stopped before this, so a failed *download* never costs the operator
-///    their background polling.
-/// 2. Prepare and verify the replacement candidate, exactly as before.
-/// 3. Only now stop the identified daemon, and only if the replacement is
-///    actually going to happen.
-/// 4. Replace the exact executable.
-/// 5. Relaunch, and report partial success rather than pretending.
-///
-/// Other explicit-config daemons sharing the replaced executable are left alone.
-/// On platforms that allow replacing a running image they keep serving the old
-/// one and are reconciled on their next attach by the version handshake, which
-/// is why no global daemon registry is needed.
+/// Update the client and reconcile the daemon for `store`'s config. The
+/// candidate is prepared and verified before the identified daemon is stopped;
+/// only a real replacement triggers stop and relaunch. Other config-specific
+/// daemons sharing the executable are left alone and detect version changes on
+/// their next handshake.
 pub fn run_update_lifecycle(
     store: &crate::config::ConfigStore,
 ) -> Result<UpdateReport, UpdateError> {

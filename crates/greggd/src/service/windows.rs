@@ -1,30 +1,5 @@
-//! Windows SCM service runtime and `WindowsServiceManager`.
-//!
-//! On Windows, `greggd` can run as a native Windows service managed by
-//! the Service Control Manager (SCM). The service entry point is
-//! `run_service`, which is invoked when the binary is launched by the
-//! SCM with the `service` subcommand.
-//!
-//! The executable's hidden `service` command first enters the SCM dispatcher,
-//! which invokes the generated `ServiceMain` callback. The callback runs the
-//! service worker and keeps its selected config path in a process-local launch
-//! context.
-//!
-//! The CLI `start`/`stop`/`restart` commands use `WindowsServiceManager` to
-//! control the service through native APIs. `croncheck` is a
-//! process-local watchdog that probes the TCP listener and spawns `run`
-//! directly; it does not interact with the SCM.
-//!
-//! ## Architecture
-//!
-//! ```text
-//! SCM ─── service_dispatcher ──→ ServiceMain ──→ run_with_shutdown() ──→ core daemon
-//! CLI ─── WindowsServiceManager ──→ native service APIs
-//! ```
-//!
-//! The service state machine is tested through an injectable
-//! `ScmAdapter` trait, keeping deterministic unit tests independent
-//! from the real SCM.
+//! Windows SCM dispatcher/runtime and `WindowsServiceManager` adapter.
+//! SCM startup, shutdown, and service ownership rules are documented in `architecture/greggd-daemon.md` and `architecture/scripts-and-packaging.md`.
 
 #[cfg(any(test, target_os = "windows"))]
 use std::sync::{Arc, Mutex};

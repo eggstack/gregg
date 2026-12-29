@@ -45,7 +45,7 @@ pub enum Action {
     CronJobPrevious,
     /// Trigger an immediate poll cycle (handled by the scheduler).
     RefreshNow,
-    /// Plan 087: drop the visual selection highlight (the reversed
+    /// Drop the visual selection highlight (the reversed
     /// styling) without touching logical `selected_id`. Produced by the
     /// event-loop timer about ten seconds after the most recent
     /// selection-changing Systems action.

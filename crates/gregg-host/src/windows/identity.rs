@@ -1,19 +1,5 @@
-//! Windows identity collection.
-//!
-//! Reads hostname, OS version, kernel name/release, and architecture
-//! from native Windows APIs. No external commands (`wmic`, `systeminfo`,
-//! etc.) are invoked.
-//!
-//! Identity semantics:
-//!
-//! - `name`: configured display name or hostname.
-//! - `hostname`: native computer/DNS hostname from `GetComputerNameExW`.
-//! - `os_name`: `"windows"`.
-//! - `os_version`: product version/build string from `RtlGetVersion` or
-//!   `GetVersionExW`.
-//! - `kernel_name`: `"Windows NT"`.
-//! - `kernel_release`: numeric build/revision string.
-//! - `architecture`: Rust target architecture normalization.
+//! Windows identity from native APIs; no external commands are used.
+//! The configured display name is separate from the native hostname. See `architecture/collectors.md`.
 
 use crate::model::HostIdentity;
 

@@ -124,7 +124,7 @@ struct JobState {
 struct Engine<'a> {
     configs: &'a [ScheduledJobConfig],
     states: Vec<JobState>,
-    /// Plan 163: bounded history plus the published read-only snapshot. The
+    /// Bounded history plus the published read-only snapshot. The
     /// engine owns it because it is the only thing that knows when an
     /// externally visible transition happened.
     observer: SchedulerObserver,
@@ -635,26 +635,9 @@ struct ChildCompletion {
     stderr: OutputTail,
 }
 
-/// Wait for the direct child to exit, then settle its output within a fixed
-/// bound.
+/// Await a direct child while concurrently draining its pipes, then settle inherited output under one fixed deadline.
 ///
-/// Two phases, both cancellation-safe across a rebuilt future:
-///
-/// 1. **While the child runs**, its wait and both bounded drains are polled on
-///    the same task, so a child that writes more than one pipe buffer makes
-///    progress on its writes as the drains make progress. Awaiting the child
-///    *before* the drains would let such a child block in `write(2)` forever.
-///    The streams are borrowed rather than handed to drain tasks, so a
-///    cancelled select simply stops draining and leaves the handles in place
-///    for the next wake — no drain task can outlive the scheduler or delay
-///    shutdown — and the already-folded tails survive on the `RunningChild`.
-/// 2. **Once the direct child has exited**, its finish instant and exit status
-///    are frozen first, then both streams keep making bounded progress for at
-///    most [`POST_EXIT_OUTPUT_SETTLE`] — ending early the moment both reach
-///    EOF. This is what keeps an inherited writer from retaining the one global
-///    child slot after the scheduled child is gone, while never blocking the
-///    scheduler to capture a descendant's later output. Within that budget the
-///    two streams progress independently: see [`settle_output`].
+/// The child's wait result freezes status and duration. Borrowed drains and tails survive scheduler-wake cancellation; closing read ends at the deadline frees the global child slot without killing descendants. See `architecture/greggd-daemon.md`.
 async fn await_child_completion(child: &mut RunningChild<'_>) -> ChildCompletion {
     if child.exit.is_none() {
         // The inner block scopes the drain borrows so the frozen exit can be
@@ -726,47 +709,9 @@ async fn await_child_completion(child: &mut RunningChild<'_>) -> ChildCompletion
     }
 }
 
-/// Spend the post-exit settle on both streams **independently**.
+/// Drain unfinished stdout/stderr independently until EOF or the frozen deadline.
 ///
-/// After the direct child has exited, one stream can stay open with nothing to
-/// read at all: a descendant inherited that descriptor and is still alive.
-/// Awaiting that read inside a `join!` with the other stream's read means the
-/// busy stream performs exactly one chunk and then stalls until the idle one
-/// produces bytes or the deadline wins — so output that was already available is
-/// silently dropped from the retained tail.
-///
-/// So each iteration selects among three independent futures: the frozen
-/// deadline, and one `drain_step` per stream that is not finished. The two
-/// stream branches alternate, so a pending read on one never withholds progress
-/// from the other and neither stream starves the other for the whole settle.
-///
-/// The deadline is the **first** biased branch, and that ordering is the whole
-/// point. A descendant that inherits a descriptor and keeps writing leaves a
-/// `drain_step` ready on every single poll, so with the drains ordered ahead of
-/// the timer a continuously-ready stream wins every iteration and the settle
-/// never returns — the fixed 250 ms bound frozen at the child's exit would be
-/// fiction, and one inherited writer could hold greggd's one global child slot
-/// indefinitely. Ordering the deadline first makes the bound authoritative the
-/// instant it fires: before it, the timer is pending and the alternating
-/// preference alone arbitrates between two ready streams; at or after it, the
-/// timer wins over either of them.
-///
-/// An explicit `Instant::now() >= settle_deadline` guard would *not* be enough on
-/// its own: it could pass, a drain could then complete, and the next poll would
-/// still hand the iteration to a ready drain. Priority comes from the select
-/// ordering, which is checked against a timer that is ready in the same poll as
-/// the drain.
-///
-/// A read that loses the select is cancelled having consumed nothing, and the
-/// tails are borrowed from the `RunningChild`, so losing a cancelled read — or
-/// losing this whole future to a scheduler wake — loses nothing already folded
-/// in. Each iteration strictly reduces what remains: a `drain_step` either folds
-/// bytes or marks its own stream finished.
-///
-/// `settle_deadline` is passed in rather than recomputed, so neither a wake nor
-/// a per-stream read can extend the bound frozen at the child's exit. Nothing is
-/// spawned: the deadline returns exactly when the idle inherited writer has had
-/// its budget, and greggd never waits for descendant EOF.
+/// Deadline-first selection makes the bound authoritative even for continuously-ready inherited writers; alternating branches prevent starvation. Cancelled reads consume nothing, and tails remain on `RunningChild`. See `architecture/greggd-daemon.md`.
 async fn settle_output<O, E>(
     mut stdout: Option<&mut O>,
     stdout_tail: &mut OutputTail,
@@ -2043,7 +1988,7 @@ mod tests {
     }
 }
 
-// ===== Plan 163: deterministic scheduler observability tests =====
+// ===== deterministic scheduler observability tests =====
 
 #[cfg(test)]
 mod observation_tests {

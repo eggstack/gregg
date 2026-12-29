@@ -1,34 +1,6 @@
-//! Plan 166: the client daemon's scheduler-polling plane.
-//!
-//! This is the *only* place Gregg fetches the Plan-162 scheduler routes, and it
-//! lives in the client daemon for the same reason metrics polling does: a
-//! per-TUI poller would multiply the fleet's request budget by the number of
-//! open windows, and closing one window would silently stop a fraction of what
-//! the operator is watching.
-//!
-//! # Two planes, deliberately unequal
-//!
-//! - The **summary** (`/v2/scheduler`) is small, carries no command output, and
-//!   is read on a bounded cadence. It is what the at-a-glance job rows need.
-//! - The **history** (`/v2/scheduler/history`) carries bounded stdout/stderr
-//!   tails, so it is fetched only on first support discovery and when the
-//!   summary's `history_revision` changes. Downloading it on every metrics poll
-//!   would put the largest response in the system on the hot path to draw five
-//!   job rows.
-//!
-//! # Scheduler failure is not reachability failure
-//!
-//! Every outcome here is scoped to the scheduler routes. An old `greggd` is
-//! `Unsupported`, a flapping network is `Failed`, and neither is ever allowed to
-//! become "this system is offline" — the metrics plane owns that fact, and a
-//! healthy daemon with no cron jobs must not be reported as down.
-//!
-//! # Why there is no log or config fallback
-//!
-//! The plan rules it out and the reason is sound: parsing a remote's scheduler
-//! logs or configuration files would be a second, undocumented contract with no
-//! version negotiation and no way to tell a stale file from a live one. If the
-//! route is absent, the capability is absent.
+//! Daemon-owned scheduler polling; summary and output-bearing history use
+//! separate cadence/limits, and scheduler capability never changes reachability.
+//! The cron-plane invariants are documented in `architecture/gregg-client.md`.
 
 use std::time::Duration;
 
@@ -520,7 +492,7 @@ impl CronWorker {
     /// Run until cancelled, sending one observation per endpoint per tick.
     ///
     /// Each round observes endpoints with a fixed bound of
-    /// [`CRON_MAX_IN_FLIGHT`] reads in flight, all on this one task. Nothing is
+    /// `CRON_MAX_IN_FLIGHT` reads in flight, all on this one task. Nothing is
     /// spawned, so a reload or shutdown drops at most those few in-flight reads
     /// and none of them can outlive the worker; and because the window is
     /// bounded, a large fleet cannot turn into a burst competing with the
@@ -668,28 +640,12 @@ enum RoundOutcome {
     Cancelled,
 }
 
-/// Hand one settled observation to the engine, or report why the round ended.
+/// Deliver a settled observation or preempt it on reload/cancellation.
 ///
-/// `Ok(())` means the bounded worker-to-engine channel accepted the observation,
-/// which is the *only* thing that may advance the history gate. Every other
-/// outcome abandons the observation, and the round stops there.
-///
-/// Why this is its own preemptible primitive rather than a bare
-/// `updates.send(observation).await`: the send is the one await in a round that
-/// can park for an unbounded time, because the channel is bounded and the engine
-/// is the only receiver. While parked, the round polls neither `reload` nor
-/// `cancel`, so a config reload could wait for receiver capacity instead of
-/// discarding the superseded observation and re-snapshotting the fleet.
-///
-/// Reload and cancellation are ordered ahead of the send deliberately. A slot
-/// freeing at the same instant as a stored signal must not let the old
-/// observation win: the work it describes is already obsolete, and the gate must
-/// not record a document the engine was never going to receive in this lifetime.
-///
-/// This is bounded loss of *superseded* work, not lossy steady-state delivery.
-/// With no reload and no cancellation the send still applies ordinary
-/// backpressure and the round waits for a slot rather than dropping an
-/// observation. The channel stays bounded at [`CRON_CHANNEL_CAPACITY`].
+/// Only `Ok(())`—acceptance by the bounded engine channel—permits the caller to
+/// commit the history gate. Signals precede the send, so superseded work cannot
+/// win a simultaneous slot release; without a signal, normal backpressure is
+/// retained. See `architecture/gregg-client.md`.
 async fn deliver_observation(
     updates: &mpsc::Sender<CronObservation>,
     reload: &Notify,
@@ -1416,7 +1372,7 @@ mod tests {
         });
     }
     // ---------------------------------------------------------------------
-    // Plan 174: live-summary publication, coherence, target binding, cadence.
+    // Live-summary publication, coherence, target binding, cadence.
     // ---------------------------------------------------------------------
 
     /// A supported summary with one job, as the observation layer sees it.
@@ -2020,7 +1976,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // Plan 178: bounded reaction to an accepted config reload.
+    // Bounded reaction to an accepted config reload.
     // ---------------------------------------------------------------------
 
     /// How long a deliberately stalled endpoint holds its request open.
@@ -2281,10 +2237,10 @@ mod tests {
 
     /// Fill the *real* bounded observation channel to capacity.
     ///
-    /// Plan 180's precondition must not be synthesized through a large live
-    /// fleet: an indirect fill depends on request timing and proves nothing about
-    /// the hand-off. Each placeholder is a distinct observation stamped with its
-    /// own `now_unix_ms`, so a test can prove which one a freed slot received.
+    /// The precondition must not be synthesized through a large live fleet: an
+    /// indirect fill depends on request timing and proves nothing about the
+    /// hand-off. Each placeholder is a distinct observation stamped with its own
+    /// `now_unix_ms`, so a test can prove which one a freed slot received.
     fn saturated_updates() -> (
         mpsc::Sender<CronObservation>,
         mpsc::Receiver<CronObservation>,

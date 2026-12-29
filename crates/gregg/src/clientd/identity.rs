@@ -1,16 +1,6 @@
-//! Plan 164: config-specific identity for the Gregg client daemon.
-//!
-//! The client daemon is **per configuration file**, not per machine. Two
-//! operators (or one operator with two configs) on the same host each get their
-//! own daemon, their own poll cadence, and their own `Ctrl-R` reload boundary.
-//! Everything addressable is therefore derived from the resolved config path
-//! alone — never from host, port, the current PID, the clock, or a random
-//! source — so `gregg daemon` and the TUI always agree on where to look.
-//!
-//! This is the same identity discipline `greggd` already uses for its control
-//! socket: a 64-bit FNV-1a digest of a *normalized* config path, rendered as 16
-//! lowercase hex characters. `DefaultHasher` is deliberately not used, because
-//! its algorithm is not a compatibility contract across Rust releases.
+//! Stable per-config identity derived from the normalized config path, shared
+//! by daemon and frontend endpoint discovery. The digest algorithm is part of
+//! that local contract; see `architecture/gregg-client.md`.
 
 use std::path::{Path, PathBuf};
 

@@ -144,7 +144,7 @@ pub(crate) struct PreformattedValues {
     pub(crate) iowait: String,
 }
 
-/// Plan 143: bounded per-system condensed cache key.
+/// Bounded per-system condensed cache key.
 ///
 /// Contains only values that affect condensed output. Reuse is by value
 /// equality, never pointer identity, so config reload/mutation invalidates
@@ -332,7 +332,7 @@ pub(crate) fn compute_condensed_table_layout_with_values(
     compute_condensed_table_layout_with_refs(systems, width, &borrowed)
 }
 
-/// Plan 143: layout from cross-render cached `Rc` values without cloning
+/// Layout from cross-render cached `Rc` values without cloning
 /// their strings for measurement.
 pub(crate) fn compute_condensed_table_layout_with_rc(
     systems: &[SystemState],
@@ -351,7 +351,7 @@ fn compute_condensed_table_layout_with_refs(
 ) -> CondensedTableLayout {
     let available = usize::from(width);
     let online_values: Vec<&PreformattedValues> = values.iter().filter_map(|slot| *slot).collect();
-    // Plan 086: the HOST width budget must include every visible
+    // The HOST width budget must include every visible
     // system name (online/offline/pending) so status rows do not get
     // their device identity erased when the online fleet happens to
     // have shorter nicknames.
@@ -523,7 +523,7 @@ pub(crate) fn render_entry(
     if system.reachability == Reachability::Online && drive_rows_visible > 0 {
         if let Some(snapshot) = system.latest.as_ref() {
             let drives = snapshot.drives.as_deref().unwrap_or(&[]);
-            // Plan 085: compute the table layout from every eligible
+            // Compute the table layout from every eligible
             // drive so vertical clipping never shifts horizontal columns.
             let lines = text::render_drive_detail_lines_with_io(
                 drives,
@@ -655,7 +655,7 @@ fn status_line(system: &SystemState, layout: &CondensedTableLayout, status: &str
         },
         _ => String::new(),
     };
-    // Plan 086: status rows use the full rendered row width rather than
+    // Status rows use the full rendered row width rather than
     // the online HOST numeric-table cell. The online table header
     // already drives the HOST column width, so this branch must not
     // erase device identity when the online fleet has shorter names.

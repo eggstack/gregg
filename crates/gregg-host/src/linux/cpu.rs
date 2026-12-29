@@ -1,22 +1,6 @@
-//! Linux CPU counter parsing and delta normalization.
-//!
-//! Reads the aggregate `cpu` row of `/proc/stat`, retains the previous
-//! sample inside the collector, and computes CPU busy / I/O-wait percentages
-//! from nonnegative deltas between samples.
-//!
-//! The definition follows `man 5 proc`:
-//!
-//! ```text
-//! busy   = user + nice + system + irq + softirq + steal
-//! iowait = iowait
-//! total  = user + nice + system + idle + iowait + irq + softirq + steal
-//! usage_pct  = delta(busy)   / delta(total) * 100
-//! iowait_pct = delta(iowait) / delta(total) * 100
-//! ```
-//!
-//! Guest time (`guest`, `guest_nice`) is **not** added to `busy` again.
-//! Linux already accounts guest time inside `user` and `nice`, per the kernel
-//! docs. Adding it here would double-count guest work.
+//! Parses aggregate `/proc/stat` counters and derives busy and I/O-wait percentages from deltas.
+//! Guest ticks are already included in `user`/`nice` and must not be counted twice.
+//! See `architecture/collectors.md`.
 
 use crate::error::{CollectError, CollectErrorKind};
 use crate::linux::source::ParsedProcStat;

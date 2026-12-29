@@ -1,24 +1,5 @@
-//! Binary-first self-update for `greggd`.
-//!
-//! Lifecycle coordinator over the shared [`gregg_update`] mechanism:
-//! crates.io is the version authority, the exact tagged GitHub
-//! Release asset is the binary candidate, and Cargo is the fallback only
-//! when the asset is absent (HTTP 404). Checksum and candidate `version`
-//! are verified before any replacement.
-//!
-//! Update lifecycle is exact-executable-aware: the coordinator
-//! never uses host-global `startup_state()` as mutation authority. Unix
-//! intent comes from systemd/launchd exact-executable ownership plus the
-//! selected config's bounded health probe; Windows intent comes from
-//! `query_registration()` plus exact path equivalence. The final manager
-//! mutation stays behind ownership-aware `restart_daemon()`.
-//!
-//! The candidate is fully prepared
-//! and verified before a running daemon service is quiesced where required.
-//! Lifecycle intent is observed after preparation and immediately before
-//! mutation. All transport/staging/replacement mechanics live in
-//! `gregg_update`; this module only binds the daemon identity and
-//! coordinates activation.
+//! Coordinates `greggd` candidate replacement with ownership-aware daemon lifecycle.
+//! Shared update mechanics and daemon activation rules are documented in `architecture/greggd-daemon.md` and `architecture/scripts-and-packaging.md`.
 
 pub use gregg_update::{
     asset_name, compare_versions, detect_target, detect_target_for, github_urls,
@@ -678,7 +659,7 @@ mod tests {
 
     #[test]
     fn candidate_is_prepared_before_any_quiesce() {
-        // Transaction ordering (Plan 102, preserved by Plan 104): the shared
+        // Transaction ordering: the shared
         // prepare step fully verifies the candidate, and the Windows quiesce
         // gate requires ownership-aware lifecycle intent observed after
         // preparation. A stopped service is never touched even with a
@@ -702,7 +683,7 @@ mod tests {
         );
     }
 
-    // ── Plan 116 Unix lifecycle regressions ─────────────────────────────
+    // ── Unix lifecycle regressions ─────────────────────────────
 
     fn selected() -> PathBuf {
         PathBuf::from("/etc/gregg/greggd.toml")
@@ -909,7 +890,7 @@ mod tests {
         );
     }
 
-    // ── Plan 116 Windows lifecycle regressions (pure, run everywhere) ──
+    // ── Windows lifecycle regressions (pure, run everywhere) ──
 
     #[test]
     fn windows_not_installed_performs_zero_scm_mutation() {

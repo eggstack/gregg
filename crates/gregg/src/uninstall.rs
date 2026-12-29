@@ -1,13 +1,6 @@
-//! Component-safe uninstall for the `gregg` client (Plan 112).
-//!
-//! `gregg uninstall` removes only the exact invoked client executable.
-//! Configuration is preserved by default; `--purge` additionally removes
-//! the resolved client config file. `--dry-run` plans without mutating.
-//!
-//! The command never initializes the TUI runtime, never prompts
-//! interactively, never invokes `sudo` internally, and never removes a
-//! directory recursively. A sibling `greggd` binary sharing the install
-//! directory is never touched.
+//! Plan and execute exact-executable removal for `gregg`; config is preserved
+//! unless `--purge` is requested, and dry-run is read-only. Lifecycle and
+//! ownership constraints are in `architecture/gregg-client.md`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -304,6 +297,13 @@ pub fn execute_plan(plan: &UninstallPlan, dry_run: bool) -> Result<(), Uninstall
     if dry_run {
         return Ok(());
     }
+    // The Cargo handoff comes *before* anything is mutated: on the platforms
+    // that cannot remove a Cargo-owned executable themselves, a daemon stopped
+    // and a startup entry removed here would leave the machine worse off,
+    // with no executable left to finish the removal.
+    if let Some(error) = cargo_handoff(plan) {
+        return Err(error);
+    }
     // The client daemon runs *from* the executable about to be deleted, so it
     // is quiesced first. This is ownership-first: only an identified daemon for
     // this same config is ever asked to stop, and a foreign or unreachable
@@ -315,12 +315,6 @@ pub fn execute_plan(plan: &UninstallPlan, dry_run: bool) -> Result<(), Uninstall
     // peer it cannot identify.
     quiesce_clientd(plan)?;
     remove_clientd_startup(plan)?;
-    #[cfg(not(unix))]
-    if let Some(ownership) = &plan.cargo {
-        return Err(UninstallError::CargoHandoff {
-            command: ownership.uninstall_command(),
-        });
-    }
     gregg_update::preflight_uninstall_writable(&plan.exe_path, &plan.exe_path, plan.purge)?;
     #[cfg(unix)]
     if let Some(ownership) = &plan.cargo {
@@ -343,6 +337,30 @@ pub fn execute_plan(plan: &UninstallPlan, dry_run: bool) -> Result<(), Uninstall
         gregg_update::self_delete_current_exe(plan.purge)?;
     }
     Ok(())
+}
+
+/// Whether this uninstall hands the executable's removal to Cargo.
+///
+/// Windows cannot delete a Cargo-owned executable itself: the file belongs to
+/// the Cargo root, so the removal has to go through `cargo uninstall`. Unix
+/// runs that uninstall itself.
+///
+/// The platform is a parameter rather than a `cfg!` so the decision is
+/// compiled and tested on every host. The branch only Windows takes is exactly
+/// the one that must not be wrong.
+fn cargo_hands_off(cargo_owned: bool, unix: bool) -> bool {
+    cargo_owned && !unix
+}
+
+/// The Cargo handoff this plan owes, if any.
+fn cargo_handoff(plan: &UninstallPlan) -> Option<UninstallError> {
+    if !cargo_hands_off(plan.cargo.is_some(), cfg!(unix)) {
+        return None;
+    }
+    let ownership = plan.cargo.as_ref()?;
+    Some(UninstallError::CargoHandoff {
+        command: ownership.uninstall_command(),
+    })
 }
 
 /// Stop the identified client daemon for this config, if one is running.
@@ -447,6 +465,58 @@ mod tests {
 
     fn no_cargo(_: &Path, _: &str) -> bool {
         false
+    }
+
+    /// A Cargo-owned install hands the removal off before anything is
+    /// mutated.
+    ///
+    /// The handoff is the one step another program performs, so it has to come
+    /// first on the platforms that cannot remove the executable themselves: a
+    /// daemon stopped and a startup entry removed before the handoff would
+    /// leave the machine worse off, with no executable left to finish the
+    /// removal.
+    #[test]
+    fn a_cargo_owned_install_hands_off_before_anything_is_mutated() {
+        assert!(
+            cargo_hands_off(true, false),
+            "a platform that cannot delete a Cargo-owned executable hands off"
+        );
+        assert!(
+            !cargo_hands_off(true, true),
+            "Unix removes a Cargo-owned executable itself"
+        );
+        assert!(
+            !cargo_hands_off(false, false),
+            "a direct install is removed here, with no handoff"
+        );
+        assert!(!cargo_hands_off(false, true));
+    }
+
+    /// The handoff the plan owes is the command the operator must run.
+    #[test]
+    fn the_handoff_names_the_exact_cargo_uninstall_command() {
+        let dir = tmp_case("handoff");
+        let exe = dir.join("gregg");
+        fs::write(&exe, b"fake").unwrap();
+        let config = dir.join("gregg.toml");
+        fs::write(&config, b"config_version = 1\n").unwrap();
+
+        let mut plan = plan_uninstall_with(&exe, &config, false, no_cargo);
+        assert!(
+            cargo_handoff(&plan).is_none(),
+            "a plan with no Cargo ownership owes no handoff"
+        );
+
+        plan.cargo = Some(gregg_update::CargoOwnership {
+            root: dir.clone(),
+            package: "gregg".to_owned(),
+        });
+        // On Unix the removal is performed here, so there is no handoff to
+        // owe; the decision itself is platform-independent and covered above.
+        let expected = cargo_hands_off(true, cfg!(unix));
+        assert_eq!(cargo_handoff(&plan).is_some(), expected);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -867,7 +937,7 @@ mod lifecycle_tests {
 
     #[test]
     fn a_bare_executable_is_never_deleted_by_a_directory_rename() {
-        // Plan 165 keeps uninstall's existing bounded-deletion promise intact.
+        // Keeps uninstall's existing bounded-deletion promise intact.
         // The target is always the exact file.
         let dir = TempDir::new("uninstall-exact");
         let exe = dir.exe();

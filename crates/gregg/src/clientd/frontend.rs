@@ -1,26 +1,6 @@
-//! Plan 164: the TUI's side of the local client-daemon channel.
-//!
-//! A frontend owns no network state at all. It dials the config-specific
-//! endpoint, completes a versioned handshake, and from then on receives
-//! complete state documents and sends three kinds of request: a reload, an
-//! `EggPool` intent, and a stop.
-//!
-//! # One owner per socket
-//!
-//! The socket has exactly one owner, the [`FrameStream`]. [`FrontendSender`]
-//! is a bounded channel into it. Splitting the socket into separate read and
-//! write handles would need platform-specific duplication that the Windows
-//! named-pipe API does not offer, and it would introduce a second owner whose
-//! failure mode is a half-written frame nobody can recover.
-//!
-//! # No fallback, by design
-//!
-//! There is deliberately no path here that resumes direct remote polling when
-//! the daemon cannot be reached. If the daemon is absent or broken, the TUI
-//! says so and exits. A fallback would double the fleet's request budget
-//! whenever the daemon was unhealthy — exactly when the operator most needs
-//! the truth about what is reachable — and it would make daemon failure
-//! invisible, which is the opposite of what observability is for.
+//! Frontend side of local client-daemon IPC: handshake, complete state frames,
+//! and bounded requests through one socket owner. There is no direct-polling
+//! fallback when the daemon is absent. See `architecture/gregg-client.md`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,7 +42,7 @@ impl FrontendLink {
     /// # Errors
     ///
     /// Returns a [`TransportError`] when no candidate path exists or is
-    /// connectable. A connect failure is the only failure Plan 165
+    /// connectable. A connect failure is the only failure
     /// classifies as "absent"; everything after this point is a live endpoint
     /// with something wrong with it.
     pub fn connect(candidates: &[PathBuf]) -> Result<Self, TransportError> {

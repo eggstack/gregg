@@ -217,7 +217,7 @@ pub struct Config {
     /// Client-side cron observability settings.
     ///
     /// `#[serde(default)]` so an existing configuration without a `[cron]`
-    /// table keeps working and gets the documented defaults. Plan 166 adds no
+    /// table keeps working and gets the documented defaults. This adds no
     /// persistence, so this table only ever describes in-memory behaviour.
     #[serde(default)]
     pub cron: CronConfig,

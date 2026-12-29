@@ -1,49 +1,7 @@
-//! Scheduler-observability wire contract for schema version 2.
-//!
-//! These types define the frozen remote contract served on additive read-only
-//! routes:
-//!
-//! - `GET/HEAD /v2/scheduler` — [`SchedulerSummaryV2`]
-//! - `GET/HEAD /v2/scheduler/history` — [`SchedulerHistoryV2`]
-//!
-//! Scheduler documents are deliberately kept out of `StatusPayloadV2`:
-//! metrics are polled at a high cadence while history carries bounded command
-//! output, so merging them would make every ordinary metrics poll materially
-//! larger. A client polls the summary cheaply and fetches history only when the
-//! summary's [`SchedulerSummaryV2::history_revision`] changes.
-//!
-//! # Frozen resource constants
-//!
-//! These are wire-contract bounds; changing them requires protocol review.
-//!
-//! | Constant | Value | Role |
-//! | --- | --- | --- |
-//! | [`MAX_SCHEDULER_JOBS`] | 64 | mirrors the daemon's `MAX_JOBS` |
-//! | [`DEFAULT_SCHEDULER_HISTORY_LIMIT`] | 5 | per-job retained terminal records |
-//! | [`MAX_SCHEDULER_HISTORY_LIMIT`] | 10 | hard per-job maximum |
-//! | [`MAX_SCHEDULER_OUTPUT_BYTES`] | 1024 | raw captured tail, per stream |
-//! | [`MAX_SCHEDULER_OUTPUT_TEXT_BYTES`] | 512 | published text, per stream, **JSON-escaped** |
-//! | [`MAX_SCHEDULER_HISTORY_BODY_BYTES`] | 1 MiB | client body cap |
-//!
-//! # Why the text cap is escaped-byte based
-//!
-//! `serde_json` renders a C0 control byte as six bytes (`\u00XX`), so a naive
-//! "512 bytes of text" cap could still emit 3 KiB of JSON for a single stream.
-//! [`json_escaped_len`] and [`truncate_to_escaped_budget`] make the published
-//! length an exact function of the character sequence, so the maximum history
-//! body is bounded *by construction* rather than discovered after
-//! serialization. See [`MAX_SCHEDULER_HISTORY_BODY_BYTES`].
-//!
-//! # Truthfulness rules
-//!
-//! - Absent values are `None`, never a fabricated zero. `exit_code` is `None`
-//!   for a signal death, `duration_ms` is `None` for an outcome that never ran a
-//!   child, and `observed_load` is `None` when load telemetry was unavailable.
-//! - A load-expired occurrence and a spawn failure are terminal records even
-//!   though no child ever existed.
-//! - Command `argv`, `working_dir`, environment, and service identity are
-//!   never published. The operator-facing name and schedule are sufficient to
-//!   identify a job, and the existing LAN listener is unauthenticated.
+//! Frozen schema-v2 contract for the read-only scheduler summary and history routes.
+//! Resource limits, JSON-escaped output bounds, and truthful absent values are part of the wire contract.
+//! Scheduler documents stay separate from high-cadence metrics; history is fetched by revision.
+//! See `architecture/protocol.md` and `architecture/gregg-protocol.md`.
 
 use serde::{Deserialize, Serialize};
 
@@ -109,10 +67,7 @@ pub const MAX_SCHEDULER_SUMMARY_BODY_BYTES: usize = 64 * 1024;
 /// allocation.
 const MAX_DESERIALIZE_RECORDS: usize = MAX_SCHEDULER_HISTORY_LIMIT * 2;
 
-/// Deserialize a `Vec<T>` with a streaming length cap.
-///
-/// The visitor errors as soon as more than `cap` elements arrive, so the
-/// allocation stays bounded even for hostile input. Serialization is unchanged.
+/// Deserialize a vector with a streaming element cap so hostile input cannot cause unbounded allocation.
 fn deserialize_capped_vec<'de, D, T>(deserializer: D, cap: usize) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,

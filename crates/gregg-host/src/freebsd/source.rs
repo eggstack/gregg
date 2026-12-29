@@ -1,28 +1,6 @@
-//! FreeBSD native source seam.
-//!
-//! Production code queries FreeBSD sysctl/libc interfaces only; tests
-//! inject [`MockFreeBsdSource`]. No shell commands, no privilege escalation.
-//!
-//! Native reference points:
-//!
-//! - CPU: `kern.cp_time` (five `long` states: user/nice/sys/intr/idle).
-//! - Load: `getloadavg(3)` via libc.
-//! - Memory: `hw.physmem` + `hw.pagesize` + `vm.stats.vm.v_*_count`.
-//! - Swap: unsupported in the first backend (see `swap()`); `kvm_getswapinfo`
-//!   needs unprivileged validation across the supported floor first.
-//! - Filesystems: `getmntinfo`/`statfs` via libc.
-//! - Disk I/O: base `libdevstat` version gate plus the `kern.devstat.all`
-//!   sysctl payload parsed with dynamically located name/unit/counter
-//!   fields (robust across `struct devstat` prefix drift); generation
-//!   changes and counter decreases re-baseline; any validation failure
-//!   reports absence.
-//! - Network: `ifmib(4)` sysctl table (`net.link.ifmib.ifcount` plus
-//!   `net.link.ifmib.ifdata.<idx>` rows, tolerating sparse rows).
-//! - Frequency: unsupported (no validated unprivileged source yet).
-//!
-//! Every native parse validates lengths/UTF-8/bounds before use; unexpected
-//! kernel data yields [`CollectErrorKind::SourceUnavailable`](crate::error::CollectErrorKind)
-//! or `Parse`, never a fabricated zero.
+//! FreeBSD native source seam over sysctl/libc, base `libdevstat`, and `ifmib(4)`.
+//! Unsupported telemetry stays absent; malformed native data never becomes a fabricated zero.
+//! See `architecture/collectors.md` for backend and platform-support rules.
 
 #![allow(unsafe_code)]
 
@@ -723,34 +701,10 @@ fn fsid_pair(fsid: &libc::fsid_t) -> (i32, i32) {
     (raw[0], raw[1])
 }
 
-// --- Disk I/O via the devstat sysctl -------------------------------------------------
-//
-// Design (validated against FreeBSD 14.2 ground truth plus the stable
-// headers sys/sys/devicestat.h and the man `devstat(3)` page):
-//
-// - `devstat_checkversion(NULL)` gates userland/kernel version drift.
-// - Data comes from the `kern.devstat.all` sysctl directly: an 8-byte
-//   generation head followed by the device array. This is the same buffer
-//   `devstat_getdevs(NULL, ...)` would return, without binding the
-//   version-sensitive `STAILQ`/`devinfo` traversal.
-// - Entry stride and the name field are located dynamically because the
-//   `struct devstat` prefix differs across releases (observed: the device
-//   name sits 44 bytes into the entry on 14.2 but 52 bytes into the
-//   newer stable header, exactly the removed `start_count`/`end_count`
-//   pair). The name/unit/bytes adjacency itself
-//   (`device_name[16]`, `unit_number`, `bytes[READ]`/`bytes[WRITE]`) is
-//   stable across versions, with transaction indices from the stable
-//   `devstat_trans_flags` enum (`READ = 1`, `WRITE = 2`).
-// - Expected devices come from the `kern.disks` name list. Each entry is
-//   accepted only when its name field matches a listed disk and the
-//   adjacent unit number matches the listed unit. Anything else degrades
-//   to absence, never to fabricated counters.
-// - Byte-index direction is covered by the native traffic-direction smoke
-//   in CI (a known write must advance the write family).
-// - Aggregate membership excludes `pass*` passthrough duplicates; every
-//   other enumerated disk joins the aggregate. Detail records are bounded
-//   and sorted; generation changes and counter decreases re-baseline
-//   through the shared helpers in the collector.
+// --- Disk I/O via the devstat sysctl -----------------------------------------------
+// `devstat_checkversion(NULL)` gates ABI drift; `kern.devstat.all` supplies the generation and device records without a version-sensitive `devinfo` walk.
+// Entry stride/name offset vary by release, so records are located dynamically; the name/unit/byte-counter adjacency and transaction indices are stable.
+// Accept only entries matching `kern.disks` name and unit. Unmatched data is absent, `pass*` duplicates are excluded, and generation changes or counter decreases re-baseline.
 
 #[cfg(target_os = "freebsd")]
 #[link(name = "devstat")]
@@ -882,12 +836,7 @@ fn read_devstat_payload() -> Result<Vec<u8>, CollectError> {
     Ok(buf[8..].to_vec())
 }
 
-/// Locate one disk entry by name/unit and copy out its byte counters.
-///
-/// The name field is found by scanning for the NUL-padded prefix; the unit
-/// (`int`) immediately follows the 16-byte name, and the four `u64` byte
-/// counters follow the unit. Every step is validated; mismatches skip the
-/// disk rather than fabricating counters.
+/// Locate a devstat entry by its NUL-padded name and adjacent unit, then copy validated byte counters.
 #[cfg(target_os = "freebsd")]
 fn find_devstat_entry(payload: &[u8], prefix: &str, unit: i32) -> Option<RawDiskIo> {
     if payload.len() < 32 || prefix.len() > 15 {

@@ -1,4 +1,4 @@
-//! macOS collector compatibility facade (Plan 135).
+//! MacOS collector compatibility facade.
 //!
 //! Production telemetry comes from [`gregg_host::macos`]. This module
 //! preserves the `greggd::collector::macos::*` paths and adapts the

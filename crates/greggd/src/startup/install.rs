@@ -112,8 +112,7 @@ pub fn render_instructions(
         StartupMethod::Cron => {
             // Instructions always show the explicit --config form so the
             // operator can copy-paste a deterministic entry.
-            let block = cron_block(exe, config, true)
-                .unwrap_or_else(|e| format!("# error: {e}\n"));
+            let block = cron_block(exe, config, true).unwrap_or_else(|e| format!("# error: {e}\n"));
             format!(
                 "Cron startup (Unix, non-systemd)\n\
                 \n\
@@ -146,7 +145,7 @@ pub fn render_instructions(
             )
         }
         StartupMethod::WindowsScm => {
-            String::from(
+            format!(
                 "Windows Service (SCM)\n\
                 \n\
                 The daemon runs as a Windows service via the Service Control Manager.\n\
@@ -155,7 +154,7 @@ pub fn render_instructions(
                   irm https://github.com/eggstack/gregg/releases/latest/download/install.ps1 | iex\n\
                   .\\packaging\\install.ps1 -Component Greggd\n\
                   # or via bootstrap installer:\n\
-                  .\\packaging\\install.ps1 -Component Greggd -Version 1.0.11\n\
+                  .\\packaging\\install.ps1 -Component Greggd -Version {version}\n\
                 \n\
                 Service details:\n\
                   name:        greggd\n\
@@ -175,6 +174,7 @@ pub fn render_instructions(
                 Existing config at %ProgramData%\\gregg\\greggd.toml is preserved.\n\
                 `greggd startup install` on Windows reports service state; SCM\n\
                 registration remains owned by the PowerShell installer.\n",
+                version = env!("CARGO_PKG_VERSION"),
             )
         }
         StartupMethod::Direct => {
@@ -224,11 +224,19 @@ pub(crate) fn write_atomic_text(path: &Path, content: &str) -> io::Result<()> {
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;
-        // Sync parent directory where supported.
+        // Sync parent directory where supported. The rename above is already
+        // committed, so a durability failure here cannot undo it and must not
+        // be reported as a failed write.
         #[cfg(unix)]
         {
             if let Ok(dir_file) = fs::OpenOptions::new().read(true).open(dir) {
-                dir_file.sync_all()?;
+                if let Err(error) = dir_file.sync_all() {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "startup artifact written, but the parent directory could not be synced for durability"
+                    );
+                }
             }
         }
         Ok(())
@@ -625,22 +633,14 @@ fn restart_cron_direct(exe: &Path, config_path: &Path, explicit: bool) -> Result
 }
 #[cfg(unix)]
 fn wait_for_endpoint_absence(target: std::net::SocketAddr) -> Result<(), InstallError> {
-    let deadline = Instant::now() + DIRECT_RESTART_TIMEOUT;
-    loop {
-        match crate::cli::probe_greggd(target) {
-            crate::cli::CroncheckProbe::Absent => return Ok(()),
-            crate::cli::CroncheckProbe::Running if Instant::now() >= deadline => {
-                return Err(InstallError::Other(
-                    "restart refused: configured endpoint remained occupied".into(),
-                ));
-            }
-            crate::cli::CroncheckProbe::Ambiguous if Instant::now() >= deadline => {
-                return Err(InstallError::Other(
-                    "restart refused: could not prove configured endpoint is absent".into(),
-                ));
-            }
-            _ => thread::sleep(Duration::from_millis(50)),
-        }
+    match crate::cli::wait_for_endpoint_absence(target, DIRECT_RESTART_TIMEOUT) {
+        crate::cli::EndpointAbsence::Absent => Ok(()),
+        crate::cli::EndpointAbsence::Occupied => Err(InstallError::Other(
+            "restart refused: configured endpoint remained occupied".into(),
+        )),
+        crate::cli::EndpointAbsence::Unproven => Err(InstallError::Other(
+            "restart refused: could not prove configured endpoint is absent".into(),
+        )),
     }
 }
 

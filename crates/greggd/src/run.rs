@@ -1,17 +1,5 @@
-//! Foreground daemon entry point.
-//!
-//! Wires the native collector, periodic sampler, HTTP server, signal handling,
-//! and structured logging into a single foreground process. Uses the validated
-//! [`crate::config::Config`] for all runtime parameters.
-//!
-//! ## Supervision model
-//!
-//! The daemon runs two critical tasks: the HTTP server and the periodic
-//! sampler. A `tokio::select!` observes whichever completes first (or a
-//! shutdown signal) and produces an outcome value. After the select, a
-//! single bounded deadline governs cleanup of any still-running task. If the
-//! deadline expires, the remaining task is aborted. The original outcome is
-//! preserved as the daemon's exit result regardless of cleanup failures.
+//! Foreground wiring and supervision for the daemon's sampler, HTTP server, and shutdown sources.
+//! Platform entry points and bounded cleanup rules are documented in `architecture/greggd-daemon.md`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -262,7 +250,7 @@ where
     // A small count-based threshold keeps status/health coherent: without
     // it a `Failed` sampler would keep serving its last snapshot as 200
     // while healthz reports 503 until the age policy expires.
-    // Plan 163: the scheduler publication handle exists even when no job is
+    // The scheduler publication handle exists even when no job is
     // configured, so `/v2/scheduler` answers a valid empty document instead of
     // `404`. The scheduler task replaces it with the live handle when it starts.
     let history_limit = config.scheduler_history_limit();

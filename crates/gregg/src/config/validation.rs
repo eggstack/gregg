@@ -672,7 +672,7 @@ unknown_field = "oops"
     #[test]
     fn a_configuration_without_a_cron_table_still_loads() {
         // `#[serde(default)]` is what keeps every existing file working; a
-        // Plan 166 addition must not require operators to edit their config.
+        // The addition must not require operators to edit their config.
         let parsed: Config = toml::from_str(
             "config_version = 1\nrefresh_seconds = 5\nrequest_timeout_ms = 1500\nmax_concurrent_requests = 16\ndefault_port = 11310\n",
         )

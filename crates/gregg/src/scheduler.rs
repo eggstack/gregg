@@ -14,7 +14,7 @@ use crate::clock::Clock;
 use crate::endpoint::{Endpoint, EndpointError};
 use crate::poller::{HttpClient, PollBatch, PollOutcome, PollResult};
 
-/// Plan 140: scheduler-private prepared poll targets.
+/// Scheduler-private prepared poll targets.
 ///
 /// Normalized v1/v2 status URLs are built once when an endpoint list is
 /// installed or replaced and reused across ordinary periodic/manual
@@ -167,7 +167,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
         let semaphore = Arc::new(Semaphore::new(self.max_concurrent));
         let mut generation: u64 = 0;
         let mut command_open = true;
-        // Plan 140: prepared targets are built once per installed list.
+        // Prepared targets are built once per installed list.
         let mut prepared = prepare_targets(&endpoints);
 
         // Use a fixed-cadence interval so manual refresh does not reset
@@ -210,7 +210,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
                         Some(command) => {
                             if let SchedulerCommand::ReplaceEndpoints(replacement) = command {
                                 endpoints = replacement;
-                                // Plan 140: atomically replace prepared
+                                // Atomically replace prepared
                                 // targets with the endpoint list.
                                 prepared = prepare_targets(&endpoints);
                             }
@@ -265,7 +265,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
     /// If a poll task panics, a synthetic `Cancelled` result is emitted
     /// for the associated endpoint.
     ///
-    /// Plan 140: the ordinary path keeps one generation-owned `Endpoint`
+    /// The ordinary path keeps one generation-owned `Endpoint`
     /// per task plus one owned copy for the poll future; panic bookkeeping
     /// keeps only a stable index and reconstructs from the installed list
     /// solely on the exceptional panic branch. This removes the second
@@ -1524,7 +1524,7 @@ mod tests {
     // ===== Prepared targets and index-based recovery =====
 
     #[test]
-    fn plan140_prepared_urls_match_helpers_and_share_allocation() {
+    fn prepared_urls_match_helpers_and_share_allocation() {
         let endpoint = Endpoint {
             id: "plan140".into(),
             host: "127.0.0.1".into(),
@@ -1543,7 +1543,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan140_periodic_generations_reuse_prepared_targets() {
+    async fn periodic_generations_reuse_prepared_targets() {
         // Structural reuse proof: one `prepare_targets` build is shared
         // across two `poll_generation` calls without rebuilding. The
         // `poll_generation` signature takes `&[PreparedTarget]`, so it
@@ -1581,7 +1581,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan140_replace_rebuilds_exactly_replacement_targets() {
+    async fn replace_rebuilds_exactly_replacement_targets() {
         // `prepare_targets` is a pure per-list build: rebuilding from the
         // replacement list yields exactly the replacement URLs, and the
         // scheduler's `ReplaceEndpoints` path reinstalls them atomically
@@ -1627,7 +1627,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan140_invalid_prepared_target_matches_public_outcome() {
+    async fn invalid_prepared_target_matches_public_outcome() {
         let endpoint = Endpoint {
             id: "invalid".into(),
             host: String::new(),
@@ -1651,7 +1651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan140_prepared_v2_404_falls_back_to_v1() {
+    async fn prepared_v2_404_falls_back_to_v1() {
         // `valid_snapshot_server` answers 404 on /v2/* and 200 on /v1/*.
         let url = valid_snapshot_server().await;
         let endpoint = endpoint_for_url(&url);
@@ -1669,7 +1669,7 @@ mod tests {
     }
 
     #[test]
-    fn plan140_index_recovery_preserves_identity_and_position() {
+    fn index_recovery_preserves_identity_and_position() {
         let prepared = [
             PreparedTarget {
                 endpoint: Endpoint {

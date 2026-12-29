@@ -265,10 +265,7 @@ pub fn fetch_latest_stable_version(
     parse_stable_version_response(&stdout)
 }
 
-/// Whether `crate_name` is safe to interpolate into the crates.io URL.
-/// crates.io names are `[A-Za-z0-9_-]+`; anything else is rejected before
-/// it reaches the command line so path separators or shell metacharacters
-/// can never alter the request target (no shell is invoked regardless).
+/// Accept only crates.io names (`[A-Za-z0-9_-]+`) before constructing the request URL.
 fn is_valid_crate_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -277,10 +274,7 @@ fn is_valid_crate_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Parse and validate a crates.io metadata body.
-///
-/// Transport-neutral extraction of the inline logic above (kept from the
-/// Plan 126 experiment): unit-tested without network access.
+/// Parse and validate crates.io metadata independently of the transport.
 fn parse_stable_version_response(body: &[u8]) -> Result<String, UpdateError> {
     if body.len() > MAX_CRATES_IO_BYTES {
         return Err(UpdateError::VersionLookup(
@@ -428,14 +422,7 @@ pub fn download_file(curl: &str, url: &str, dest: &std::path::Path) -> DownloadO
     }
 }
 
-/// Confirm a 2xx download actually landed within [`MAX_DOWNLOAD_BYTES`].
-///
-/// `--max-filesize` is the primary guard, but it is a curl-side
-/// best-effort: an older curl, a chunked response, or a regression that drops
-/// the flag would otherwise feed an oversized file to the checksum, chmod,
-/// and exec steps. This is the metadata-path equivalent of the
-/// `take(MAX+1)` + `body.len()` re-check used for the metadata capture, and
-/// it is the last chance to reject before the file becomes a candidate.
+/// Recheck the downloaded file against [`MAX_DOWNLOAD_BYTES`] before it can become a candidate; curl's `--max-filesize` is only a first guard.
 fn downloaded_asset_within_cap(dest: &std::path::Path) -> DownloadOutcome {
     match std::fs::metadata(dest) {
         Ok(meta) if meta.len() <= MAX_DOWNLOAD_BYTES => DownloadOutcome::Success,
@@ -458,7 +445,7 @@ fn downloaded_asset_within_cap(dest: &std::path::Path) -> DownloadOutcome {
 /// after the caller gives up.
 ///
 /// The deadline bounds the child's *lifetime*, never the pipe drains that
-/// follow it: see [`settle_pipe`]. An unbounded join there would
+/// follow it: see `settle_pipe`. An unbounded join there would
 /// turn this from a bounded call into a silent hang whenever a descendant
 /// inherited a write end.
 pub fn run_child_with_timeout(mut cmd: Command, timeout: Duration) -> io::Result<Output> {
@@ -543,12 +530,7 @@ impl PipeReader {
     }
 }
 
-/// Wait up to [`POST_EXIT_DRAIN_SETTLE`] for one pipe's bytes.
-///
-/// Every path that used to join a reader unboundedly goes through here. An
-/// unpiped stream settles instantly; a piped one gets its own single budget,
-/// which is what closes the wait at `2 * POST_EXIT_DRAIN_SETTLE` for a child
-/// with both streams inherited by a descendant.
+/// Wait at most [`POST_EXIT_DRAIN_SETTLE`] for this stream; stdout and stderr each get one independent budget.
 fn settle_pipe(reader: Option<PipeReader>) -> io::Result<Vec<u8>> {
     match reader {
         Some(reader) => reader.recv_within(POST_EXIT_DRAIN_SETTLE),
@@ -667,15 +649,23 @@ pub fn run_command_with_timeout(cmd: Command, timeout: Duration) -> Result<Outpu
         MAX_CANDIDATE_OUTPUT_BYTES,
         MAX_CANDIDATE_OUTPUT_BYTES,
     )
-    .map_err(|error| {
-        if error.kind() == io::ErrorKind::TimedOut {
-            UpdateError::CandidateMismatch("candidate 'version' timed out".to_string())
-        } else if error.kind() == io::ErrorKind::OutOfMemory {
-            UpdateError::CandidateMismatch("candidate 'version' output too large".to_string())
-        } else {
-            UpdateError::CandidateMismatch(format!("candidate process failed: {error}"))
-        }
-    })
+    .map_err(|error| map_candidate_error(&error))
+}
+
+fn map_candidate_error(error: &io::Error) -> UpdateError {
+    if error.kind() == io::ErrorKind::TimedOut
+        && error.to_string().contains(POST_EXIT_DRAIN_FRAGMENT)
+    {
+        UpdateError::CandidateMismatch(format!(
+            "candidate 'version' exited but its output did not settle: {error}"
+        ))
+    } else if error.kind() == io::ErrorKind::TimedOut {
+        UpdateError::CandidateMismatch("candidate 'version' timed out and was killed".to_string())
+    } else if error.kind() == io::ErrorKind::OutOfMemory {
+        UpdateError::CandidateMismatch("candidate 'version' output too large".to_string())
+    } else {
+        UpdateError::CandidateMismatch(format!("candidate process failed: {error}"))
+    }
 }
 
 /// Run a Cargo command with a timeout, mapping failures into the Cargo
@@ -688,16 +678,25 @@ pub fn run_command_with_timeout_for_cargo(
     timeout: Duration,
     operation: &str,
 ) -> Result<Output, UpdateError> {
-    run_child_with_timeout(cmd, timeout).map_err(|error| {
-        if error.kind() == io::ErrorKind::TimedOut {
-            UpdateError::CargoFallback(format!(
-                "cargo {operation} timed out after {}s",
-                timeout.as_secs()
-            ))
-        } else {
-            UpdateError::CargoFallback(format!("cargo {operation} process failed: {error}"))
-        }
-    })
+    run_child_with_timeout(cmd, timeout)
+        .map_err(|error| map_cargo_error(&error, operation, timeout))
+}
+
+fn map_cargo_error(error: &io::Error, operation: &str, timeout: Duration) -> UpdateError {
+    if error.kind() == io::ErrorKind::TimedOut
+        && error.to_string().contains(POST_EXIT_DRAIN_FRAGMENT)
+    {
+        UpdateError::CargoFallback(format!(
+            "cargo {operation} exited but its output did not settle: {error}"
+        ))
+    } else if error.kind() == io::ErrorKind::TimedOut {
+        UpdateError::CargoFallback(format!(
+            "cargo {operation} timed out after {}s and was killed",
+            timeout.as_secs()
+        ))
+    } else {
+        UpdateError::CargoFallback(format!("cargo {operation} process failed: {error}"))
+    }
 }
 
 #[cfg(test)]
@@ -776,20 +775,7 @@ mod tests {
     #[cfg(unix)]
     const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(50);
 
-    /// Invoke `download_file` and require that the stub child actually ran.
-    ///
-    /// Every stub in this module appends a line to `calls` as its first act,
-    /// so a missing `calls` file is direct evidence that no child was ever
-    /// started — as opposed to a child that ran and was classified. That
-    /// distinction is what lets a download test assert a *classification*
-    /// rather than the far wider `DownloadOutcome::Failed(_)`, which a
-    /// `fork` failure satisfies just as happily as a genuine HTTP 500.
-    ///
-    /// "The child started" is therefore proven by the child's own side effect
-    /// rather than by parsing a production error string, so this helper cannot
-    /// drift away from what `download_file` does. A spawn failure is retried
-    /// up to [`SPAWN_RETRY_ATTEMPTS`]; exhausting them is a named assertion
-    /// about the spawn, carrying the reason `download_file` reported.
+    /// Retry spawn failures until the stub's call log proves the child ran, so tests assert download classification rather than any generic failure.
     #[cfg(unix)]
     fn download_file_with_started_stub(
         curl: &str,
@@ -1220,6 +1206,27 @@ mod tests {
             map_capture_error(&deadline).to_string().contains("killed"),
             "a real capture deadline is still reported as a kill"
         );
+    }
+
+    #[test]
+    fn post_exit_drain_expiry_is_not_reported_as_candidate_or_cargo_kill() {
+        let drain = io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("child output did not settle; {POST_EXIT_DRAIN_FRAGMENT}"),
+        );
+        let candidate = map_candidate_error(&io::Error::new(drain.kind(), drain.to_string()));
+        assert!(candidate
+            .to_string()
+            .contains("exited but its output did not settle"));
+        assert!(candidate.to_string().contains(POST_EXIT_DRAIN_FRAGMENT));
+        assert!(!candidate.to_string().contains("killed"));
+
+        let cargo = map_cargo_error(&drain, "install", Duration::from_secs(1));
+        assert!(cargo
+            .to_string()
+            .contains("exited but its output did not settle"));
+        assert!(cargo.to_string().contains(POST_EXIT_DRAIN_FRAGMENT));
+        assert!(!cargo.to_string().contains("killed"));
     }
 
     #[test]

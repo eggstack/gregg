@@ -145,7 +145,13 @@ Frontend B ─┴─────────────────────
 - **Handshake.** Carries the protocol version *and* the expected config
   identity. A TUI is refused rather than fed another config's systems, and
   `gregg daemon status`/`stop` identify their target through the handshake
-  rather than a process name or PID file.
+  rather than a process name or PID file. A version disagreement is answered
+  with `FrontendFrame::VersionMismatch`, never a generic protocol error: the
+  frontend's rotation depends on the difference between an *older* owned
+  daemon (replaceable) and a *newer* one (reported with upgrade guidance, and
+  left running), and a generic error loses that distinction — the frontend
+  then treats the peer as foreign and refuses to rotate a daemon it could
+  have replaced.
 - **Fan-out.** `watch`, not a queue: a frontend that cannot keep up observes a
   newer generation and skips the ones it missed, which is safe because every
   document is complete. Each document is serialized **once** and every frontend
@@ -362,7 +368,10 @@ gregg
   why the shared bounded runner drains the child's pipes *while it runs* — a
   pipe holds about 64 KiB, so a table larger than that would otherwise block the
   child in `write(2)` and be killed at the timeout, which is precisely the
-  "failure reads as absence" case.
+  "failure reads as absence" case. The table is written through the same
+  bounded runner's stdin variant, on its own thread, and a body that did not
+  land in full is an error rather than a silent success: a manager that exits
+  successfully without reading its input has installed nothing.
 - **Update is prepare-then-quiesce.** The daemon is identified first, the
   candidate is fully prepared and verified, and only then is the daemon stopped,
   the executable replaced, and the daemon relaunched. A failed relaunch is
@@ -430,14 +439,26 @@ slower plane over the Plan-162 scheduler routes and feeds `FleetState.cron`.
   regression tests `offline_endpoint_is_retried_and_recovers_on_next_generation`
   and `offline_endpoint_remains_in_scheduler_across_generations` lock in
   that one ordered result per endpoint per generation.
-- **A dead poll or `EggPool` task stops the daemon.** Per-endpoint panics are
-  already converted to `Cancelled`, so a closed channel means the task itself
-  ended: the scheduler deliberately stays alive with zero endpoints so `Ctrl-R`
-  can add systems, and the `EggPool` receiver is only replaced when the worker is
-  rewired. Under shutdown that is orderly; at any other time the daemon exits
-  with `SchedulerStopped` / `EggpoolWorkerStopped` rather than retiring the
-  receiver, because continuing would serve documents whose numbers can never
-  change again — indistinguishable, to an operator, from a healthy quiet fleet.
+- **A dead poll, `EggPool`, cron, or accept task stops the daemon.**
+  Per-endpoint panics are already converted to `Cancelled`, so a closed
+  channel means the task itself ended: the scheduler deliberately stays alive
+  with zero endpoints so `Ctrl-R` can add systems, the `EggPool` receiver is
+  only replaced when the worker is rewired, and the cron worker holds its
+  sender for its whole life. Under shutdown that is orderly; at any other time
+  the daemon exits with `SchedulerStopped` / `EggpoolWorkerStopped` /
+  `CronWorkerStopped` / `AcceptStopped` rather than retiring the receiver,
+  because continuing would serve documents whose numbers can never change
+  again — indistinguishable, to an operator, from a healthy quiet fleet. The
+  cron arm reads the channel as an `Option` for exactly this reason: a
+  `Some(observation) = cron_rx.recv()` pattern never matches a closed
+  channel, so the branch would be disabled and the cron plane would freeze
+  with nothing in the document saying so.
+- **A transient accept failure is retried; a permanent one ends the daemon.**
+  Descriptor exhaustion (`EMFILE`/`ENFILE`) clears as soon as another
+  connection closes, so the accept loop retries with a bounded, cancellable
+  delay instead of retiring: a daemon that stopped accepting would keep
+  polling for a frontend that can never reach it, and the frontend would
+  report an endpoint that is present but unreachable.
 
 The Systems-pane `Ctrl-R` is the **client daemon's** reload boundary: the
 daemon re-reads its own resolved `ConfigStore`, reconciles the fleet, and asks
@@ -859,9 +880,12 @@ Optional summary pane for EggPool API metrics. Separated from greggd polling.
 - Health plane (Plan 152): `/api/status` with a per-request 1 MiB cap aligned
   with EggPool's own bounded status client. The client-wide default stays at
   the summary bound, so raising this one route never widens the summary route.
-- Request-local `AuthScheme::bearer` (invalid values map to `InvalidSummary` for
-  the summary plane and `InvalidApiKey` for the health plane; secrets never
-  enter outcomes, logs, or URLs)
+- Request-local `AuthScheme::bearer`. A key that is *present* but cannot be
+  encoded into a valid `Authorization` header is `InvalidApiKey` on **both**
+  planes: the summary plane used to report it as `InvalidSummary`, which
+  claimed a malformed response body for what is a local credential fault, and
+  disagreed with the health plane about the same key. Secrets never enter
+  outcomes, logs, or URLs
 - Bearer token from environment variable (never stored in outcomes)
 - An absent or empty key stops the summary request as `MissingApiKeyEnv` but
   still sends the health request unauthenticated, because EggPool keeps

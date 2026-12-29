@@ -1,20 +1,6 @@
-//! Local network interface discovery for `configprint` display.
-//!
-//! When the configured bind host is a wildcard (`0.0.0.0` or `::`),
-//! it does not name a single address a remote client can dial. To
-//! produce a useful single-line output, the daemon resolves the
-//! wildcard to the host's primary local IP address.
-//!
-//! The resolution uses a transient UDP socket bound to the unspecified
-//! address and `connect()`ed to a fixed stable destination. The kernel
-//! resolves the route locally and selects the source IP. No packets
-//! are transmitted: `connect()` on a UDP socket only sets the default
-//! destination and surfaces the local address the kernel would use.
-//!
-//! This is consistent with the `configprint` constraint that it must
-//! not probe, bind, mutate config, or manage services: the helper
-//! performs no network I/O, no daemon bind, and no side effects beyond
-//! the resolution itself.
+//! Resolves wildcard bind addresses for `configprint` using local route selection.
+//! UDP `connect()` selects the source address without sending packets.
+//! See `architecture/greggd-daemon.md` for the command contract.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 

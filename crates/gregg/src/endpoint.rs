@@ -17,7 +17,7 @@ pub const MAX_ENDPOINT_NAME_LEN: usize = 128;
 
 /// A parsed and normalized remote endpoint.
 ///
-/// Plan 164: `Serialize`/`Deserialize` exist so the client daemon can publish
+/// `Serialize`/`Deserialize` exist so the client daemon can publish
 /// the endpoint itself rather than a re-derived display string. A frontend
 /// needs the host and port to lay out a row, and rebuilding them from a label
 /// would let the two ends disagree about what an endpoint is.

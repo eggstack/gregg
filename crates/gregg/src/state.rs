@@ -1,20 +1,6 @@
-//! Application state model for the polling engine and TUI.
-//!
-//! Plan 164 splits this module along the process boundary, and the split is a
-//! *type* boundary, not a naming convention:
-//!
-//! - [`FleetState`] is everything derived from the network. It is owned by the
-//!   client daemon, mutated only by poll batches, `EggPool` results, and config
-//!   reloads, and serialized to frontends by [`FleetState::to_dto`].
-//! - [`AppState`] is the frontend's render model. Its fleet fields are a
-//!   *published copy* written by exactly one function,
-//!   [`AppState::adopt_snapshot`], and its presentation fields are written only
-//!   by [`AppState::apply_action_changed`].
-//!
-//! There is deliberately no other writer. A TUI that could still apply a
-//! [`PollBatch`] or mint an `EggPool` request generation would own remote
-//! polling state, and two such TUIs would each poll the fleet — which is the
-//! duplication this architecture exists to remove.
+//! State reducers split by process boundary: [`FleetState`] owns daemon-side
+//! network results, while [`AppState`] is the frontend render model. The
+//! ownership and mutation rules are in `architecture/gregg-client.md`.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -80,8 +66,8 @@ pub enum Pane {
 
 /// Whether Gregg's local `EggPool` worker is idle, working, or gone.
 ///
-/// Plan 151: this describes only local machinery. `EggPool`'s own proxy
-/// and provider service health is a separate fact (Plan 152) and is never
+/// This describes only local machinery. `EggPool`'s own proxy
+/// And provider service health is a separate fact and is never
 /// inferred from these variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EggpoolWorkerState {
@@ -220,7 +206,7 @@ pub struct FleetState {
     pub cron_display_history: usize,
     /// Optional `EggPool` pane state.
     pub eggpool: Option<EggpoolState>,
-    /// Plan 166: remote scheduler observability, including the memory-only
+    /// Remote scheduler observability, including the memory-only
     /// history cache.
     ///
     /// Owned here rather than in the polling task because it is fleet data the
@@ -272,7 +258,7 @@ impl FleetState {
     /// Reconcile the configured system endpoint list while retaining safe
     /// state for unchanged stable IDs.
     ///
-    /// Plan 140: retained entries are moved out of the old-ID map instead
+    /// Retained entries are moved out of the old-ID map instead
     /// of deep-cloned, avoiding `NormalizedSnapshot` copies during reload.
     ///
     /// Selection and viewport are *not* touched here: they belong to a
@@ -2048,7 +2034,7 @@ fn system_to_dto(system: &SystemState, now: Instant, now_unix_ms: u64) -> System
 
 /// The top-level application state.
 ///
-/// Plan 164 groups this as the frontend's *render model*: published fleet data
+/// Groups this as the frontend's *render model*: published fleet data
 /// on one side, per-frontend presentation on the other. The grouping is
 /// documented rather than encoded as nested structs because the renderer reads
 /// both together on every frame; what matters for ownership is that only
@@ -2069,7 +2055,7 @@ pub struct AppState {
     pub config_reload_error: Option<String>,
     /// Optional `EggPool` pane state.
     pub eggpool: Option<EggpoolState>,
-    /// Plan 166: scheduler observability for every system, in the document's
+    /// Scheduler observability for every system, in the document's
     /// order.
     ///
     /// Published fleet data, so it is written only by [`Self::adopt_snapshot`]
@@ -2121,7 +2107,7 @@ pub struct AppState {
     /// reordering of the remote's job list does not silently change which job
     /// is being read.
     pub cron_job: Option<String>,
-    /// Plan 087: whether the logical selection is currently being
+    /// Whether the logical selection is currently being
     /// visually highlighted with `Modifier::REVERSED`. Independent of
     /// `selected_id`; cleared by the event-loop timer (about ten
     /// seconds of inactivity) and on pane changes away from Systems.
@@ -2142,7 +2128,7 @@ pub struct AppState {
     /// Test-only shadow of the daemon's [`FleetState`].
     ///
     /// Renderer and reducer tests need to put data on the screen, and before
-    /// Plan 164 they did it by calling the reducer that lived in the same
+    /// the split they did it by calling the reducer that lived in the same
     /// struct. That reducer is now the daemon's, so these tests drive the
     /// *real* path instead: apply a batch to a fleet, project it into a
     /// document, and adopt that document. A test that constructs
@@ -2725,7 +2711,7 @@ impl AppState {
         let _ = self.apply_action_changed(action);
     }
 
-    /// Plan 143: action application reporting render-visible change.
+    /// Action application reporting render-visible change.
     ///
     /// Returns `false` for boundary navigation with unchanged selection and
     /// highlight, clearing an already-clear highlight, `RefreshNow`/`Quit`
@@ -2765,7 +2751,7 @@ impl AppState {
         match action {
             Action::MoveDown => {
                 if self.active_pane == Pane::Eggpool {
-                    // Plan 164: the period is daemon-owned, so this records a
+                    // The period is daemon-owned, so this records a
                     // request instead of mutating local state. The event loop
                     // forwards it and the pane updates when the daemon's
                     // converged period comes back.
@@ -2911,7 +2897,7 @@ impl AppState {
             }
             _ => {}
         }
-        // Plan 087: leaving the Systems pane must drop the visual
+        // Leaving the Systems pane must drop the visual
         // selection highlight immediately so a stale reversed row
         // does not reappear when the operator comes back. Re-entering
         // Systems does not activate the highlight on its own.
@@ -2991,7 +2977,7 @@ impl AppState {
         let _ = self.apply_batch_changed(batch);
     }
 
-    /// Plan 143: batch application reporting render-visible change.
+    /// Batch application reporting render-visible change.
     pub fn apply_batch_changed(&mut self, batch: &PollBatch) -> bool {
         let was_initialized = self.test_fleet.last_applied_generation != 0;
         let visible = self.test_fleet.apply_batch_changed(batch);
@@ -5705,7 +5691,7 @@ mod tests {
 
     // ===== Changed-result reducer seams =====
 
-    fn plan143_online_batch(state: &AppState, generation: u64) -> PollBatch {
+    fn online_batch(state: &AppState, generation: u64) -> PollBatch {
         let now = Instant::now();
         PollBatch {
             generation,
@@ -5725,10 +5711,10 @@ mod tests {
     }
 
     #[test]
-    fn plan143_stale_generation_reports_unchanged_without_draw() {
+    fn stale_generation_reports_unchanged_without_draw() {
         let config = test_config_with_ids(&["a"]);
         let mut state = AppState::synthetic(&config);
-        let first = plan143_online_batch(&state, 1);
+        let first = online_batch(&state, 1);
         assert!(state.apply_batch_changed(&first));
         let mut draws = 0;
         if state.apply_batch_changed(&first) {
@@ -5736,15 +5722,15 @@ mod tests {
         }
         assert_eq!(draws, 0, "rejected stale batch must not force a frame");
         // Owned path mirrors the borrowed compatibility path.
-        let stale_owned = plan143_online_batch(&state, 1);
+        let stale_owned = online_batch(&state, 1);
         assert!(!state.apply_batch_owned_changed(stale_owned));
     }
 
     #[test]
-    fn plan143_stale_endpoint_target_ignored_without_draw() {
+    fn stale_endpoint_target_ignored_without_draw() {
         let config = test_config_with_ids(&["a"]);
         let mut state = AppState::synthetic(&config);
-        let first = plan143_online_batch(&state, 1);
+        let first = online_batch(&state, 1);
         assert!(state.apply_batch_changed(&first));
         let now = Instant::now();
         let stale_target = PollBatch {
@@ -5764,7 +5750,7 @@ mod tests {
     }
 
     #[test]
-    fn plan143_boundary_navigation_reports_unchanged() {
+    fn boundary_navigation_reports_unchanged() {
         let config = test_config_with_ids(&["a"]);
         let mut state = AppState::synthetic(&config);
         state.selection_highlight_active = true;
@@ -5782,7 +5768,7 @@ mod tests {
     }
 
     #[test]
-    fn plan143_real_selection_change_redraws_and_arms_highlight() {
+    fn real_selection_change_redraws_and_arms_highlight() {
         let config = test_config_with_ids(&["a", "b"]);
         let mut state = AppState::synthetic(&config);
         state.selection_highlight_active = false;
@@ -5792,7 +5778,7 @@ mod tests {
     }
 
     #[test]
-    fn plan143_resize_always_reports_changed() {
+    fn resize_always_reports_changed() {
         let config = test_config_with_ids(&["a"]);
         let mut state = AppState::synthetic(&config);
         state.terminal_size = Some((80, 24));
@@ -5803,14 +5789,14 @@ mod tests {
     }
 
     #[test]
-    fn plan143_repeated_identical_online_batch_reports_unchanged() {
+    fn repeated_identical_online_batch_reports_unchanged() {
         let config = test_config_with_ids(&["a"]);
         let mut state = AppState::synthetic(&config);
-        let first = plan143_online_batch(&state, 1);
+        let first = online_batch(&state, 1);
         assert!(state.apply_batch_changed(&first));
         // Same snapshot values again (latency/timestamps differ but are not
         // rendered): no visible change, no frame.
-        let second = plan143_online_batch(&state, 2);
+        let second = online_batch(&state, 2);
         assert!(!state.apply_batch_changed(&second));
     }
 }

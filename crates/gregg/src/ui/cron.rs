@@ -1,29 +1,6 @@
-//! Plan 166: the cron detail block.
-//!
-//! Rendered inside the selected system's card, beside the `d` drive and `n`
-//! network expansions. It is bounded on all three axes — vertical budget, cell
-//! width, and record depth — so a system with sixty jobs on a twenty-row
-//! terminal degrades into a truthful partial view rather than an overflow.
-//!
-//! # Truthfulness rules this renderer exists to enforce
-//!
-//! - A missing load reading is rendered as *unavailable*, never as `0`. A load
-//!   gate that fired because telemetry was missing must not look like a gate
-//!   that observed a low load.
-//! - A non-child outcome (`load_expired`, `spawn_failed`) is shown as a real
-//!   terminal record, with a duration of `—` rather than a fabricated `0ms`.
-//! - Remote truncation is marked, and local viewport truncation is marked
-//!   separately, because "the remote kept five" and "this pane can show two"
-//!   are different facts.
-//! - A stale scheduler read is marked stale and is never presented as current.
-//!
-//! # Inertness
-//!
-//! Every string that came from a remote machine is passed through
-//! [`crate::sanitize`] immediately before it becomes cells. The text was already
-//! escaped at the adoption boundary; re-running the sanitizer here is
-//! idempotent and is what lets this module be the place that guarantees the
-//! rule, rather than relying on a distant chokepoint staying correct.
+//! Bounded cron detail renderer for job status and selected-job history.
+//! Remote strings are sanitized locally; missing facts and distinct truncation
+//! sources remain visibly distinct. Rules are in `architecture/gregg-client.md`.
 
 use std::fmt::Write as _;
 
@@ -1589,7 +1566,7 @@ mod tests {
         );
     }
     // ---------------------------------------------------------------------
-    // Plan 175: truthful semantics and bounded layout.
+    // Truthful semantics and bounded layout.
     // ---------------------------------------------------------------------
 
     /// A job with an explicit gate, state, and timestamps, for helper-level
@@ -1731,7 +1708,15 @@ mod tests {
         assert_eq!(elapsed_since(now + 5 * 60_000), "0ms");
         // And the ordinary cases still read correctly.
         assert_eq!(elapsed_since(now.saturating_sub(90_000)), "1m30s");
-        assert_eq!(countdown_to(now + 90_000), "1m30s");
+        // The countdown is measured against a clock read *after* the target was
+        // chosen, so it lands a tick below the exact second as soon as the
+        // clock moves. Every reading the clock can produce is accepted; what
+        // is asserted is that the countdown is the 90 seconds it was set to.
+        let countdown = countdown_to(now + 90_000);
+        assert!(
+            matches!(countdown.as_str(), "1m28s" | "1m29s" | "1m30s"),
+            "the countdown must be the 90 seconds it was set to: {countdown}"
+        );
     }
 
     #[test]

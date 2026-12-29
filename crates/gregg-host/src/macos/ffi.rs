@@ -1,21 +1,6 @@
-//! macOS FFI boundary.
-//!
-//! All unsafe calls and C/Mach structure handling belong in this module. The
-//! rest of the collector consumes owned safe Rust records.
-//!
-//! # Safety invariants
-//!
-//! - Every Mach return status is validated.
-//! - Structure count values returned by APIs are validated.
-//! - Buffers are initialized correctly before foreign calls.
-//! - No pointers into temporary foreign buffers escape this module.
-//! - C strings are converted with explicit invalid-UTF-8 handling.
-//! - Integer conversions use checked arithmetic.
-//!
-//! # Testability
-//!
-//! Production code lives in [`FfiNativeQueries`]. Tests use
-//! [`MockNativeQueries`] to inject failures and synthetic values.
+//! Owns Mach/libc FFI and converts foreign data into owned safe collector records.
+//! Each unsafe block retains its local safety rationale; foreign statuses, lengths, and conversions are validated.
+//! See `architecture/collectors.md`.
 
 #![allow(unsafe_code)]
 
@@ -738,19 +723,9 @@ fn route_message_prefix(bytes: &[u8]) -> Option<(usize, u8)> {
     Some((msglen, message_type))
 }
 
-/// Parse a raw `NET_RT_IFLIST2` sysctl buffer without invoking syscalls.
-///
-/// Darwin's interface-list stream is heterogeneous: each `RTM_IFINFO2` record
-/// is followed by variable-length address and multicast records (for example
-/// `RTM_NEWADDR` / `RTM_NEWMADDR2`) with their own layouts and lengths.
-/// Framing is validated in two stages: first the common four-byte prefix
-/// yields `msglen` and the message type, then only `RTM_IFINFO2` must satisfy
-/// `size_of::<libc::if_msghdr2>()` before the full header is read. Valid
-/// shorter unrelated messages advance by their own `msglen` and never
-/// terminate parsing. Zero-length, undersized-prefix, oversized/truncated, and
-/// truncated-`RTM_IFINFO2` tails truncate (rather than over-reading) while
-/// preserving records parsed before the malformed tail. Buffer alignment is
-/// not assumed; the header is copied with `read_unaligned`.
+/// Parse heterogeneous `NET_RT_IFLIST2` records using the common framing prefix; only `RTM_IFINFO2` needs a full header.
+/// Malformed or truncated tails stop parsing without discarding earlier records.
+/// The buffer may be unaligned; headers are copied with `read_unaligned`.
 #[cfg(target_os = "macos")]
 fn parse_iflist2_buffer(buffer: &[u8]) -> Vec<IfList2Record> {
     let mut records = Vec::new();
@@ -1910,7 +1885,7 @@ fn vm_info64() -> Result<RawVmStats, CollectError> {
     })
 }
 
-/// Plan 141: immutable host page-size memo.
+/// Immutable host page-size memo.
 ///
 /// The host page size is a process/host property that cannot change under a
 /// running collector. Only a successful query is cached in a process-wide
