@@ -1,6 +1,6 @@
 # Plan 189: cycle 3 repository bug audit corrective pass
 
-Status: in progress. See the closure record at the end.
+Status: complete. See the closure record at the end.
 
 Depends on: baseline `84e5f9f`; independent of Plan 091 and the completed
 155-188 line. This is the third cycle of the operator-requested repeated
@@ -232,4 +232,101 @@ refactors.
 
 ## Closure record
 
-Implementation: pending.
+Implementation: `e36a1ba1fb49cc71b809123fd13524bcaf88967f`.
+
+All 19 cycle-3 findings were fixed and covered by focused regressions where
+host-testable:
+
+- Findings 1–9 (`gregg` startup, launch, update, diagnostics):
+  - Finding 1: `systemd_user_unit_path_in` joins `systemd/user` to the config
+    home, yielding `~/.config/systemd/user/<unit>.service` or
+    `$XDG_CONFIG_HOME/systemd/user/<unit>.service` without doubling `.config`;
+    test `systemd_unit_path_is_directly_under_the_xdg_config_home`.
+  - Finding 2: `DaemonStartupCommand::Install` returns an operational error
+    whose message embeds `install_failure_message` (registration failure plus
+    rendered instructions); test
+    `startup_install_failure_returns_instructions_in_the_error`.
+  - Finding 3: `install_systemd_user` checks `succeeded()` on
+    `systemctl --user daemon-reload` and returns `manager_failure` on failure.
+  - Finding 4: `render_instructions` embeds the rendered systemd unit/plist
+    body; `instructions_are_never_privileged_and_always_name_the_config`
+    asserts `[Unit]`/`ExecStart=` and `<plist`/`ProgramArguments`.
+  - Finding 5: `install_cron` accepts `Foreign` (another config's known Gregg
+    block) through identity-scoped `merge_cron_block`, still refusing
+    `Unknown`; test
+    `a_second_config_merges_over_a_foreign_block_and_keeps_jobs`.
+  - Finding 6: Windows Startup `.cmd` rendering doubles `%` and parsing and
+    ownership decode `%%`; test
+    `a_rendered_startup_entry_round_trips_percent_paths`.
+  - Finding 7: `acquire_launch_lock` retries the temp-dir fallback lock only on
+    a non-`LockTimeout` `ConfigError::Io`; test
+    `an_unwritable_config_directory_falls_back_to_the_temp_launch_lock`.
+  - Finding 8: `render_key_hint` applies `sanitize_single_line` before the
+    span; test `config_reload_error_is_sanitized_to_the_single_hint_row`.
+  - Finding 9: `run_update_lifecycle` resolves/preflights/prepares through the
+    public `gregg_update` APIs, quiesces through
+    `launch::quiesce_for_update` (holding the launch lock across stop ->
+    replace -> relaunch), installs under that lock, and relaunches through the
+    same transaction; `restart_with_executable` shares it. Guard test
+    `the_update_order_is_prepare_before_quiesce` proves identify < prepare <
+    quiesce < replace < relaunch and that the stop lives in the launch
+    transaction.
+- Findings 10–16 (`gregg-host`):
+  - Finding 10: Linux zero memory total is `CollectErrorKind::Parse`; test
+    `memory_zero_total_is_parse_error`.
+  - Finding 11: FreeBSD `mounted_filesystems` skips malformed records per
+    record instead of aborting the list.
+  - Finding 12: Windows `logical_drives` skips invalid UTF-16 records.
+  - Finding 13: Linux `parse_proc_stat` returns `Parse` when the aggregate
+    `cpu ` row is missing; test `missing_aggregate_cpu_row_is_parse_error`.
+  - Finding 14: every stored CPU counter is checked for a decrease before
+    aggregate deltas on Linux
+    (`masked_raw_field_decrease_returns_counter_reset`), macOS
+    (`masked_idle_decrease_returns_counter_reset`, cfg-gated), and Windows
+    (`masked_idle_decrease_returns_counter_reset`, cfg-gated).
+  - Finding 15: `CounterBaselines::retain_ids` deduplicates ids before the
+    fast path; test `duplicate_ids_do_not_mask_a_removed_identity`.
+  - Finding 16: FreeBSD `RawDiskIoSnapshot` carries the devstat generation,
+    and a generation change or source error clears `disk_baselines`; test
+    `disk_generation_change_rebaselines_counters`.
+- Findings 17–19 (`greggd`):
+  - Finding 17: `classify_scm_registration` maps `NotInstalled` to `Absent`
+    with `scm_target: None`, keeping a missing image path on an existing
+    registration and query errors `Unknown`; tests
+    `scm_not_installed_is_absent_not_unknown`,
+    `scm_registration_without_image_is_unknown`,
+    `scm_registration_image_classifies_owned_or_foreign`, and
+    `not_installed_scm_does_not_block_the_plan`.
+  - Finding 18: `manager_config_matches` resolves `None` to
+    `Config::default_path()` and compares with `paths_equivalent`; tests
+    `active_manager_without_config_does_not_hide_direct_stop_for_custom_config`
+    and `active_manager_without_config_explains_default_config_endpoint`.
+  - Finding 19: config validation enforces the 128 UTF-8 byte `name` bound with
+    `ConfigViolation::NameTooLongBytes`; tests
+    `name_over_128_utf8_bytes_fails_validation` and
+    `multibyte_name_within_both_bounds_is_valid`.
+- Documentation updated in the same pass: `architecture/gregg-client.md`,
+  `architecture/collectors.md`, `architecture/greggd-daemon.md`,
+  `docs/client.md`, `.opencode/skills/gregg-client/SKILL.md`, `README.md`,
+  `crates/gregg/README.md`, and `CHANGELOG.md`.
+
+Verification recorded on `e36a1ba`:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (exit 0;
+  gregg lib 1010 passed / 2 ignored, greggd lib 535 passed, gregg-host 56
+  passed, and every other target green).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=114 fail=0`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh` — passed.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`. The FreeBSD, macOS, and Windows code paths touched
+by findings 6, 11, 12, 14 (macOS/Windows), and 16 were source-verified but not
+compiled or run natively here; native CI remains authority. The host lacks
+`shellcheck`, `pytest`, and `pwsh`, so the shellcheck job, Python script tests,
+and PowerShell installer smoke were not run locally; the installer re-run
+suite was run through `bash`.
