@@ -1,6 +1,6 @@
 # Plan 187: cycle 1 repository bug audit corrective pass
 
-Status: in progress.
+Status: complete. See the closure record at the end.
 
 Depends on: baseline `4646528`; independent of Plan 091 and the completed
 155-186 line. This is the first cycle of the operator-requested repeated
@@ -115,4 +115,80 @@ unrelated refactors.
 
 ## Closure record
 
-Pending implementation and verification.
+Implementation: `dc6c0b4256c247af9069adbdc1b66dd59e6bbf10`.
+
+All 33 cycle-1 findings were fixed and covered by focused regressions where
+host-testable:
+
+- Findings 1-4 (`gregg-host`, `greggd`): Linux stacked-mount topmost selection
+  and shared trimmed-name dedup; rate/capacity wire bounds with zero capacity
+  as `None` on Linux/macOS/Windows/FreeBSD; Linux/macOS empty-identity
+  fallbacks; 128 UTF-8 byte job-name validation alongside the character bound.
+  Regression tests: `stacked_mounts_emit_only_the_topmost_mount_point`,
+  `normalization_keeps_unique_trimmed_names`,
+  `bounded_capacity_drops_zero_and_clamps_high_values`,
+  `empty_kernel_identity_files_use_non_empty_fallbacks`,
+  `empty_native_fields_use_non_empty_fallbacks`,
+  `multibyte_job_name_within_char_bound_must_fit_byte_bound`.
+- Findings 5-12 (`greggd`): POSIX single-quoted cron decoder and round-trip;
+  quoted systemd/launchd uninstall hints and platform-aware quoted update
+  rerun command; launchd bootstrap failure not swallowed; exact-executable
+  Windows start/restart/host/port SCM ownership (`start_daemon`); uninstall
+  endpoint re-probe after any direct stop including `NotRunning`; real
+  stopped-lifecycle restart and off-async-thread sampler assertions.
+  Regression tests: `quoted_paths_with_embedded_single_quotes_round_trip_through_ownership`,
+  `permission_hint_quotes_the_executable`, `uninstall_hint_quotes_the_executable`,
+  `rerun_hint_quotes_executable_and_explicit_config`,
+  `stopped_lifecycles_do_not_restart_or_mutate_the_host`,
+  `sample_cycle_runs_off_the_async_thread`.
+- Findings 13-26 (`gregg` client core/daemon/CLI): exact captured executable
+  update relaunch under the launch lock; uninstall writability preflight before
+  quiescence; bracketed IPv6 host-only remove; `eggpool list` not a mutation;
+  event stream before raw mode; bounded 250 ms manager pipe settle; ignored
+  crossterm Release; Windows launch lock filesystem path; Windows `LockFileEx`
+  `GetLastError` classification; refused cron intent retried on document
+  arrival; `FrameStream` request serialization and flush; Unix connect primary
+  non-absence error preference; rotation spawns and confirms readiness under the
+  lock; durable scheduler endpoint replacement under a full channel.
+  Regression tests: `resolve_config_path_absolutizes_relative_explicit_paths`,
+  `eggpool_list_is_not_treated_as_a_config_mutation`,
+  `key_release_events_are_ignored`,
+  `settle_is_bounded_when_a_writer_holds_the_pipe_open`,
+  `a_refused_cron_intent_is_re_offered_on_document_arrival`,
+  `launch_lock_path_is_a_filesystem_path_not_a_named_pipe` (Windows),
+  `backpressured_requests_are_written_in_order_without_overwrite`,
+  `only_missing_or_unlistening_sockets_are_absence`,
+  `a_primary_connect_failure_is_not_masked_by_a_later_absent_candidate`,
+  `a_full_scheduler_channel_does_not_stop_the_reload_path`, and the updated
+  update-order test.
+- Findings 27-33 (`gregg` startup artifacts/UI):
+  `systemd_quoting_escapes_specifiers_and_variables` and the
+  `a_rendered_unit_round_trips_back_to_its_owner` section assertion; client
+  cron exact marker/managed-command tests
+  (`cron_ownership_requires_an_exact_command_not_a_substring`,
+  `a_prefix_identity_does_not_own_a_longer_identity_block`,
+  `a_job_after_an_orphaned_marker_survives_merge_and_removal`);
+  `format_pct_renders_unavailable_marker_for_non_finite_values`;
+  `schedule_label` weekday tests; and
+  `an_offline_reason_suffix_is_truncated_rather_than_overflowing_the_row`.
+
+Verification run on `dc6c0b4`:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (527 greggd
+  lib tests plus all other targets; full workspace exit 0).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`. Windows-only fixes (findings 8, 21, 22) and
+macOS/FreeBSD collector changes were source-verified but not compiled or run
+natively here; native CI remains authority. `shellcheck`, `pytest`, and `pwsh`
+are not installed on this host, so the script-check and Windows smoke jobs were
+not run locally. Finding 25's post-rotation spawn/readiness path is
+source-verified and leans on the existing readiness regression; a full
+end-to-end older-protocol rotation test is still absent because `daemon::stop`
+reaches `attach`, which returns `VersionMismatch` for a genuine older daemon —
+recorded as a cycle-2 audit candidate rather than expanded in this pass.
