@@ -857,7 +857,11 @@ fn wait_for_endpoint_absence(plan: &UninstallPlan) -> Result<(), UninstallError>
 /// answer (`Occupied`), a foreign peer (`NotGregg`), a timeout/read/protocol
 /// failure, and an unreadable config all fail closed with `UncertainStop`.
 fn verify_endpoint_absent(config_path: &Path, explicit: bool) -> Result<(), UninstallError> {
-    verify_endpoint_absent_with_probe(config_path, explicit, crate::cli::probe_endpoint_absence)
+    verify_endpoint_absent_with_probe(
+        config_path,
+        explicit,
+        crate::cli::probe_endpoint_absence_for_deletion,
+    )
 }
 
 fn verify_endpoint_absent_with_probe(
