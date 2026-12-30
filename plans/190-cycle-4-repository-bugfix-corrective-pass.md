@@ -1,6 +1,6 @@
 # Plan 190: cycle 4 repository bug audit corrective pass
 
-Status: in progress. See the closure record at the end.
+Status: complete at implementation `fc8d59f`; see the closure record at the end.
 
 Depends on: baseline `05740a6`; independent of Plan 091 and the completed
 155-189 line. This is the fourth cycle of the operator-requested repeated
@@ -363,4 +363,86 @@ in the closure record; update `plans/README.md`.
 
 ## Closure record
 
-Appended after implementation and verification.
+Implemented in `fc8d59fea775c5ce80972d6beda72deb2ddc1db2`; the cycle-4
+`bugs.md` was reviewed into this plan and deleted before implementation.
+
+- Scheduler/protocol (`greggd`, `gregg-protocol`): S1 Vixie day matching
+  (explicit non-wildcard DOM/DOW OR; a wildcard day field including `*/n`
+  intersects) with schedule tests; S2 raw 128-byte `MAX_SCHEDULE_BYTES` plus
+  128 JSON-escaped `MAX_SCHEDULER_SCHEDULE_BYTES` config bounds and a
+  maximum-summary-body qualification test; S3 every pending gate refreshed each
+  tick before slot selection and for the winner, selection requiring unexpired
+  retry and non-delaying gate, truthful publication deriving state, load, and
+  next retry without stale elapsed retries or slot-waiting mislabels, and no
+  post-child-completion publish; S4 renderer computes `>`/`<=` from the actual
+  observed reading and threshold in every gated state; S5 retention `0`
+  advances sequence without bumping `history_revision`; P4 exact drive names
+  through host dedup, validator duplicate/association keys, normalization, and
+  renderer association; P5 `ConflictingChildStatus`,
+  `RunningTimestampMismatch`, and stricter `InconsistentLoadDecision`/`LoadHigh`
+  (finite observed strictly above threshold) with validation tests; P6 protocol
+  drive documentation.
+- Client polling/daemon (`gregg`): P1 zoned IPv6 polling through
+  `RequestTarget`, `decode_zone_host`, `advanced-routing` pinned
+  `resolved_addresses`, and live zoned IPv6 metrics/cron tests; P2/P3 zoned
+  IPv6 HTTP URL parsing for `gregg add`, portless bracketed IPv6 reported as
+  `ExplicitPortRequired`, and HTTPS/credential errors preserved; T1
+  `SchedulerReload`/`PollSettings` hot-applies timeout, semaphore concurrency,
+  and cadence (the immediate poll resets the new cadence), updates EggPool
+  client timeout with worker respawn only on endpoint/timeout change, and
+  stores the shared cron timeout handle before waking the worker; T2
+  `CronCache::set_per_job` truncates oldest records, recounts, reports change,
+  and reload reconciles cache/display depths; T3 `adopt_snapshot` pane repair
+  and `cycle_pane` reachability for EggPool-only/empty-fleet cases; T4
+  `candidate_methods`, `inspect_all`, `uninstall_all`, and multi-entry
+  `UninstallPlan` so `daemon startup status`/`remove` and uninstall inspect
+  every OS-appropriate method, continue past individual failures, and return
+  the first error.
+- Startup artifacts, scripts, and docs: O1 systemd path quoting/C
+  escapes/control bytes/`%%`/`$$` and strict structured `systemctl show`
+  parsing with round-trip tests; O2 launchd single-pass XML predefined/numeric
+  entity decoding with a classification helper; O3/O4 strict managed cron
+  grammar, multi-block scanning, config-aware path-equivalent ownership, and
+  exe-scoped removal; O5 update adapter architecture wording; X1/X9 installer
+  architecture preflight and header wording plus installer-rerun coverage;
+  X2/X4 daemon job-name bytes and startup-status docs; X3 PowerShell
+  `--root` self-quoting; X5 sustained-runner startup-settle-derived sample
+  minimums and upfront schedule feasibility validation; X6 production summary
+  validator coverage and schedule tests; X7/X8 collector test-count and Linux
+  identity docs.
+- Behavior-affected documentation updated in the same pass:
+  `architecture/{overview,scripts-and-packaging,workspace,collectors,protocol,greggd-daemon,gregg-client,gregg-update}.md`,
+  `AGENTS.md`, `docs/{client,daemon,display}.md`,
+  `crates/{gregg,greggd}/README.md`,
+  `.opencode/skills/{gregg-client,greggd-daemon,eggpool,protocol-wire,platform-collectors}/SKILL.md`,
+  and `CHANGELOG.md`. Clippy line-count refactors extracted
+  `check_job_state`, `poll_and_deliver`, and `validate_schedule` without
+  changing behavior.
+
+Verification recorded on `fc8d59f`:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1040 passed / 2 ignored, gregg main 7, gregg-host 56, gregg-protocol 126 +
+  62 integration, gregg-update 54, greggd lib 552, greggd main 3, installer
+  rerun / linux collector / schedule validation 1 each; 0 failed).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=121 fail=0`.
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 68 tests
+  passed.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`. The Windows, macOS, and FreeBSD cfg-gated paths
+(including the PowerShell installer fix) were source-verified but not compiled
+or run natively here; native CI remains authority. The host lacks `shellcheck`,
+`pytest`, and `pwsh`, and there is no systemd bus, so the shellcheck job, the
+pytest invocation, PowerShell installer smoke, and a live systemd round-trip
+were not run locally; the shell tests ran through `bash` and the Python tests
+through `python3 -m unittest`.
