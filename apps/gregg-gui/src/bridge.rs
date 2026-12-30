@@ -1231,20 +1231,57 @@ mod evidence {
             Arc::new(|| {}),
         );
 
-        async fn wait_message(bridge: &Bridge, predicate: impl Fn(&BridgeMessage) -> bool) {
-            tokio::time::timeout(Duration::from_secs(20), async {
+        async fn wait_message(
+            bridge: &Bridge,
+            phase: &str,
+            predicate: impl Fn(&BridgeMessage) -> bool,
+        ) {
+            let mut recent = std::collections::VecDeque::with_capacity(16);
+            let outcome = tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    if bridge.drain().iter().any(&predicate) {
+                    let messages = bridge.drain();
+                    for message in &messages {
+                        let label = match message {
+                            BridgeMessage::Attached { .. } => "attached".to_owned(),
+                            BridgeMessage::Snapshot { snapshot } => format!(
+                                "generation {} online {}/{}",
+                                snapshot.generation,
+                                snapshot
+                                    .systems
+                                    .iter()
+                                    .filter(|s| s.reachability == Reachability::Online)
+                                    .count(),
+                                snapshot.systems.len()
+                            ),
+                            BridgeMessage::Failed { reason } => format!("failed: {reason}"),
+                            BridgeMessage::Incompatible { reason } => {
+                                format!("incompatible: {reason}")
+                            }
+                            BridgeMessage::ShuttingDown => "shutting down".to_owned(),
+                        };
+                        if recent.len() == 16 {
+                            recent.pop_front();
+                        }
+                        recent.push_back(label);
+                    }
+                    if messages.iter().any(&predicate) {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
-            .await
-            .expect("bridge transition");
+            .await;
+            assert!(
+                outcome.is_ok(),
+                "bridge phase {phase} timed out; recent lifecycle evidence {recent:?}"
+            );
+            eprintln!("bridge phase {phase} passed");
         }
-        wait_message(&bridge, |m| matches!(m, BridgeMessage::Failed { .. })).await;
-        for _ in 0..2 {
+        wait_message(&bridge, "initial missing helper", |m| {
+            matches!(m, BridgeMessage::Failed { .. })
+        })
+        .await;
+        for cycle in 0..2 {
             let store = ConfigStore::new(config_path.clone());
             let cancel = tokio_util::sync::CancellationToken::new();
             let daemon_cancel = cancel.clone();
@@ -1255,10 +1292,10 @@ mod evidence {
                     .expect("daemon");
             });
             wait_for_daemon(&identity, &daemon_task).await;
-            wait_message(&bridge, |m| matches!(m, BridgeMessage::Snapshot { snapshot } if snapshot.systems.iter().any(|s| s.reachability == Reachability::Online))).await;
+            wait_message(&bridge, &format!("cycle {cycle} online"), |m| matches!(m, BridgeMessage::Snapshot { snapshot } if snapshot.systems.iter().any(|s| s.reachability == Reachability::Online))).await;
             cancel.cancel();
             daemon_task.await.expect("daemon joined");
-            wait_message(&bridge, |m| {
+            wait_message(&bridge, &format!("cycle {cycle} daemon loss"), |m| {
                 matches!(
                     m,
                     BridgeMessage::Failed { .. } | BridgeMessage::ShuttingDown
