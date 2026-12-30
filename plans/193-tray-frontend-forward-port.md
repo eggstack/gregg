@@ -7,7 +7,8 @@ Forward-port the optional GUI from draft #4 at 70223e3 onto current main without
 - [ ] Core owner lock, update-quiesce, endpoint and display semantics retained.
 - [ ] Native three-platform GUI build/test and ordinary seven core gates.
 - [ ] Actual bounded local-IPC recovery and non-healthy tray while disconnected.
-- [ ] Unified close/focus lifecycle, registered Linux tray host detection, real native placement, and interactive desktop acceptance.
+- [ ] Unified close/focus lifecycle and registered Linux tray host detection in the stacked candidate; native gate pending.
+- [ ] Real native placement and interactive desktop acceptance.
 - [ ] Current footprint and packaging qualification.
 
 No release, publication or deployment is authorized by this plan.

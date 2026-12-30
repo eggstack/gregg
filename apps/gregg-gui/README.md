@@ -2,6 +2,8 @@
 
 > Historical source and evidence from draft #4 (70223e3, CI 40215718703). The forward-port uses current Gregg main; prior measurements and desktop acceptance do not qualify this candidate. Native packaging and interactive acceptance remain outstanding.
 
+Current lifecycle: the tray click, Esc and explicit close use the same dismissal state. Hidden panels release detailed display intents; an unavailable tray opens a fallback window that never closes just because focus moves. On Linux, watcher ownership alone does not prove a registered tray host. A local background probe checks the host every five seconds, recreates the tray on return, and restores the fallback if the host disappears. Native acceptance is pending.
+
 
 A desktop GUI for Gregg, built on [Slint](https://slint.dev), that attaches to
 the same per-config client daemon the TUI attaches to. It is a **second way to

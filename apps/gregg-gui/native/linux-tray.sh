@@ -201,4 +201,14 @@ dbus-run-session -- "${HELPER}" \
     --host-name "${HOST_NAME}" \
     --timeout-secs 90
 
-log "PASS both Linux tray passes"
+log "pass 3: watcher name without a registered host, then host transitions"
+dbus-run-session -- "${HELPER}" \
+    --mode watcher-lifecycle \
+    --gui "${GUI}" \
+    --gregg "${GREGG}" \
+    --config "${WORK_DIR}/gregg.toml" \
+    --expect-status "${EXPECT_STATUS}" \
+    --host-name "${HOST_NAME}" \
+    --timeout-secs 90
+
+log "PASS all Linux tray passes"

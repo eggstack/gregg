@@ -78,7 +78,7 @@ impl Default for TraySupport {
     /// The optimistic answer: a desktop with a tray.
     ///
     /// The real answer is probed before the pulldown exists, and it is
-    /// probed again every time the pulldown is opened. This is only the
+    /// kept current by bounded Linux host probes. This is only the
     /// answer for a state that was built without one.
     fn default() -> Self {
         Self::Available
@@ -98,8 +98,8 @@ pub enum CloseAction {
 ///
 /// This is the whole decision, with no I/O in it: the desktop probe only has
 /// to say whether it reached the bus and whether the bus has a tray host.
-pub fn classify_tray_support(bus_reachable: bool, watcher_present: bool) -> TraySupport {
-    match (bus_reachable, watcher_present) {
+pub fn classify_tray_support(bus_reachable: bool, host_registered: bool) -> TraySupport {
+    match (bus_reachable, host_registered) {
         (false, _) => TraySupport::Unavailable {
             reason: NO_SESSION_BUS.to_owned(),
         },
@@ -183,6 +183,7 @@ fn flatten(reason: &str) -> String {
 ///
 /// The probe is bounded, so the answer always arrives: a desktop with no tray
 /// answers "unavailable" rather than nothing at all.
+#[cfg(target_os = "linux")]
 pub fn tray_support_async(apply: impl FnOnce(TraySupport) + Send + 'static) {
     std::thread::spawn(move || {
         let support = tray_support();
@@ -496,16 +497,15 @@ pub fn install_click_away_monitor(title: String, on_click: impl Fn() + Send + 's
             const { std::cell::RefCell::new(None) };
     }
 
+    if MONITOR.with(|slot| slot.borrow().is_some()) {
+        return true;
+    }
     let handler = RcBlock::new(move |_event: std::ptr::NonNull<NSEvent>| {
         // The click's position, in the desktop's own coordinates. The event
         // itself is not read: the pointer is where the click landed, and
         // reading the event would mean dereferencing a raw pointer.
         let point = NSEvent::mouseLocation();
         if click_landed_away(title.as_str(), point.x, point.y) {
-            eprintln!(
-                "gregg-gui: a click landed away from the pulldown at ({:.0}, {:.0})",
-                point.x, point.y
-            );
             on_click();
         }
     });
@@ -633,78 +633,47 @@ pub fn tray_support() -> TraySupport {
     }
 }
 
-/// Probe the Linux session bus for a tray host.
+/// Probe the watcher and its registered host property with one total deadline.
 #[cfg(target_os = "linux")]
 fn linux_tray_support() -> TraySupport {
-    match probe_linux() {
-        LinuxProbe::Answered { watcher_present } => classify_tray_support(true, watcher_present),
-        LinuxProbe::Unreachable => classify_tray_support(false, false),
-        LinuxProbe::TimedOut => TraySupport::Unavailable {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return classify_tray_support(false, false);
+    };
+    match runtime
+        .block_on(async { tokio::time::timeout(TRAY_PROBE_TIMEOUT, probe_linux_now()).await })
+    {
+        Ok(Ok(registered)) => classify_tray_support(true, registered),
+        Ok(Err(_)) => classify_tray_support(false, false),
+        Err(_) => TraySupport::Unavailable {
             reason: SESSION_BUS_TIMEOUT.to_owned(),
         },
     }
 }
 
-/// What the Linux probe found.
 #[cfg(target_os = "linux")]
-#[derive(Debug)]
-enum LinuxProbe {
-    /// The bus answered, and the watcher name is (or is not) owned.
-    Answered {
-        /// Whether a tray host owns the watcher's name.
-        watcher_present: bool,
-    },
-    /// There was no session bus to talk to.
-    Unreachable,
-    /// The session bus did not answer in time.
-    TimedOut,
-}
-
-/// Ask the session bus whether a `StatusNotifierItem` host is there.
-///
-/// The probe runs on its own thread and the caller waits for a bounded time,
-/// so a wedged bus cannot hang the caller. A thread that misses the deadline
-/// is left to finish on its own: it is a probe, and the caller has already
-/// been given its answer.
-#[cfg(target_os = "linux")]
-fn probe_linux() -> LinuxProbe {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let Ok(worker) = std::thread::Builder::new()
-        .name("gregg-gui-tray-probe".to_owned())
-        .spawn(move || {
-            let _ = sender.send(probe_linux_now());
-        })
-    else {
-        return LinuxProbe::Unreachable;
-    };
-    // The probe thread is detached: it has nothing left to do once it has
-    // answered, and the caller must not wait for it.
-    drop(worker);
-    match receiver.recv_timeout(TRAY_PROBE_TIMEOUT) {
-        Ok(probe) => probe,
-        Err(_) => LinuxProbe::TimedOut,
+async fn probe_linux_now() -> zbus::Result<bool> {
+    let connection = zbus::connection::Builder::session()?
+        .method_timeout(TRAY_PROBE_TIMEOUT)
+        .build()
+        .await?;
+    let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
+    let name = zbus::names::BusName::try_from(STATUS_NOTIFIER_WATCHER)?;
+    if !dbus.name_has_owner(name).await? {
+        return Ok(false);
     }
-}
-
-/// The probe itself: talk to the session bus.
-#[cfg(target_os = "linux")]
-fn probe_linux_now() -> LinuxProbe {
-    let Ok(connection) = zbus::blocking::Connection::session() else {
-        return LinuxProbe::Unreachable;
-    };
-    let Ok(proxy) = zbus::blocking::fdo::DBusProxy::new(&connection) else {
-        return LinuxProbe::Unreachable;
-    };
-    let Ok(name) = zbus::names::BusName::try_from(STATUS_NOTIFIER_WATCHER) else {
-        return LinuxProbe::Unreachable;
-    };
-    // The name has an owner when a tray host is running. A name that is
-    // merely *activatable* does not count: no host is there yet, and the
-    // tray would not be there either.
-    match proxy.name_has_owner(name) {
-        Ok(watcher_present) => LinuxProbe::Answered { watcher_present },
-        Err(_) => LinuxProbe::Unreachable,
-    }
+    let watcher = zbus::Proxy::new(
+        &connection,
+        STATUS_NOTIFIER_WATCHER,
+        "/StatusNotifierWatcher",
+        STATUS_NOTIFIER_WATCHER,
+    )
+    .await?;
+    watcher
+        .get_property::<bool>("IsStatusNotifierHostRegistered")
+        .await
 }
 
 #[cfg(test)]

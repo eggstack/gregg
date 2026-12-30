@@ -2,6 +2,8 @@
 
 > Historical source and evidence from draft #4 (70223e3, CI 40215718703). The forward-port uses current Gregg main; prior measurements and desktop acceptance do not qualify this candidate. Native packaging and interactive acceptance remain outstanding.
 
+Current stacked native Linux exercise adds a watcher-owned but host-unregistered session and two host registration/disappearance cycles. It requires a new live D-Bus tray item on each host reappearance and opens fallback without the explicit panel flag. This remains a headless native exercise, not visible desktop acceptance.
+
 
 These are the helpers the `gui` CI job runs against the **built** GUI. They
 are not part of the GUI's own Cargo workspace: the GUI is a separate workspace
