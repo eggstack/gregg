@@ -1,6 +1,6 @@
 # Plan 191: cycle 5 repository bug audit corrective pass
 
-Status: in progress; implementation and closure pending.
+Status: complete at implementation `c5284ac`; see the closure record at the end.
 
 Depends on: baseline `399f1ac`; independent of Plan 091 and the completed
 155-190 line. This is the fifth cycle of the operator-requested repeated
@@ -306,4 +306,97 @@ not widen scope into unrelated refactors.
 
 ## Closure record
 
-Pending implementation and verification.
+Implemented in `c5284ac9f446d3bcd413c106777a336666651e22`; the cycle-5
+`bugs.md` was reviewed into this plan and deleted before implementation.
+
+- Scheduler and protocol (`greggd`, `gregg-protocol`): F1 `next_after` scans
+  every matching civil time on a date and returns the earliest instant strictly
+  after `after`, so DST fall-back repeated instances run in order for both
+  wildcard and multiple-minute hour schedules; F2 `truncate_tail_to_escaped_budget`
+  keeps the newest suffix within the JSON-escaped byte budget without splitting
+  UTF-8 (including budget `0`) while `truncate_to_escaped_budget` remains the
+  prefix API; F3 the tick publishes `coalesced: true` only when one tick folds
+  multiple missed occurrences; F4 pending retry `retry_at_unix_ms` is
+  reprojected from the unchanged monotonic remaining time on every tick.
+- greggd lifecycle and startup (`greggd`, `gregg-update`): F5 endpoint-absence
+  classification treats only connection refusal as proven absence and the
+  uninstall deletion gate blocks on occupied, unproven, or unreadable-config
+  endpoint state; F6 pure Windows ownership/quiesce helpers re-query SCM after
+  stopping, keep stopped-owned services stopped, wait out stop-pending, fail
+  owned-to-foreign/unknown before replacement, and return the effective
+  lifecycle for restart decisions; F7 cron ownership compares implicit and
+  explicit default config paths through `paths_equivalent`; F8/F14 the shared
+  `elevated_rerun_command`/`windows_shell_quote` helpers quote executable and
+  selected config, preserve operation flags such as `--purge`, and emit
+  platform-correct guidance; F9 macOS `--purge` preflights the daemon log
+  parent before mutation; F10 systemd ensures the `greggd` group via bounded
+  `getent`/ `/etc/group` fallback and `groupadd --system`; F11 permission
+  wording recognizes `operation not permitted`; F12 control sockets reject
+  encoded paths `>=` `UNIX_PATH_MAX` including the trailing NUL in both
+  primary and fallback validation; F13 startup instructions display the
+  selected config and quote executable/config in copy-paste commands.
+- Client config, CLI, and update (`gregg`, `gregg-update`): F15 client
+  uninstall/update permission hints use the shared config-aware helper; F16
+  stale temp cleanup preserves active `.gregg-edit-*` transaction files; F17
+  client update prepares and verifies the candidate before quiescing under the
+  launch lock, propagates status errors, and relaunches only a daemon that was
+  actually running; F18 both endpoint normalizers and eggpool validation reject
+  colon-containing non-IPv6 hosts while accepting IPv6/zoned IPv6; F19 startup
+  instructions shell-quote command words while keeping unit/plist bodies
+  intact; F20 `CronCacheShallowerThanDisplay` is emitted only when both depths
+  are within `1..=MAX`.
+- Client daemon and TUI (`gregg`): F21/F22 client cron uses strict shell-word
+  parsing, claims only the managed line a marker announces, preserves
+  orphaned-marker operator jobs, matches targets through `paths_equivalent`,
+  and removes an exact unmarked owned line before appending; F23 EggPool
+  `reduce_intents` detects converged-active transitions, bumps generation,
+  publishes, and rejects stale results after last-frontend disconnect; F25/F24
+  client systemd values round-trip C/control escapes with strict decoding and
+  malformed artifacts are not owned; F26 Unix SIGTERM joins Ctrl-C in the
+  terminal-restoring shutdown path; F27 the too-small layout derives its
+  threshold from the actual viewport top entry.
+- Host collectors (`gregg-host`): F28 Windows disk I/O uses
+  `IOCTL_DISK_PERFORMANCE` = `CTL_CODE(FILE_DEVICE_DISK, 0x08,
+  METHOD_BUFFERED, FILE_ANY_ACCESS)` (`0x0007_0020`), any-access handle, and
+  geometry EX `0x0007_00A0`; F29 Linux `/proc/self/mountinfo` is read as
+  bytes and decoded per line, skipping invalid records without dropping valid
+  drives; F30 FreeBSD devstat derives the generation header width from native
+  `c_long` and aligns 64-bit counters after name/unit with bounds checks
+  (64-bit qualified).
+- Scripts and documentation: F34 the sustained runner treats zombies and
+  unreadable `VmRSS`/`VmSize` as not alive and discards such samples; F35 the
+  sustained-runner tests drive production validation and parsing helpers;
+  F31–F33/F36–F39 behavior-affected documentation updated in the same pass:
+  `architecture/{overview,scripts-and-packaging,workspace,collectors,greggd-daemon,gregg-client,gregg-update}.md`,
+  `AGENTS.md`, `README.md`, `docs/{client,daemon}.md`,
+  `.opencode/skills/{gregg-client,greggd-daemon,platform-collectors,release-process,rust-workspace}/SKILL.md`,
+  and `CHANGELOG.md`.
+
+Verification recorded on `c5284ac`:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1059 passed / 2 ignored, gregg main 8, gregg-host 57, gregg-protocol 129 +
+  62 integration, gregg-update 56, greggd lib 583, greggd main 3, installer
+  rerun / linux collector / schedule validation 1 each; 0 failed).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=121 fail=0`.
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 50 tests
+  passed.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`. The Windows, macOS, and FreeBSD cfg-gated paths
+(including the Windows disk IOCTL, macOS purge/log paths, FreeBSD devstat
+layout, and platform startup/permission branches) were source-verified but not
+compiled or run natively here; native CI remains authority. The host lacks
+`shellcheck`, `pytest`, and `pwsh`, and there is no systemd bus, so the
+shellcheck job, the pytest invocation, PowerShell checks, and a live systemd
+round-trip were not run locally; the shell tests ran through `bash` and the
+Python tests through `python3 -m unittest`.
