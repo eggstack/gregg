@@ -162,7 +162,15 @@ pub fn collect_with_limits(
 ) -> Result<Vec<DriveMetrics>, CollectError> {
     let raw = source.read_mountinfo()?;
     let mut selected: HashMap<String, (usize, MountRecord)> = HashMap::new();
-    for (index, line) in raw.lines().enumerate() {
+    for (index, line) in raw.split(|byte| *byte == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Ok(line) = std::str::from_utf8(line) else {
+            tracing::warn!(
+                record = index,
+                "mountinfo record is not valid UTF-8; skipping"
+            );
+            continue;
+        };
         let Some(record) = parse_mountinfo_line(line) else {
             continue;
         };
@@ -310,6 +318,37 @@ mod tests {
         assert_eq!(
             collect_with_limits(&source, &CollectionLimits::gregg_defaults()).unwrap(),
             []
+        );
+    }
+
+    #[test]
+    fn non_utf8_records_are_skipped_without_dropping_valid_drives() {
+        let mut mountinfo = b"42 1 8:1 / / rw - ext4 /dev/sda1 rw\n".to_vec();
+        mountinfo.extend_from_slice(b"43 1 8:9 / /broken rw - ext4 /dev/bad\xffsource rw\n");
+        mountinfo.extend_from_slice(b"44 1 8:2 / /home rw - xfs /dev/sda2 rw\n");
+        let source = MemorySource::new()
+            .with_bytes("/proc/self/mountinfo", mountinfo)
+            .with_logical_cores(1);
+        let mut source = ProcSource::for_source(Arc::new(source));
+        for path in ["/", "/home"] {
+            source.memory_source_mut().unwrap().add_statvfs(
+                path,
+                RawStatvfs {
+                    blocks: 100,
+                    free_blocks: 40,
+                    available_blocks: 25,
+                    fragment_size: 1,
+                    block_size: 1,
+                },
+            );
+        }
+        let drives = collect_with_limits(&source, &CollectionLimits::gregg_defaults()).unwrap();
+        assert_eq!(
+            drives
+                .iter()
+                .map(|drive| drive.name.as_str())
+                .collect::<Vec<_>>(),
+            ["/", "/home"]
         );
     }
 

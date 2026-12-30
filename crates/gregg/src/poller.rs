@@ -6,9 +6,9 @@
 //! a typed [`PollOutcome`] that classifies every failure mode without
 //! leaking error chains to the caller.
 
+use std::net::{SocketAddr, ToSocketAddrs};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -264,6 +264,109 @@ pub struct PollBatch {
     pub results: Vec<PollResult>,
 }
 
+/// A request target ready for eggfetch.
+///
+/// For an IPv6 zone-ID endpoint the logical URL cannot carry the zone (the
+/// URL parser rejects it), so the target carries a zone-free `[addr]` URL
+/// plus the socket addresses resolved from `addr%zone`. Other hosts keep the
+/// ordinary URL and no pinned addresses.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestTarget {
+    pub(crate) url: Arc<str>,
+    pub(crate) resolved_addresses: Option<Vec<SocketAddr>>,
+}
+
+/// Why a request target could not be prepared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestTargetError {
+    /// The endpoint host itself is malformed.
+    InvalidHost(EndpointError),
+    /// The IPv6 zone identifier could not be resolved to a socket address.
+    ResolutionFailed,
+}
+
+impl std::fmt::Display for RequestTargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidHost(error) => write!(f, "{error}"),
+            Self::ResolutionFailed => f.write_str("could not resolve the IPv6 zone identifier"),
+        }
+    }
+}
+
+/// Decode a persisted host into its IPv6 address and zone identifier.
+///
+/// `normalize_host` persists the URL-safe `%25` separator. Exactly one
+/// leading `25` is stripped from the suffix, so `%25eth0` decodes to zone
+/// `eth0` and the double-encoded `%2525thfloor` decodes to `25thfloor`.
+/// A bare `%zone` is normalized first and then decodes the same way.
+pub(crate) fn decode_zone_host(host: &str) -> Option<(String, String)> {
+    let normalized = crate::endpoint::bracketed_host(host).ok()?;
+    let (address, zone_raw) = normalized.split_once('%')?;
+    if address.parse::<std::net::Ipv6Addr>().is_err() {
+        return None;
+    }
+    let zone = zone_raw.strip_prefix("25").unwrap_or(zone_raw);
+    if zone.is_empty() {
+        return None;
+    }
+    Some((address.to_owned(), zone.to_owned()))
+}
+
+/// Prepare the zone-free logical URL and (for zoned IPv6) resolved socket
+/// addresses for one endpoint request path.
+pub(crate) fn request_target(
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<RequestTarget, RequestTargetError> {
+    let normalized =
+        crate::endpoint::bracketed_host(host).map_err(RequestTargetError::InvalidHost)?;
+    if let Some((address, zone)) = decode_zone_host(&normalized) {
+        let lookup_host = format!("{address}%{zone}");
+        let resolved = (lookup_host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|_| RequestTargetError::ResolutionFailed)?;
+        let addresses: Vec<SocketAddr> = resolved.collect();
+        if addresses.is_empty() {
+            return Err(RequestTargetError::ResolutionFailed);
+        }
+        let url = format!("http://[{address}]:{port}{path}");
+        return Ok(RequestTarget {
+            url: Arc::from(url),
+            resolved_addresses: Some(addresses),
+        });
+    }
+    let bracketed = if normalized.contains(':') {
+        format!("[{normalized}]")
+    } else {
+        normalized
+    };
+    Ok(RequestTarget {
+        url: Arc::from(format!("http://{bracketed}:{port}{path}")),
+        resolved_addresses: None,
+    })
+}
+
+/// Apply the target's pinned addresses to a prepared request builder.
+pub(crate) fn apply_resolved_addresses(
+    builder: eggfetch_core::RequestBuilder,
+    target: &RequestTarget,
+) -> eggfetch_core::RequestBuilder {
+    match &target.resolved_addresses {
+        Some(addresses) => builder.resolved_addresses(addresses.iter().copied()),
+        None => builder,
+    }
+}
+
+/// Map a target-preparation failure to the metrics poll outcome.
+fn target_error_outcome(error: &RequestTargetError) -> PollOutcome {
+    match error {
+        RequestTargetError::InvalidHost(_) => PollOutcome::NetworkError,
+        RequestTargetError::ResolutionFailed => PollOutcome::DnsFailure,
+    }
+}
+
 /// Long-lived HTTP client for polling greggd endpoints.
 ///
 /// Wraps an `eggfetch_core::Client` with sensible defaults: redirect
@@ -273,6 +376,7 @@ pub struct PollBatch {
 #[derive(Clone)]
 pub struct HttpClient {
     client: eggfetch_core::Client,
+    timeout: Duration,
     #[cfg(test)]
     observer: Option<PollActivityObserver>,
 }
@@ -291,17 +395,21 @@ fn eggfetch_timeout(timeout: Duration) -> eggfetch_core::Timeout {
     }
 }
 
+fn eggfetch_client(timeout: Duration) -> eggfetch_core::Client {
+    eggfetch_core::Client::builder()
+        .timeout(eggfetch_timeout(timeout))
+        .max_idle_connections_per_host(4)
+        .max_decoded_body_size(MAX_RESPONSE_BYTES)
+        .build()
+}
+
 impl HttpClient {
     /// Create a new HTTP client with the given request timeout.
     #[must_use]
     pub fn new(timeout: Duration) -> Self {
-        let client = eggfetch_core::Client::builder()
-            .timeout(eggfetch_timeout(timeout))
-            .max_idle_connections_per_host(4)
-            .max_decoded_body_size(MAX_RESPONSE_BYTES)
-            .build();
         Self {
-            client,
+            client: eggfetch_client(timeout),
+            timeout,
             #[cfg(test)]
             observer: None,
         }
@@ -315,14 +423,30 @@ impl HttpClient {
     /// around the production poll path.
     #[cfg(test)]
     pub fn new_with_observer(timeout: Duration, observer: PollActivityObserver) -> Self {
-        let client = eggfetch_core::Client::builder()
-            .timeout(eggfetch_timeout(timeout))
-            .max_idle_connections_per_host(4)
-            .max_decoded_body_size(MAX_RESPONSE_BYTES)
-            .build();
         Self {
-            client,
+            client: eggfetch_client(timeout),
+            timeout,
             observer: Some(observer),
+        }
+    }
+
+    /// The whole-request deadline this client was built with.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Rebuild the client with a different request deadline.
+    ///
+    /// The test observer, when present, is preserved so a reloaded daemon
+    /// client keeps reporting the same concurrency measurements.
+    #[must_use]
+    pub fn with_timeout(&self, timeout: Duration) -> Self {
+        Self {
+            client: eggfetch_client(timeout),
+            timeout,
+            #[cfg(test)]
+            observer: self.observer.clone(),
         }
     }
 
@@ -342,20 +466,36 @@ impl HttpClient {
         let start = clock.now();
 
         // Try v2 first.
-        let Ok(v2_url) = v2_status_url(&endpoint.host, endpoint.port) else {
-            return Self::make_result(endpoint, PollOutcome::NetworkError, start, clock.now());
+        let v2_target = match request_target(&endpoint.host, endpoint.port, "/v2/status") {
+            Ok(target) => target,
+            Err(error) => {
+                return Self::make_result(
+                    endpoint,
+                    target_error_outcome(&error),
+                    start,
+                    clock.now(),
+                );
+            }
         };
         let v2_result = self
-            .poll_single_url(&v2_url, endpoint, ExpectedSchema::V2, start, clock)
+            .poll_single_url(&v2_target, endpoint, ExpectedSchema::V2, start, clock)
             .await;
 
         if matches!(&v2_result.outcome, PollOutcome::HttpStatus(404)) {
             // v2 returned 404 - fall back to v1.
-            let Ok(v1_url) = status_url(&endpoint.host, endpoint.port) else {
-                return Self::make_result(endpoint, PollOutcome::NetworkError, start, clock.now());
+            let v1_target = match request_target(&endpoint.host, endpoint.port, "/v1/status") {
+                Ok(target) => target,
+                Err(error) => {
+                    return Self::make_result(
+                        endpoint,
+                        target_error_outcome(&error),
+                        start,
+                        clock.now(),
+                    );
+                }
             };
             return self
-                .poll_single_url(&v1_url, endpoint, ExpectedSchema::V1, start, clock)
+                .poll_single_url(&v1_target, endpoint, ExpectedSchema::V1, start, clock)
                 .await;
         }
 
@@ -401,36 +541,42 @@ impl HttpClient {
     pub(crate) async fn poll_prepared(
         &self,
         endpoint: Endpoint,
-        v1_target: &Result<std::sync::Arc<str>, EndpointError>,
-        v2_target: &Result<std::sync::Arc<str>, EndpointError>,
+        v1_target: &Result<RequestTarget, RequestTargetError>,
+        v2_target: &Result<RequestTarget, RequestTargetError>,
         clock: &impl Clock,
     ) -> PollResult {
         #[cfg(test)]
         let _guard = self.observer.as_ref().map(|o| o.guard());
         let start = clock.now();
-        let Ok(v2_url) = v2_target else {
-            return Self::make_result_owned(
-                endpoint,
-                PollOutcome::NetworkError,
-                start,
-                clock.now(),
-            );
-        };
-        let v2_result = self
-            .poll_single_url_owned(v2_url.as_ref(), endpoint, ExpectedSchema::V2, start, clock)
-            .await;
-        if matches!(&v2_result.outcome, PollOutcome::HttpStatus(404)) {
-            let endpoint = v2_result.endpoint;
-            let Ok(v1_url) = v1_target else {
+        let v2_target = match v2_target {
+            Ok(target) => target,
+            Err(error) => {
                 return Self::make_result_owned(
                     endpoint,
-                    PollOutcome::NetworkError,
+                    target_error_outcome(error),
                     start,
                     clock.now(),
                 );
+            }
+        };
+        let v2_result = self
+            .poll_single_url_owned(v2_target, endpoint, ExpectedSchema::V2, start, clock)
+            .await;
+        if matches!(&v2_result.outcome, PollOutcome::HttpStatus(404)) {
+            let endpoint = v2_result.endpoint;
+            let v1_target = match v1_target {
+                Ok(target) => target,
+                Err(error) => {
+                    return Self::make_result_owned(
+                        endpoint,
+                        target_error_outcome(error),
+                        start,
+                        clock.now(),
+                    );
+                }
             };
             return self
-                .poll_single_url_owned(v1_url.as_ref(), endpoint, ExpectedSchema::V1, start, clock)
+                .poll_single_url_owned(v1_target, endpoint, ExpectedSchema::V1, start, clock)
                 .await;
         }
         v2_result
@@ -439,14 +585,16 @@ impl HttpClient {
     /// Owned single-URL poll moving the endpoint into the result.
     async fn poll_single_url_owned(
         &self,
-        url: &str,
+        target: &RequestTarget,
         endpoint: Endpoint,
         expected_schema: ExpectedSchema,
         start: std::time::Instant,
         clock: &impl Clock,
     ) -> PollResult {
-        let builder = match self.client.get(url) {
-            Ok(builder) => builder.max_decoded_body_size(MAX_RESPONSE_BYTES),
+        let builder = match self.client.get(target.url.as_ref()) {
+            Ok(builder) => {
+                apply_resolved_addresses(builder.max_decoded_body_size(MAX_RESPONSE_BYTES), target)
+            }
             Err(_) => {
                 return Self::make_result_owned(
                     endpoint,
@@ -565,14 +713,16 @@ impl HttpClient {
     /// Poll a single URL and return a [`PollResult`].
     async fn poll_single_url(
         &self,
-        url: &str,
+        target: &RequestTarget,
         endpoint: &Endpoint,
         expected_schema: ExpectedSchema,
         start: std::time::Instant,
         clock: &impl Clock,
     ) -> PollResult {
-        let builder = match self.client.get(url) {
-            Ok(builder) => builder.max_decoded_body_size(MAX_RESPONSE_BYTES),
+        let builder = match self.client.get(target.url.as_ref()) {
+            Ok(builder) => {
+                apply_resolved_addresses(builder.max_decoded_body_size(MAX_RESPONSE_BYTES), target)
+            }
             Err(_) => {
                 return Self::make_result(endpoint, PollOutcome::NetworkError, start, clock.now());
             }
@@ -1376,6 +1526,89 @@ mod tests {
     }
 
     #[test]
+    fn zone_host_decode_handles_persisted_and_bare_forms() {
+        assert_eq!(
+            decode_zone_host("fe80::1%25eth0"),
+            Some(("fe80::1".to_owned(), "eth0".to_owned()))
+        );
+        assert_eq!(
+            decode_zone_host("fe80::1%2525thfloor"),
+            Some(("fe80::1".to_owned(), "25thfloor".to_owned()))
+        );
+        assert_eq!(
+            decode_zone_host("fe80::1%eth0"),
+            Some(("fe80::1".to_owned(), "eth0".to_owned()))
+        );
+        assert_eq!(decode_zone_host("::1"), None);
+        assert_eq!(decode_zone_host("example.com"), None);
+    }
+
+    #[test]
+    fn request_target_failures_map_to_the_right_poll_outcome() {
+        assert_eq!(
+            target_error_outcome(&RequestTargetError::ResolutionFailed),
+            PollOutcome::DnsFailure
+        );
+        assert_eq!(
+            target_error_outcome(&RequestTargetError::InvalidHost(EndpointError::EmptyHost)),
+            PollOutcome::NetworkError
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unresolvable_zone_is_a_resolution_failure() {
+        assert_eq!(
+            request_target("::1%gregg-no-such-zone", 11310, "/v2/status").unwrap_err(),
+            RequestTargetError::ResolutionFailed
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn zoned_ipv6_endpoint_completes_live_v2_poll() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+        let payload = LinuxSnapshotV2Builder::default().build_payload();
+        let body = serde_json::to_string(&payload).unwrap().into_bytes();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let mut total = 0;
+            loop {
+                let n = stream.read(&mut buf[total..]).await.unwrap();
+                total += n;
+                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        });
+        let endpoint = Endpoint {
+            id: "zoned".into(),
+            host: "::1%1".into(),
+            port: addr.port(),
+            name: None,
+        };
+        let client = HttpClient::new(Duration::from_secs(5));
+        let result = client.poll(&endpoint, &crate::clock::RealClock).await;
+        assert!(
+            matches!(result.outcome, PollOutcome::OnlineV2(_)),
+            "zoned IPv6 poll failed: {:?}",
+            result.outcome
+        );
+    }
+
+    #[test]
     fn url_construction_rejects_invalid_host() {
         assert!(matches!(
             status_url("", 11310),
@@ -2016,5 +2249,22 @@ mod tests {
         // Hold the test alive so we can capture netstat from the parent shell.
         tokio::time::sleep(Duration::from_secs(8)).await;
         eprintln!("--- done ---");
+    }
+
+    #[test]
+    fn http_client_timeout_round_trips_and_preserves_the_observer() {
+        let observer = PollActivityObserver::new();
+        let client = HttpClient::new_with_observer(Duration::from_millis(500), observer.clone());
+        assert_eq!(client.timeout(), Duration::from_millis(500));
+
+        let updated = client.with_timeout(Duration::from_millis(1500));
+        assert_eq!(updated.timeout(), Duration::from_millis(1500));
+        let probe = updated.observer.as_ref().expect("observer preserved");
+        let _guard = probe.guard();
+        assert_eq!(
+            observer.peak(),
+            1,
+            "the rebuilt client must keep the same observer instance"
+        );
     }
 }

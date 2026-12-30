@@ -350,7 +350,7 @@ pub fn validate_payload_v2(payload: &StatusPayloadV2) -> Result<(), Vec<Validati
                     format!("drives[{index}].available_bytes"),
                 ));
             }
-            if !drive_names.insert(drive.name.trim()) {
+            if !drive_names.insert(drive.name.as_str()) {
                 violations.push(ValidationViolationV2::new(
                     ViolationKindV2::DuplicateDriveName,
                     format!("drives[{index}].name"),
@@ -417,7 +417,7 @@ fn validate_disk_io(
     // `TooManyDiskIoDevices` violation does not stop per-entry validation,
     // so the scan must stay linear over an attacker-sized list.
     let known_drives: Option<HashSet<&str>> =
-        drives.map(|drives| drives.iter().map(|drive| drive.name.trim()).collect());
+        drives.map(|drives| drives.iter().map(|drive| drive.name.as_str()).collect());
     let mut seen_ids: HashSet<&str> = HashSet::new();
     for (index, device) in disk_io.devices.iter().enumerate() {
         validate_disk_io_device(index, device, known_drives.as_ref(), out);
@@ -466,7 +466,7 @@ fn validate_disk_io_device(
         // reference cannot be verified; `Some([])` means "enumerated, none
         // eligible", so any association is dangling.
         if let Some(known_drives) = known_drives {
-            if !known_drives.contains(drive_name.trim()) {
+            if !known_drives.contains(drive_name.as_str()) {
                 out.push(ValidationViolationV2::new(
                     ViolationKindV2::UnknownDriveAssociation,
                     format!("disk_io.devices[{index}].drive_name"),
@@ -1347,6 +1347,62 @@ mod tests {
             .iter()
             .any(|violation| violation.field == "drives[1].name"
                 && violation.kind == ViolationKindV2::DuplicateDriveName));
+    }
+
+    #[test]
+    fn drive_names_and_associations_are_exact_not_trimmed() {
+        // The renderer associates disk I/O with a drive by exact string
+        // equality; the validator must not accept a trimmed match the
+        // renderer would miss, nor reject two exact distinct names.
+        let drives = vec![
+            DriveMetrics {
+                name: "/".into(),
+                used_bytes: 1,
+                total_bytes: 2,
+                available_bytes: None,
+            },
+            DriveMetrics {
+                name: " /".into(),
+                used_bytes: 1,
+                total_bytes: 2,
+                available_bytes: None,
+            },
+        ];
+        let payload = valid_payload(Some(drives.clone()));
+        payload.validate().expect("exact distinct names validate");
+
+        let mut payload = valid_payload(Some(drives));
+        payload.disk_io = Some(valid_disk_io(vec![DiskIoMetrics {
+            id: "sda".into(),
+            name: "sda".into(),
+            read_bytes_per_sec: 1,
+            write_bytes_per_sec: 2,
+            // Only the first drive ("/") matches exactly; trimming would
+            // have accepted " /" as the same drive.
+            drive_name: Some(" /".into()),
+        }]));
+        payload
+            .validate()
+            .expect("exact association with the spaced drive validates");
+
+        let mut payload = valid_payload(Some(vec![DriveMetrics {
+            name: " /".into(),
+            used_bytes: 1,
+            total_bytes: 2,
+            available_bytes: None,
+        }]));
+        payload.disk_io = Some(valid_disk_io(vec![DiskIoMetrics {
+            id: "sda".into(),
+            name: "sda".into(),
+            read_bytes_per_sec: 1,
+            write_bytes_per_sec: 2,
+            drive_name: Some("/".into()),
+        }]));
+        let error = payload.validate().unwrap_err();
+        assert!(error.iter().any(
+            |violation| violation.field == "disk_io.devices[0].drive_name"
+                && violation.kind == ViolationKindV2::UnknownDriveAssociation
+        ));
     }
 
     #[test]

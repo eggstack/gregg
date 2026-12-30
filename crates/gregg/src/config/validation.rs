@@ -175,6 +175,7 @@ pub(crate) fn validate_eggpool(violations: &mut Vec<ConfigViolation>, entry: &Eg
         || host.contains(']')
         || host.contains(char::is_whitespace)
         || host.chars().any(char::is_control)
+        || crate::endpoint::normalize_host(host).is_err()
     {
         violations.push(ConfigViolation::InvalidEggpoolHost {
             host: entry.host.clone(),
@@ -249,6 +250,29 @@ mod tests {
             .validate()
             .iter()
             .any(|violation| matches!(violation, ConfigViolation::InvalidEggpoolApiKeyEnv { .. })));
+    }
+
+    #[test]
+    fn eggpool_host_rejects_non_ipv6_colon_hosts() {
+        let mut config = Config {
+            eggpool: Some(EggpoolEntry {
+                id: "id".into(),
+                host: "web:01".into(),
+                port: DEFAULT_EGGPOOL_PORT,
+                scheme: EggpoolScheme::Http,
+                name: None,
+                api_key_env: None,
+            }),
+            ..Config::default()
+        };
+        assert!(config.validate().iter().any(|violation| matches!(
+            violation,
+            ConfigViolation::InvalidEggpoolHost { host } if host == "web:01"
+        )));
+        config.eggpool.as_mut().unwrap().host = "2001:db8::1".into();
+        assert!(config.is_valid(), "{:?}", config.validate());
+        config.eggpool.as_mut().unwrap().host = "fe80::1%25eth0".into();
+        assert!(config.is_valid(), "{:?}", config.validate());
     }
 
     // --- Validation ---
@@ -751,6 +775,27 @@ unknown_field = "oops"
                 crate::cron::MAX_DISPLAY_HISTORY + 100
             ))
         );
+        assert!(
+            !violations
+                .iter()
+                .any(|v| matches!(v, ConfigViolation::CronCacheShallowerThanDisplay { .. })),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn zero_cache_depth_does_not_also_report_a_relationship_problem() {
+        // cache_history = 0 is already reported as out of range; comparing it
+        // with a valid display depth would add a second, misleading diagnostic.
+        let config = Config {
+            cron: super::super::model::CronConfig {
+                display_history: 5,
+                cache_history: 0,
+            },
+            ..Config::default()
+        };
+        let violations = config.validate();
+        assert!(violations.contains(&ConfigViolation::InvalidCronCacheHistory(0)));
         assert!(
             !violations
                 .iter()

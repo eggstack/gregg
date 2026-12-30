@@ -11,7 +11,7 @@
 # 3. Installs the binary to /usr/local/bin.
 # 4. Installs the systemd unit file.
 # 5. Reloads systemd.
-# 6. Optionally enables and starts the service.
+# 6. Prints instructions to enable and start the service.
 #
 # Idempotent: safe to rerun. Preserves existing configuration.
 
@@ -41,6 +41,73 @@ die() {
     exit 1
 }
 
+# --- Architecture pre-flight ---
+
+# Canonical architecture family for a host `uname -m` value.
+host_arch_family() {
+    case "$1" in
+        x86_64|amd64) echo "x86_64" ;;
+        aarch64|arm64) echo "aarch64" ;;
+        armv7l|armv7) echo "armv7l" ;;
+        i386|i486|i586|i686) echo "x86" ;;
+        *) echo "" ;;
+    esac
+}
+
+# Canonical architecture family reported by `file` for an ELF binary.
+# GNU file spells x86-64 with a hyphen and 32-bit ARM as `ARM`; other
+# implementations emit x86_64/aarch64. Match aarch64 before ARM because GNU
+# file describes an AArch64 binary as `ARM aarch64`.
+file_arch_family() {
+    local out="$1"
+    if [[ "$out" =~ x86[-_]64 ]]; then
+        echo "x86_64"
+    elif [[ "$out" =~ aarch64 ]]; then
+        echo "aarch64"
+    elif [[ "$out" =~ 80386|i[3-6]86 ]]; then
+        echo "x86"
+    elif [[ "$out" =~ (^|[^[:alnum:]_])ARM([^[:alnum:]_]|$) ]]; then
+        echo "armv7l"
+    else
+        echo ""
+    fi
+}
+
+# Compare the binary's architecture against the host before any mutation.
+arch_preflight() {
+    local binary="$1"
+    local host_arch="$2"
+    local expected file_out file_arch
+    expected="$(host_arch_family "$host_arch")"
+    if command -v file >/dev/null 2>&1; then
+        file_out="$(file "$binary" 2>/dev/null || true)"
+        file_arch="$(file_arch_family "$file_out")"
+    else
+        file_out=""
+        file_arch=""
+        echo "warning: 'file' command not found; skipping binary architecture check" >&2
+    fi
+    if [[ -z "$expected" ]]; then
+        return 0
+    fi
+    if [[ -z "$file_arch" ]]; then
+        echo "warning: could not determine binary architecture; continuing" >&2
+    elif [[ "$file_arch" != "$expected" ]]; then
+        die "binary architecture ($file_arch from '$file_out') does not match host ($host_arch)"
+    fi
+}
+
+# Test seam: with GREGG_INSTALL_LINUX_TEST_ARCH=1, run only the architecture
+# preflight against BINARY_PATH and exit before requiring root. The host
+# architecture may be overridden with GREGG_TEST_HOST_ARCH; no system
+# mutation happens in this mode.
+if [[ "${GREGG_INSTALL_LINUX_TEST_ARCH:-0}" == "1" ]]; then
+    [[ -n "$BINARY_PATH" ]] || die "test mode requires a BINARY_PATH argument"
+    arch_preflight "$BINARY_PATH" "${GREGG_TEST_HOST_ARCH:-$(uname -m)}"
+    echo "architecture check passed"
+    exit 0
+fi
+
 # --- Pre-flight checks ---
 
 [[ $EUID -eq 0 ]] || die "this script must be run as root (use sudo)"
@@ -54,33 +121,7 @@ fi
 [[ -x "$BINARY_PATH" ]] || die "binary is not executable: $BINARY_PATH"
 
 # Validate architecture matches host.
-HOST_ARCH="$(uname -m)"
-if command -v file >/dev/null 2>&1; then
-  FILE_OUT="$(file "$BINARY_PATH" 2>/dev/null || true)"
-  FILE_ARCH="$(echo "$FILE_OUT" | grep -oE 'x86_64|aarch64|80386' | head -1)"
-  # armv7l fallback: 32-bit ARM binaries report only `ARM` in `file` output.
-  if [[ -z "$FILE_ARCH" ]]; then FILE_ARCH="$(echo "$FILE_OUT" | grep -oE 'ARM' | head -1)"; fi
-else
-  FILE_ARCH=""
-  echo "warning: 'file' command not found; skipping binary architecture check" >&2
-fi
-case "$HOST_ARCH" in
-    x86_64)  EXPECTED_ARCH="x86_64" ;;
-    aarch64) EXPECTED_ARCH="aarch64" ;;
-    armv7l)  EXPECTED_ARCH="ARM" ;;
-    *)       EXPECTED_ARCH="" ;;
-esac
-if [[ -n "$EXPECTED_ARCH" ]]; then
-  if [[ -z "$FILE_ARCH" ]]; then
-    echo "warning: could not determine binary architecture; continuing" >&2
-  elif [[ "$FILE_ARCH" != "$EXPECTED_ARCH" ]]; then
-    # Confirm via direct match before failing: the oE sniff above can
-    # mis-extract on multi-arch output, so re-check with grep -q.
-    if ! echo "$FILE_OUT" | grep -q "$EXPECTED_ARCH"; then
-      die "binary architecture ($FILE_ARCH) does not match host ($HOST_ARCH)"
-    fi
-  fi
-fi
+arch_preflight "$BINARY_PATH" "$(uname -m)"
 
 # Create dedicated service user if it doesn't exist.
 if ! id -u greggd >/dev/null 2>&1; then

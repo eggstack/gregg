@@ -36,8 +36,10 @@ gregg
 ```
 
 `gregg add` requires an explicit port. It accepts `host:port`, `[ipv6]:port`,
-`nickname@host:port`, and `http://host:port/`. HTTPS is not supported.
-`gregg remove` accepts a host without a port, including bracketed IPv6.
+`nickname@host:port`, and `http://host:port/`, including zoned IPv6 HTTP URLs
+(a portless bracketed IPv6 URL reports the missing explicit port). HTTPS is not
+supported. `gregg remove` accepts a host without a port, including bracketed
+IPv6.
 
 ## Navigation
 
@@ -58,7 +60,10 @@ daemon across the mismatch while refusing another config's daemon. It does not
 fall back to polling directly if it cannot connect. `gregg daemon startup
 install` registers the per-user startup entry and exits nonzero with manual
 instructions if registration fails; `gregg daemon startup instructions` prints
-the complete unit or plist body.
+the complete unit or plist body, and `gregg daemon startup status`/`remove`
+inspect every startup method available on the host. In the Systems pane,
+`Ctrl-R` hot-applies changed polling, timeout, concurrency, and cron cache
+depth settings.
 See the [client guide](https://github.com/eggstack/gregg/blob/main/docs/client.md)
 for configuration, EggPool, and daemon management.
 

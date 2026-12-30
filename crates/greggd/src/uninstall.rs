@@ -629,7 +629,12 @@ fn purge_empty_dir_for(config_path: &Path) -> Option<PathBuf> {
 // cleanup match below is exact.
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
 #[allow(clippy::cast_possible_truncation)]
-fn probe_dir_writable(dir: &Path, exe: &Path, purge: bool) -> Result<(), UninstallError> {
+fn probe_dir_writable(
+    dir: &Path,
+    exe: &Path,
+    config: Option<&Path>,
+    purge: bool,
+) -> Result<(), UninstallError> {
     // The per-process counter keeps two threads that share a pid and
     // nanosecond timestamp from colliding on the same probe name, which
     // would surface a spurious `AlreadyExists` as a preflight failure.
@@ -696,13 +701,14 @@ fn probe_dir_writable(dir: &Path, exe: &Path, purge: bool) -> Result<(), Uninsta
                 message: format!(
                     "permission denied writing to {}; rerun: {}",
                     dir.display(),
-                    gregg_update::elevated_rerun_hint(
+                    gregg_update::elevated_rerun_command(
                         exe,
                         if purge {
                             "uninstall --purge"
                         } else {
                             "uninstall"
                         },
+                        config,
                     )
                 ),
             })
@@ -726,15 +732,21 @@ fn preflight(plan: &UninstallPlan) -> Result<(), UninstallError> {
         // `run_uninstall`; preflight has nothing to check for them.
         return Ok(());
     }
-    gregg_update::preflight_uninstall_writable(&plan.exe_path, &plan.exe_path, plan.purge)?;
+    let config_hint = plan.explicit_config.then_some(plan.config_path.as_path());
+    gregg_update::preflight_uninstall_writable(
+        &plan.exe_path,
+        &plan.exe_path,
+        config_hint,
+        plan.purge,
+    )?;
     if plan.systemd_teardown {
         if let Some(parent) = standard_systemd_unit_path().parent() {
-            probe_dir_writable(parent, &plan.exe_path, plan.purge)?;
+            probe_dir_writable(parent, &plan.exe_path, config_hint, plan.purge)?;
         }
     }
     if plan.launchd_teardown {
         if let Some(parent) = standard_launchd_plist_path().parent() {
-            probe_dir_writable(parent, &plan.exe_path, plan.purge)?;
+            probe_dir_writable(parent, &plan.exe_path, config_hint, plan.purge)?;
         }
     }
     if plan.cron_teardown && !plan.discovery.crontab_available {
@@ -745,7 +757,16 @@ fn preflight(plan: &UninstallPlan) -> Result<(), UninstallError> {
     if plan.purge && plan.config_exists {
         if let Some(parent) = plan.config_path.parent() {
             if !parent.as_os_str().is_empty() {
-                probe_dir_writable(parent, &plan.exe_path, plan.purge)?;
+                probe_dir_writable(parent, &plan.exe_path, config_hint, plan.purge)?;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if plan.purge {
+        let log = Path::new(MACOS_DAEMON_LOG);
+        if log.exists() {
+            if let Some(parent) = log.parent() {
+                probe_dir_writable(parent, &plan.exe_path, config_hint, plan.purge)?;
             }
         }
     }
@@ -818,8 +839,8 @@ fn wait_for_endpoint_absence(plan: &UninstallPlan) -> Result<(), UninstallError>
     let target = crate::cli::croncheck_target(&config);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match crate::cli::probe_greggd(target) {
-            crate::cli::CroncheckProbe::Absent => return Ok(()),
+        match crate::cli::probe_endpoint_absence(target) {
+            crate::cli::EndpointAbsence::Absent => return Ok(()),
             _ if Instant::now() >= deadline => {
                 return Err(UninstallError::UncertainStop {
                     message: "the daemon did not release its endpoint after stop; it may still be running".to_string(),
@@ -827,6 +848,49 @@ fn wait_for_endpoint_absence(plan: &UninstallPlan) -> Result<(), UninstallError>
             }
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
+    }
+}
+
+/// Final TOCTOU gate immediately before executable deletion.
+///
+/// Only a connection refusal proves the endpoint is absent. A valid Gregg
+/// answer (`Occupied`), a foreign peer (`NotGregg`), a timeout/read/protocol
+/// failure, and an unreadable config all fail closed with `UncertainStop`.
+fn verify_endpoint_absent(config_path: &Path, explicit: bool) -> Result<(), UninstallError> {
+    verify_endpoint_absent_with_probe(
+        config_path,
+        explicit,
+        crate::cli::probe_endpoint_absence_for_deletion,
+    )
+}
+
+fn verify_endpoint_absent_with_probe(
+    config_path: &Path,
+    explicit: bool,
+    probe: impl FnOnce(std::net::SocketAddr) -> crate::cli::EndpointAbsence,
+) -> Result<(), UninstallError> {
+    let config = crate::cli::load_config(config_path, explicit).map_err(|error| {
+        // Fail closed: an unreadable or removed config means the endpoint
+        // cannot be probed at all. Assuming "stopped" here would unlink
+        // the executable while a daemon may still be bound to it.
+        UninstallError::UncertainStop {
+            message: format!(
+                "cannot verify the daemon stopped: failed to load {}: {error}",
+                config_path.display()
+            ),
+        }
+    })?;
+    let target = crate::cli::croncheck_target(&config);
+    match probe(target) {
+        crate::cli::EndpointAbsence::Absent => Ok(()),
+        crate::cli::EndpointAbsence::Occupied => Err(UninstallError::UncertainStop {
+            message: "the daemon endpoint still answers before deletion; it may still be running"
+                .to_string(),
+        }),
+        crate::cli::EndpointAbsence::Unproven => Err(UninstallError::UncertainStop {
+            message: "could not prove the daemon endpoint is absent before deletion (only connection refused proves absence); it may still be running"
+                .to_string(),
+        }),
     }
 }
 
@@ -845,7 +909,11 @@ fn purge_config(plan: &UninstallPlan) -> Result<(), UninstallError> {
                 message: format!(
                     "permission denied removing {}; rerun: {}",
                     plan.config_path.display(),
-                    gregg_update::elevated_rerun_hint(&plan.exe_path, "uninstall --purge")
+                    gregg_update::elevated_rerun_command(
+                        &plan.exe_path,
+                        "uninstall --purge",
+                        plan.explicit_config.then_some(plan.config_path.as_path()),
+                    )
                 ),
             });
         }
@@ -871,7 +939,11 @@ fn purge_config(plan: &UninstallPlan) -> Result<(), UninstallError> {
                 return Err(UninstallError::Permission {
                     message: format!(
                         "permission denied removing {MACOS_DAEMON_LOG}; rerun: {}",
-                        gregg_update::elevated_rerun_hint(&plan.exe_path, "uninstall --purge")
+                        gregg_update::elevated_rerun_command(
+                            &plan.exe_path,
+                            "uninstall --purge",
+                            plan.explicit_config.then_some(plan.config_path.as_path()),
+                        )
                     ),
                 });
             }
@@ -942,10 +1014,20 @@ fn execute_plan(plan: &UninstallPlan) -> Result<(), UninstallError> {
     preflight(plan)?;
 
     if plan.systemd_teardown {
-        crate::startup::uninstall_systemd(&plan.exe_path)?;
+        crate::startup::uninstall_systemd(
+            &plan.exe_path,
+            &plan.config_path,
+            plan.explicit_config,
+            plan.purge,
+        )?;
     }
     if plan.launchd_teardown {
-        crate::startup::uninstall_launchd(&plan.exe_path)?;
+        crate::startup::uninstall_launchd(
+            &plan.exe_path,
+            &plan.config_path,
+            plan.explicit_config,
+            plan.purge,
+        )?;
     }
     if plan.cron_teardown {
         crate::startup::uninstall_cron_for_config(
@@ -961,8 +1043,16 @@ fn execute_plan(plan: &UninstallPlan) -> Result<(), UninstallError> {
             .map_err(|e| match e {
                 crate::service::ServiceError::AccessDenied => UninstallError::Permission {
                     message: format!(
-                        "access denied removing the greggd service; rerun {} from an Administrator shell",
-                        plan.exe_path.display()
+                        "access denied removing the greggd service; rerun: {}",
+                        gregg_update::elevated_rerun_command(
+                            &plan.exe_path,
+                            if plan.purge {
+                                "uninstall --purge"
+                            } else {
+                                "uninstall"
+                            },
+                            plan.explicit_config.then_some(plan.config_path.as_path()),
+                        )
                     ),
                 },
                 other => UninstallError::Service {
@@ -978,35 +1068,10 @@ fn execute_plan(plan: &UninstallPlan) -> Result<(), UninstallError> {
     // daemon that started after discovery must block deletion rather than
     // have its executable unlinked from under it. This also covers a direct
     // stop, whose earlier probe could be bypassed by a relaunch race. Only a
-    // provably absent endpoint (`Unreachable`) permits deletion; any valid
-    // Gregg answer, a foreign peer (`NotGregg`), or an unreadable config
-    // fails closed.
-    let still_present = match crate::cli::load_config(&plan.config_path, plan.explicit_config) {
-        Ok(config) => {
-            let target = crate::cli::croncheck_target(&config);
-            !matches!(
-                crate::cli::probe_health(target),
-                crate::cli::HealthProbe::Unreachable
-            )
-        }
-        // Fail closed: an unreadable or removed config means the endpoint
-        // cannot be probed at all. Assuming "stopped" here would unlink
-        // the executable while a daemon may still be bound to it.
-        Err(error) => {
-            return Err(UninstallError::UncertainStop {
-                message: format!(
-                    "cannot verify the daemon stopped: failed to load {}: {error}",
-                    plan.config_path.display()
-                ),
-            });
-        }
-    };
-    if still_present {
-        return Err(UninstallError::UncertainStop {
-            message: "the daemon endpoint still answers before deletion; it may still be running"
-                .to_string(),
-        });
-    }
+    // connection refusal proves absence; any valid Gregg answer, a foreign
+    // peer (`NotGregg`), a timeout/read/protocol failure, or an unreadable
+    // config fails closed.
+    verify_endpoint_absent(&plan.config_path, plan.explicit_config)?;
 
     #[cfg(unix)]
     if let Some(ownership) = &plan.cargo {
@@ -1020,14 +1085,20 @@ fn execute_plan(plan: &UninstallPlan) -> Result<(), UninstallError> {
         if plan.purge {
             purge_config(plan)?;
         }
-        gregg_update::self_delete_current_exe(plan.purge)?;
+        gregg_update::self_delete_current_exe(
+            plan.purge,
+            plan.explicit_config.then_some(plan.config_path.as_path()),
+        )?;
     }
     #[cfg(not(unix))]
     {
         if plan.purge {
             purge_config(plan)?;
         }
-        gregg_update::self_delete_current_exe(plan.purge)?;
+        gregg_update::self_delete_current_exe(
+            plan.purge,
+            plan.explicit_config.then_some(plan.config_path.as_path()),
+        )?;
     }
     eprintln!("greggd uninstalled");
     if plan.purge {
@@ -1502,5 +1573,109 @@ mod tests {
         assert_eq!(decide_direct_stop(&stopped), DirectStopDecision::Proceed);
         let absent: Result<StopOutcome, ControlError> = Ok(StopOutcome::NotRunning);
         assert_eq!(decide_direct_stop(&absent), DirectStopDecision::Proceed);
+    }
+
+    fn gate_config(port: u16) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "greggd_uninstall_gate_{}_{}",
+            std::process::id(),
+            port
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("greggd.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "name = \"gate-test\"\nhost = \"127.0.0.1\"\nport = {port}\nsample_interval_ms = 1000\nstale_after_ms = 10000\n"
+            ),
+        )
+        .unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn deletion_gate_proceeds_when_endpoint_refuses() {
+        let port = 18301;
+        let (dir, config) = gate_config(port);
+        verify_endpoint_absent_with_probe(&config, true, |target| {
+            assert_eq!(target, std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+            crate::cli::EndpointAbsence::Absent
+        })
+        .expect("a connection refusal permits deletion");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deletion_gate_blocks_on_timeout() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 1024];
+                let _ = stream.read(&mut request);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        let (dir, config) = gate_config(port);
+        let result = verify_endpoint_absent(&config, true);
+        assert!(
+            matches!(result, Err(UninstallError::UncertainStop { .. })),
+            "a timeout is not proven absence: {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deletion_gate_blocks_on_non_gregg_http() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 1024];
+                let _ = stream.read(&mut request);
+                let body = r#"{"ok":true}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let (dir, config) = gate_config(port);
+        let result = verify_endpoint_absent(&config, true);
+        assert!(
+            matches!(result, Err(UninstallError::UncertainStop { .. })),
+            "NotGregg must block deletion: {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deletion_gate_blocks_when_daemon_still_answers() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 1024];
+                let _ = stream.read(&mut request);
+                let body = r#"{"schema_version":2,"state":"warming","category":"warming","message":"warming"}"#;
+                let response = format!(
+                    "HTTP/1.1 503 Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let (dir, config) = gate_config(port);
+        let result = verify_endpoint_absent(&config, true);
+        assert!(
+            matches!(result, Err(UninstallError::UncertainStop { .. })),
+            "a live Gregg answer must block deletion: {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

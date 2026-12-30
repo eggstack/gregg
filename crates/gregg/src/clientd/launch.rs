@@ -467,16 +467,19 @@ pub async fn restart_with_executable(
     quiesced.relaunch(store, executable).await
 }
 
-/// A client daemon stopped for an update, holding the launch lock across the
-/// stop -> replace -> relaunch window.
+/// A client daemon quiesced for an update, holding the launch lock across
+/// the stop -> replace -> relaunch window.
 ///
-/// Dropping the guard without calling [`UpdateQuiesce::relaunch`] releases the
-/// lock and leaves the daemon stopped, which is the honest state when the
-/// replacement itself fails.
+/// [`UpdateQuiesce::stopped_running`] records whether a daemon was actually
+/// running when the lock was taken, so an update leaves a stopped daemon
+/// stopped instead of resurrecting it. Dropping the guard without calling
+/// [`UpdateQuiesce::relaunch`] releases the lock and leaves any stopped daemon
+/// stopped, which is the honest state when the replacement itself fails.
 pub struct UpdateQuiesce {
     lock: FileLockGuard,
     identity: ClientDaemonIdentity,
     version: &'static str,
+    stopped_running: bool,
 }
 
 /// Stop the identified client daemon for `store`'s config before replacing the
@@ -491,12 +494,17 @@ pub struct UpdateQuiesce {
 /// window exclusive with the one `ensure_running` holds — and holding it across
 /// the executable replacement keeps a concurrent launcher from starting the old
 /// image in between.
+///
+/// The returned [`UpdateQuiesce`] records whether a daemon was actually
+/// running when the lock was taken, so the caller can leave a stopped daemon
+/// stopped instead of resurrecting it.
 pub async fn quiesce_for_update(store: &ConfigStore) -> Result<UpdateQuiesce, EnsureError> {
     let identity = ClientDaemonIdentity::for_path(store.path());
     let version = env!("CARGO_PKG_VERSION");
 
     let lock = acquire_launch_lock(&identity).await?;
-    if daemon::status(&identity).await?.running {
+    let stopped_running = daemon::status(&identity).await?.running;
+    if stopped_running {
         daemon::stop(&identity, version)
             .await
             .map_err(EnsureError::Transport)?;
@@ -506,10 +514,22 @@ pub async fn quiesce_for_update(store: &ConfigStore) -> Result<UpdateQuiesce, En
         lock,
         identity,
         version,
+        stopped_running,
     })
 }
 
 impl UpdateQuiesce {
+    /// Whether a daemon was running when the launch lock was taken and was
+    /// stopped by [`quiesce_for_update`].
+    ///
+    /// Because the answer comes from the status read performed inside the
+    /// lock, it reflects a daemon started or stopped while the caller was
+    /// preparing the replacement.
+    #[must_use]
+    pub fn stopped_running(&self) -> bool {
+        self.stopped_running
+    }
+
     /// Spawn the replacement daemon from `executable`, confirm readiness, and
     /// release the launch lock.
     ///
@@ -530,6 +550,7 @@ impl UpdateQuiesce {
             lock,
             identity,
             version,
+            ..
         } = self;
         let ready =
             spawn_and_confirm_at(executable, store.path(), &identity, version, READY_TIMEOUT).await;
@@ -544,7 +565,7 @@ impl UpdateQuiesce {
 /// is a failed launch, and the caller must be able to tell that apart from a
 /// successful one. `ready_timeout` is a parameter so the wait can be exercised
 /// without spending the production budget.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn spawn_and_confirm(
     config_path: &std::path::Path,
     identity: &ClientDaemonIdentity,
@@ -897,6 +918,77 @@ mod tests {
             cancel.cancel();
             drop(holder);
             let _ = tokio::time::timeout(Duration::from_secs(10), contender).await;
+            let _ = tokio::time::timeout(Duration::from_secs(10), daemon_task).await;
+        });
+    }
+
+    #[test]
+    fn quiescing_without_a_running_daemon_reports_nothing_stopped() {
+        let dir = TempDir::new("quiesce-stopped");
+        let store = store_for(&dir);
+        let identity = ClientDaemonIdentity::for_path(store.path());
+
+        runtime().block_on(async {
+            let quiesced = quiesce_for_update(&store)
+                .await
+                .expect("quiesce succeeds with no daemon");
+            assert!(
+                !quiesced.stopped_running(),
+                "a stopped daemon must be reported as not running at quiesce time"
+            );
+            assert!(
+                !crate::clientd::daemon::status(&identity)
+                    .await
+                    .expect("status")
+                    .running
+            );
+            drop(quiesced);
+        });
+    }
+
+    #[test]
+    fn quiescing_a_running_daemon_reports_it_stopped() {
+        let dir = TempDir::new("quiesce-running");
+        let store = store_for(&dir);
+        let identity = ClientDaemonIdentity::for_path(store.path());
+
+        runtime().block_on(async {
+            let cancel = CancellationToken::new();
+            let daemon_task = tokio::spawn(run_daemon(
+                ConfigStore::new(store.path().to_path_buf()),
+                identity.clone(),
+                cancel.clone(),
+            ));
+            let mut ready = false;
+            for _ in 0..400 {
+                if crate::clientd::daemon::status(&identity)
+                    .await
+                    .is_ok_and(|status| status.running)
+                {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(ready, "daemon never became ready");
+
+            let quiesced = quiesce_for_update(&store)
+                .await
+                .expect("quiesce stops the running daemon");
+            assert!(
+                quiesced.stopped_running(),
+                "a daemon running at quiesce time must be reported stopped"
+            );
+            assert!(
+                !crate::clientd::daemon::status(&identity)
+                    .await
+                    .expect("status")
+                    .running,
+                "the stopped daemon must be gone before replacement"
+            );
+            drop(quiesced);
+
+            cancel.cancel();
             let _ = tokio::time::timeout(Duration::from_secs(10), daemon_task).await;
         });
     }

@@ -341,8 +341,8 @@ impl Config {
         // Only meaningful when both depths are individually in range; an
         // out-of-range value is already reported above and comparing it here
         // would produce a second, misleading diagnostic.
-        if self.cron.display_history <= crate::cron::MAX_DISPLAY_HISTORY
-            && self.cron.cache_history <= crate::cron::MAX_CACHE_HISTORY
+        if (1..=crate::cron::MAX_DISPLAY_HISTORY).contains(&self.cron.display_history)
+            && (1..=crate::cron::MAX_CACHE_HISTORY).contains(&self.cron.cache_history)
             && self.cron.cache_history < self.cron.display_history
         {
             violations.push(ConfigViolation::CronCacheShallowerThanDisplay {

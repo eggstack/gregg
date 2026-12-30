@@ -85,12 +85,14 @@ pub struct UninstallPlan {
     pub purge: bool,
     /// Positively identified Cargo ownership, if any.
     pub cargo: Option<gregg_update::CargoOwnership>,
-    /// The client-daemon startup registration for this config, and what
-    /// uninstall would do to it.
+    /// Every candidate client-daemon startup registration for this config,
+    /// and what uninstall would do to it.
     ///
     /// Computed by the same ownership parser the installer used, so a plan and
-    /// its execution cannot disagree about what is Gregg's.
-    pub clientd_startup: crate::clientd::startup::UninstallStep,
+    /// its execution cannot disagree about what is Gregg's. Every
+    /// OS-appropriate method is inspected so a stale registration under a
+    /// manager the current session would not choose is still found.
+    pub clientd_startup: Vec<crate::clientd::startup::MethodInspection>,
     /// Whether a client daemon is currently serving this config.
     pub clientd_running: bool,
     /// The config identity the plan is about.
@@ -118,22 +120,37 @@ impl UninstallPlan {
                 ownership.uninstall_command()
             ));
         }
-        match self.clientd_startup.action {
-            crate::clientd::startup::UninstallAction::RemoveOwned => lines.push(format!(
-                "remove client-daemon startup entry: {}",
-                self.clientd_startup.artifact.display()
-            )),
-            crate::clientd::startup::UninstallAction::AlreadyAbsent => {
-                lines.push("client-daemon startup: not registered".to_owned());
+        let mut startup_entries = self
+            .clientd_startup
+            .iter()
+            .filter(|entry| {
+                entry.step.action != crate::clientd::startup::UninstallAction::AlreadyAbsent
+            })
+            .peekable();
+        if startup_entries.peek().is_none() {
+            lines.push("client-daemon startup: not registered".to_owned());
+        } else {
+            for entry in startup_entries {
+                match entry.step.action {
+                    crate::clientd::startup::UninstallAction::RemoveOwned => lines.push(format!(
+                        "remove client-daemon startup entry: {}",
+                        entry.step.artifact.display()
+                    )),
+                    crate::clientd::startup::UninstallAction::AlreadyAbsent => {}
+                    crate::clientd::startup::UninstallAction::PreservedForeign => {
+                        lines.push(format!(
+                            "preserve foreign client-daemon startup entry: {}",
+                            entry.step.artifact.display()
+                        ));
+                    }
+                    crate::clientd::startup::UninstallAction::PreservedUnknown => {
+                        lines.push(format!(
+                            "preserve client-daemon startup entry of unprovable ownership: {}",
+                            entry.step.artifact.display()
+                        ));
+                    }
+                }
             }
-            crate::clientd::startup::UninstallAction::PreservedForeign => lines.push(format!(
-                "preserve foreign client-daemon startup entry: {}",
-                self.clientd_startup.artifact.display()
-            )),
-            crate::clientd::startup::UninstallAction::PreservedUnknown => lines.push(format!(
-                "preserve client-daemon startup entry of unprovable ownership: {}",
-                self.clientd_startup.artifact.display()
-            )),
         }
         lines.push(if self.clientd_running {
             format!(
@@ -203,7 +220,7 @@ pub fn plan_uninstall_with_clientd(
     );
     let identity = crate::clientd::ClientDaemonIdentity::for_path(config_path);
     let target = crate::clientd::startup::StartupTarget::new(exe_path, config_path, identity.id());
-    let clientd_startup = crate::clientd::startup::inspect(&target);
+    let clientd_startup = crate::clientd::startup::inspect_all(&target);
     UninstallPlan {
         exe_path: exe_path.to_path_buf(),
         config_path: config_path.to_path_buf(),
@@ -304,28 +321,57 @@ fn owned_startup_artifact_parent(artifact: &Path) -> Option<&Path> {
 /// Preflight every practical permission requirement before any teardown
 /// mutation: the executable location, the `--purge` config directory, and the
 /// parent of an owned file-backed startup artifact.
+fn selected_config_for_hint(config_path: &Path) -> Option<&Path> {
+    if gregg_update::uninstall::paths_equivalent(
+        config_path,
+        &crate::config::Config::default_path(),
+    ) {
+        None
+    } else {
+        Some(config_path)
+    }
+}
+
 fn preflight(plan: &UninstallPlan) -> Result<(), UninstallError> {
     let operation = if plan.purge {
         "uninstall --purge"
     } else {
         "uninstall"
     };
-    gregg_update::preflight_uninstall_writable(&plan.exe_path, &plan.exe_path, plan.purge)?;
+    let config_hint = selected_config_for_hint(&plan.config_path);
+    gregg_update::preflight_uninstall_writable(
+        &plan.exe_path,
+        &plan.exe_path,
+        config_hint,
+        plan.purge,
+    )?;
     if plan.purge && plan.config_exists {
         if let Some(parent) = plan
             .config_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            gregg_update::check_directory_writable_for(parent, &plan.exe_path, operation)?;
+            gregg_update::check_directory_writable_for(
+                parent,
+                &plan.exe_path,
+                config_hint,
+                operation,
+            )?;
         }
     }
-    if matches!(
-        plan.clientd_startup.action,
-        crate::clientd::startup::UninstallAction::RemoveOwned
-    ) {
-        if let Some(parent) = owned_startup_artifact_parent(&plan.clientd_startup.artifact) {
-            gregg_update::check_directory_writable_for(parent, &plan.exe_path, operation)?;
+    for entry in &plan.clientd_startup {
+        if matches!(
+            entry.step.action,
+            crate::clientd::startup::UninstallAction::RemoveOwned
+        ) {
+            if let Some(parent) = owned_startup_artifact_parent(&entry.step.artifact) {
+                gregg_update::check_directory_writable_for(
+                    parent,
+                    &plan.exe_path,
+                    config_hint,
+                    operation,
+                )?;
+            }
         }
     }
     Ok(())
@@ -370,20 +416,35 @@ pub fn execute_plan(plan: &UninstallPlan, dry_run: bool) -> Result<(), Uninstall
         gregg_update::uninstall::cargo_uninstall(ownership)
             .map_err(|e| UninstallError::CargoFailed(e.to_string()))?;
         if plan.purge {
-            purge_config(&plan.config_path)?;
+            purge_config(
+                &plan.config_path,
+                selected_config_for_hint(&plan.config_path),
+            )?;
         }
     } else {
         if plan.purge {
-            purge_config(&plan.config_path)?;
+            purge_config(
+                &plan.config_path,
+                selected_config_for_hint(&plan.config_path),
+            )?;
         }
-        gregg_update::self_delete_current_exe(plan.purge)?;
+        gregg_update::self_delete_current_exe(
+            plan.purge,
+            selected_config_for_hint(&plan.config_path),
+        )?;
     }
     #[cfg(not(unix))]
     {
         if plan.purge {
-            purge_config(&plan.config_path)?;
+            purge_config(
+                &plan.config_path,
+                selected_config_for_hint(&plan.config_path),
+            )?;
         }
-        gregg_update::self_delete_current_exe(plan.purge)?;
+        gregg_update::self_delete_current_exe(
+            plan.purge,
+            selected_config_for_hint(&plan.config_path),
+        )?;
     }
     Ok(())
 }
@@ -436,33 +497,35 @@ fn quiesce_clientd(plan: &UninstallPlan) -> Result<(), UninstallError> {
         })
 }
 
-/// Remove the client daemon's startup registration, but only Gregg's own.
+/// Remove the client daemon's startup registrations, but only Gregg's own.
+///
+/// Every planned owned artifact is attempted even if an earlier manager step
+/// fails; ownership is rechecked inside `uninstall_with` before each mutation,
+/// and the returned error names the artifact that could not be removed.
 fn remove_clientd_startup(plan: &UninstallPlan) -> Result<(), UninstallError> {
-    use crate::clientd::startup::UninstallAction;
-    match plan.clientd_startup.action {
-        // Nothing registered, or something we will not touch. Either way the
-        // executable can go.
-        UninstallAction::AlreadyAbsent
-        | UninstallAction::PreservedForeign
-        | UninstallAction::PreservedUnknown => Ok(()),
-        UninstallAction::RemoveOwned => {
-            let target = crate::clientd::startup::StartupTarget::new(
-                &plan.exe_path,
-                &plan.config_path,
-                &plan.clientd_id,
-            );
-            crate::clientd::startup::uninstall(&target).map_err(|e| {
-                UninstallError::ClientDaemon {
-                    message: format!(
-                        "could not remove the client-daemon startup entry at {}: {e}. \
-                         Remove it by hand, or re-run once the manager is available",
-                        plan.clientd_startup.artifact.display()
-                    ),
-                }
-            })?;
-            Ok(())
+    use crate::clientd::startup::{StartupTarget, UninstallAction};
+    let target = StartupTarget::new(&plan.exe_path, &plan.config_path, &plan.clientd_id);
+    let mut first_error: Option<(PathBuf, String)> = None;
+    for entry in &plan.clientd_startup {
+        if entry.step.action != UninstallAction::RemoveOwned {
+            continue;
+        }
+        if let Err(error) = crate::clientd::startup::uninstall_with(&target, entry.method) {
+            if first_error.is_none() {
+                first_error = Some((entry.step.artifact.clone(), error.to_string()));
+            }
         }
     }
+    if let Some((artifact, error)) = first_error {
+        return Err(UninstallError::ClientDaemon {
+            message: format!(
+                "could not remove the client-daemon startup entry at {}: {error}. \
+                 Remove it by hand, or re-run once the manager is available",
+                artifact.display()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Remove the resolved client config file for `--purge`.
@@ -470,16 +533,17 @@ fn remove_clientd_startup(plan: &UninstallPlan) -> Result<(), UninstallError> {
 /// Removes only the exact file; the parent directory is removed only
 /// when [`purge_empty_dir_for`] identifies a known standard Gregg
 /// directory that is empty after the file is gone. Never recurses.
-fn purge_config(config_path: &Path) -> Result<(), UninstallError> {
+fn purge_config(config_path: &Path, config_hint: Option<&Path>) -> Result<(), UninstallError> {
     match std::fs::remove_file(config_path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             return Err(UninstallError::Permission {
                 message: format!("permission denied removing {}", config_path.display()),
-                elevated: gregg_update::elevated_rerun_hint(
+                elevated: gregg_update::elevated_rerun_command(
                     Path::new(&current_exe_hint()),
                     "uninstall --purge",
+                    config_hint,
                 ),
             });
         }
@@ -623,7 +687,7 @@ mod tests {
 
         // A custom --config path is never a standard dir, so no dir removal.
         assert_eq!(purge_empty_dir_for(&config), None);
-        purge_config(&config).unwrap();
+        purge_config(&config, None).unwrap();
         assert!(!config.exists());
         assert!(
             custom_parent.exists(),
@@ -637,7 +701,7 @@ mod tests {
     fn purge_missing_config_is_a_noop() {
         let dir = tmp_case("purge_missing");
         let config = dir.join("absent.toml");
-        purge_config(&config).unwrap();
+        purge_config(&config, None).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -704,7 +768,10 @@ mod tests {
             config_exists,
             purge,
             cargo: None,
-            clientd_startup: crate::clientd::startup::UninstallStep { artifact, action },
+            clientd_startup: vec![crate::clientd::startup::MethodInspection {
+                method: crate::clientd::startup::StartupMethod::SystemdUser,
+                step: crate::clientd::startup::UninstallStep { artifact, action },
+            }],
             clientd_running: false,
             clientd_id: "test".to_owned(),
         }
@@ -758,6 +825,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn permission_hints_select_the_config_only_when_it_is_not_the_default() {
+        let custom = std::env::temp_dir().join("gregg-uninstall-custom.toml");
+        assert_eq!(
+            selected_config_for_hint(&custom),
+            Some(custom.as_path()),
+            "a custom config must be named in permission hints"
+        );
+        let default = crate::config::Config::default_path();
+        assert_eq!(
+            selected_config_for_hint(&default),
+            None,
+            "the default config placement needs no --config flag"
+        );
+
+        let exe = Path::new("/opt/gregg/bin/gregg");
+        let custom_hint = gregg_update::elevated_rerun_command(
+            exe,
+            "uninstall --purge",
+            selected_config_for_hint(&custom),
+        );
+        assert!(custom_hint.contains("--config"), "{custom_hint}");
+        assert!(
+            custom_hint.contains("gregg-uninstall-custom.toml"),
+            "{custom_hint}"
+        );
+        assert!(custom_hint.contains("uninstall --purge"), "{custom_hint}");
+
+        let default_hint = gregg_update::elevated_rerun_command(
+            exe,
+            "uninstall --purge",
+            selected_config_for_hint(&default),
+        );
+        assert!(
+            !default_hint.contains("--config"),
+            "the default hint must stay short: {default_hint}"
+        );
+        assert!(default_hint.contains("uninstall --purge"), "{default_hint}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_read_only_purge_config_parent_fails_preflight() {
@@ -794,6 +901,45 @@ mod tests {
                 matches!(error, UninstallError::Permission { .. }),
                 "unexpected preflight error: {error}"
             );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_custom_config_purge_preflight_hint_names_the_config_and_purge() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_case("preflight_hint_config");
+        let bin = dir.join("bin");
+        let config_dir = dir.join("config");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        let exe = bin.join("gregg");
+        fs::write(&exe, b"fake").unwrap();
+        let config = config_dir.join("custom.toml");
+        fs::write(
+            &config,
+            b"config_version = 1
+",
+        )
+        .unwrap();
+        let plan = plan_for(
+            &exe,
+            &config,
+            true,
+            true,
+            PathBuf::from("(user crontab)"),
+            crate::clientd::startup::UninstallAction::AlreadyAbsent,
+        );
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = preflight(&plan);
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can still write into a 0555 directory; assert the hint shape
+        // only when the probe actually observed a denial.
+        if let Err(UninstallError::Permission { elevated, .. }) = result {
+            assert!(elevated.contains("--config"), "{elevated}");
+            assert!(elevated.contains("custom.toml"), "{elevated}");
+            assert!(elevated.contains("uninstall --purge"), "{elevated}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -864,6 +1010,137 @@ mod tests {
             crate::clientd::startup::UninstallAction::RemoveOwned,
         );
         preflight(&plan).expect("preserve mode removes nothing from the config directory");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_lists_every_present_entry_and_collapses_all_absent() {
+        use crate::clientd::startup::{
+            MethodInspection, StartupMethod, UninstallAction, UninstallStep,
+        };
+        let dir = tmp_case("render-multi");
+        let base = UninstallPlan {
+            exe_path: dir.join("gregg"),
+            config_path: dir.join("gregg.toml"),
+            config_exists: false,
+            purge: false,
+            cargo: None,
+            clientd_startup: Vec::new(),
+            clientd_running: false,
+            clientd_id: "test".to_owned(),
+        };
+        let absent = UninstallPlan {
+            clientd_startup: vec![
+                MethodInspection {
+                    method: StartupMethod::SystemdUser,
+                    step: UninstallStep {
+                        artifact: PathBuf::from("(systemd unit)"),
+                        action: UninstallAction::AlreadyAbsent,
+                    },
+                },
+                MethodInspection {
+                    method: StartupMethod::Cron,
+                    step: UninstallStep {
+                        artifact: PathBuf::from("(user crontab)"),
+                        action: UninstallAction::AlreadyAbsent,
+                    },
+                },
+            ],
+            ..base.clone()
+        };
+        let absent_render = absent.render();
+        assert!(
+            absent_render.contains("client-daemon startup: not registered"),
+            "all-absent plans keep the existing wording: {absent_render}"
+        );
+        assert_eq!(
+            absent_render
+                .matches("client-daemon startup: not registered")
+                .count(),
+            1
+        );
+
+        let mixed = UninstallPlan {
+            clientd_startup: vec![
+                MethodInspection {
+                    method: StartupMethod::SystemdUser,
+                    step: UninstallStep {
+                        artifact: PathBuf::from("/home/ann/.config/systemd/user/owned.service"),
+                        action: UninstallAction::RemoveOwned,
+                    },
+                },
+                MethodInspection {
+                    method: StartupMethod::Cron,
+                    step: UninstallStep {
+                        artifact: PathBuf::from("(user crontab)"),
+                        action: UninstallAction::PreservedUnknown,
+                    },
+                },
+                MethodInspection {
+                    method: StartupMethod::LaunchdUser,
+                    step: UninstallStep {
+                        artifact: PathBuf::from("/Users/ann/Library/LaunchAgents/foreign.plist"),
+                        action: UninstallAction::PreservedForeign,
+                    },
+                },
+            ],
+            ..base
+        };
+        let rendered = mixed.render();
+        assert!(rendered.contains(
+            "remove client-daemon startup entry: /home/ann/.config/systemd/user/owned.service"
+        ));
+        assert!(rendered.contains(
+            "preserve client-daemon startup entry of unprovable ownership: (user crontab)"
+        ));
+        assert!(rendered.contains(
+            "preserve foreign client-daemon startup entry: /Users/ann/Library/LaunchAgents/foreign.plist"
+        ));
+        assert!(!rendered.contains("client-daemon startup: not registered"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_probes_every_owned_startup_artifact_parent() {
+        use crate::clientd::startup::{
+            MethodInspection, StartupMethod, UninstallAction, UninstallStep,
+        };
+        let dir = tmp_case("preflight-multi-startup");
+        let bin = dir.join("bin");
+        let startup_dir = dir.join("startup");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&startup_dir).unwrap();
+        let exe = bin.join("gregg");
+        fs::write(&exe, b"fake").unwrap();
+        let blocker = dir.join("not-a-directory");
+        fs::write(&blocker, b"blocker").unwrap();
+        let plan = UninstallPlan {
+            exe_path: exe.clone(),
+            config_path: dir.join("gregg.toml"),
+            config_exists: false,
+            purge: false,
+            cargo: None,
+            clientd_startup: vec![
+                MethodInspection {
+                    method: StartupMethod::SystemdUser,
+                    step: UninstallStep {
+                        artifact: startup_dir.join("owned.service"),
+                        action: UninstallAction::RemoveOwned,
+                    },
+                },
+                MethodInspection {
+                    method: StartupMethod::LaunchdUser,
+                    step: UninstallStep {
+                        artifact: blocker.join("owned.plist"),
+                        action: UninstallAction::RemoveOwned,
+                    },
+                },
+            ],
+            clientd_running: false,
+            clientd_id: "test".to_owned(),
+        };
+        preflight(&plan).expect_err("a later owned artifact parent must still be probed");
+        assert!(exe.exists(), "preflight must not mutate the executable");
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -1129,11 +1406,13 @@ mod lifecycle_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn the_update_order_is_prepare_before_quiesce() {
         // The transaction's safety property is an ordering, so it is asserted
-        // from the source rather than from a comment: the executable path and
-        // daemon status are captured before replacement, the candidate is
-        // prepared and verified before the daemon is stopped, the daemon is
+        // from the source rather than from a comment: the executable path is
+        // captured before replacement, the candidate is prepared and verified
+        // before the daemon is inspected or stopped, the daemon's running
+        // state is read under the launch lock at quiesce time, the daemon is
         // stopped before the executable is replaced, and the protected
         // relaunch happens after replacement with the captured executable
         // path.
@@ -1148,15 +1427,15 @@ mod lifecycle_tests {
         let capture = lifecycle
             .find("std::env::current_exe()")
             .expect("captures the executable path before replacement");
-        let probe = lifecycle
-            .find("daemon::status(&identity)")
-            .expect("probes the daemon");
         let prepare = lifecycle
-            .find("prepare_update()")
+            .find("prepare_update(config_hint)")
             .expect("prepares the candidate");
         let quiesce = lifecycle
             .find("quiesce_for_update(store)")
-            .expect("stops the daemon only after preparation");
+            .expect("quiesces the daemon only after preparation");
+        let stopped = lifecycle
+            .find("transaction.stopped_running()")
+            .expect("records whether a daemon was running at quiesce time");
         let replace = lifecycle
             .find("install_prepared(")
             .expect("replaces the executable");
@@ -1168,12 +1447,16 @@ mod lifecycle_tests {
             "the exact executable must be captured before replacement"
         );
         assert!(
-            probe < replace,
-            "the daemon must be identified before anything is replaced"
+            !lifecycle.contains("daemon::status("),
+            "daemon status must be read under the launch lock in quiesce_for_update, not by an unlocked pre-probe here"
         );
         assert!(
             prepare < quiesce,
             "the candidate must be prepared and verified before the daemon is stopped"
+        );
+        assert!(
+            quiesce < stopped && stopped < replace,
+            "the running/stopped decision must be taken at quiesce time before replacement"
         );
         assert!(
             quiesce < replace,
@@ -1183,9 +1466,13 @@ mod lifecycle_tests {
             replace < relaunch,
             "the relaunch must follow the executable replacement"
         );
+        assert!(
+            lifecycle.contains("if was_running"),
+            "the relaunch must be gated on whether a daemon was actually running"
+        );
 
         let prepare_body = source
-            .split("fn prepare_update()")
+            .split("fn prepare_update(")
             .nth(1)
             .expect("prepare helper present")
             .split("fn install_prepared(")
@@ -1195,8 +1482,8 @@ mod lifecycle_tests {
             .find("gregg_update::resolve_plan(")
             .expect("resolves the update plan");
         let preflight = prepare_body
-            .find("gregg_update::preflight_exe_writable(")
-            .expect("preflights executable writability before downloading");
+            .find("gregg_update::preflight_exe_writable(PROGRAM, config_hint)")
+            .expect("preflights executable writability before downloading with the config hint");
         let candidate = prepare_body
             .find("gregg_update::prepare_candidate(")
             .expect("stages and verifies the candidate");
@@ -1213,8 +1500,10 @@ mod lifecycle_tests {
             .next()
             .expect("install helper ends before runtime helper");
         assert!(
-            install_body.contains("gregg_update::stage::replace_current_exe("),
-            "install_prepared must be the replacement point"
+            install_body.contains("gregg_update::stage::replace_current_exe(")
+                && install_body
+                    .contains("replace_current_exe(staged.path(), PROGRAM, config_hint)"),
+            "install_prepared must be the replacement point and pass the config hint"
         );
         assert!(
             !source.contains("run_simple_update"),
@@ -1233,6 +1522,14 @@ mod lifecycle_tests {
             .split("impl UpdateQuiesce")
             .next()
             .expect("quiesce helper ends before its impl");
+        assert!(
+            quiesce_body.contains("daemon::status(&identity).await?"),
+            "quiesce_for_update must read daemon status under the launch lock"
+        );
+        assert!(
+            quiesce_body.contains("stopped_running"),
+            "quiesce_for_update must report whether it actually stopped a daemon"
+        );
         assert!(
             quiesce_body.contains("daemon::stop(&identity, version)"),
             "quiesce_for_update must stop the identified daemon under the launch lock"

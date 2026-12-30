@@ -1350,6 +1350,35 @@ mod tests {
         assert!(ambiguous_lines.iter().any(|line| line.contains("—")));
     }
 
+    #[test]
+    fn disk_io_association_does_not_trim_drive_names() {
+        let drives = vec![drive(" /", 80 * GIB, 100 * GIB, None)];
+        let io = NormalizedDiskIo {
+            aggregate_read_bytes_per_sec: 0,
+            aggregate_write_bytes_per_sec: 0,
+            devices: vec![crate::normalized::NormalizedDiskIoDevice {
+                id: "sda".into(),
+                name: "sda".into(),
+                read_bytes_per_sec: 80 * MIB,
+                write_bytes_per_sec: 20 * MIB,
+                drive_name: Some("/".into()),
+            }],
+        };
+        let lines = render_drive_detail_lines_with_io(&drives, Some(&io), 120);
+        assert!(lines.iter().any(|line| line.contains("—")));
+        assert!(!lines.iter().any(|line| line.contains("80.0 MiB/s")));
+
+        let exact = NormalizedDiskIo {
+            devices: vec![crate::normalized::NormalizedDiskIoDevice {
+                drive_name: Some(" /".into()),
+                ..io.devices[0].clone()
+            }],
+            ..io
+        };
+        let lines = render_drive_detail_lines_with_io(&drives, Some(&exact), 120);
+        assert!(lines.iter().any(|line| line.contains("80.0 MiB/s")));
+    }
+
     fn locate_slash_cell(line: &str) -> Option<usize> {
         let mut cells = 0usize;
         for ch in line.chars() {

@@ -147,6 +147,13 @@ struct Launch {
 /// Cached-load gate evaluation for a load-gated job: the inclusive verdict,
 /// the selected window, the observed value, and the configured threshold. A
 /// time-only job has no gate. Warming, failed, or missing load fails closed.
+/// Whether a retained load-gate reading currently blocks the job: the
+/// reading is missing/not ready, non-finite, or strictly above its threshold.
+fn load_gate_delays(gate: &SchedulerLoadGateV2) -> bool {
+    gate.observed
+        .is_none_or(|observed| !observed.is_finite() || observed > gate.threshold)
+}
+
 fn load_gate(
     config: &ScheduledJobConfig,
     load: LoadGateState,
@@ -224,37 +231,25 @@ impl<'a> Engine<'a> {
             .map(|(index, state)| {
                 let config = &self.configs[index];
                 let running_here = running.filter(|(active, _)| *active == index);
-                // A load gate is holding the occurrence back exactly when a
-                // gate decision exists, nothing is running for this job, and
-                // the occurrence is still waiting. The retry instant is then
-                // always in the future, so the published civil time is a real
-                // countdown rather than the second the tick started in.
-                let deferred =
-                    state.last_gate.is_some() && running_here.is_none() && state.pending.is_some();
+                // A load gate is holding the occurrence back exactly when the
+                // pending occurrence's latest reading is missing, non-finite,
+                // or above its threshold, nothing is running for this job,
+                // and the occurrence is still waiting. The retry instant is
+                // then a real future countdown refreshed by every tick.
+                let pending = state.pending.as_ref();
+                let gate = pending.and(state.last_gate.as_ref());
+                let deferred = running_here.is_none() && gate.is_some_and(load_gate_delays);
                 SchedulerJobV2 {
                     name: config.name.clone(),
                     schedule: config.schedule.clone(),
                     next_due_unix_ms: state.next_due.timestamp_millis().max(0).unsigned_abs(),
-                    state: job_state(
-                        running_here.is_some(),
-                        state.pending.is_some(),
-                        if deferred {
-                            state.last_gate.as_ref()
-                        } else {
-                            None
-                        },
-                    ),
+                    state: job_state(running_here.is_some(), pending.is_some(), gate),
                     load: state.last_gate.clone(),
-                    pending_since_unix_ms: state.pending.as_ref().map(|p| p.since_unix_ms),
+                    pending_since_unix_ms: pending.map(|p| p.since_unix_ms),
                     // A retry time is only meaningful while a load gate is
                     // actually holding the occurrence back.
                     next_retry_unix_ms: deferred
-                        .then(|| {
-                            state
-                                .pending
-                                .as_ref()
-                                .map(|pending| pending.retry_at_unix_ms)
-                        })
+                        .then(|| pending.map(|pending| pending.retry_at_unix_ms))
                         .flatten(),
                     running_since_unix_ms: running_here.map(|(_, started)| started),
                     last: self.observer.last_summary(index),
@@ -266,43 +261,47 @@ impl<'a> Engine<'a> {
             .await;
     }
 
-    /// Push the retry deadline out for every load-blocked candidate that lost
-    /// the free global slot to `winner`, recording the reading behind each
-    /// decision so the published load context is the one that actually
-    /// delayed the job.
+    /// Refresh every pending occurrence's load decision on every tick.
     ///
-    /// `winner` is `None` when no candidate was eligible at all. That case is
-    /// not an early return: a load-gated occurrence created in the same tick
-    /// keeps its already-elapsed `retry_at`, which would otherwise become the
-    /// `sleep_until` deadline in [`Engine::next_deadline`] and spin the loop
-    /// until the gate opens. With `None` every load-blocked candidate is
-    /// deferred, and with `Some(winner)` the ordering filter keeps the
-    /// documented "visited before the winner" boundary.
-    fn defer_blocked_before(
-        &mut self,
-        winner: Option<(Instant, usize)>,
-        now: Instant,
-        unix_now: u64,
-        load: LoadGateState,
-    ) {
+    /// Each load-gated pending always records the latest reading, and a
+    /// blocked occurrence whose retry deadline has elapsed is pushed forward
+    /// to a future retry instant (logging once). A future retry deadline keeps
+    /// its monotonic instant but has its civil projection recomputed from
+    /// `unix_now` and the remaining monotonic time on every tick, so a
+    /// wall-clock jump cannot freeze the published countdown. An allowing gate
+    /// leaves the deadline in place but no longer counts as load-delayed.
+    /// Refreshing before the slot check and before selection means no pending
+    /// is skipped merely because it sorts after a winner, so the published
+    /// load relation and countdown always describe the decision actually
+    /// holding the job.
+    fn refresh_pending_gates(&mut self, now: Instant, unix_now: u64, load: LoadGateState) {
         let configs = self.configs;
-        for (blocked, state) in self.states.iter_mut().enumerate() {
-            let Some(pending) = state.pending.as_ref() else {
-                continue;
-            };
-            if pending.retry_at > now
-                || winner.is_some_and(|winner| (pending.since, blocked) >= winner)
-            {
+        for (index, state) in self.states.iter_mut().enumerate() {
+            if state.pending.is_none() {
                 continue;
             }
-            let config = &configs[blocked];
+            let config = &configs[index];
             let Some((allowed, window, observed, threshold)) = load_gate(config, load) else {
                 continue;
             };
+            state.last_gate = Some(SchedulerLoadGateV2 {
+                window: window.to_owned(),
+                threshold,
+                observed,
+            });
             if allowed {
                 continue;
             }
-            let pending = state.pending.as_mut().expect("candidate is pending");
+            let pending = state.pending.as_mut().expect("pending checked above");
+            if pending.retry_at > now {
+                // The retry deadline is monotonic; the published copy is
+                // civil time. Reproject the remaining monotonic wait onto the
+                // current wall clock on every tick so a wall-clock jump moves
+                // the countdown instead of freezing it.
+                let remaining = pending.retry_at.saturating_duration_since(now);
+                pending.retry_at_unix_ms = unix_now.saturating_add(duration_millis(remaining));
+                continue;
+            }
             if !pending.waiting_logged {
                 tracing::info!(
                     job = %config.name,
@@ -319,11 +318,6 @@ impl<'a> Engine<'a> {
             // time so a client can render "next retry in ..." truthfully.
             pending.retry_at_unix_ms =
                 unix_now.saturating_add(config.effective_retry_interval_ms());
-            state.last_gate = Some(SchedulerLoadGateV2 {
-                window: window.to_owned(),
-                threshold,
-                observed,
-            });
         }
     }
 
@@ -388,18 +382,25 @@ impl<'a> Engine<'a> {
                     // Coalescing into the occurrence that is already waiting.
                     // Its load decision still stands: clearing it here would
                     // publish a load-blocked occurrence as `waiting_for_slot`
-                    // with no reading and no retry countdown, and
-                    // `defer_blocked_before` skips a pending whose `retry_at`
-                    // is still in the future, so nothing would restore it.
+                    // with no reading, and the refresh pass below still reads
+                    // the current gate and keeps a future retry untouched.
                     pending.coalesced = true;
                 } else {
+                    let scheduled = state.next_due;
+                    // One occurrence is simply due; a second occurrence at or
+                    // before the observation instant means this tick folded a
+                    // forward wall-clock jump into a single pending.
+                    let coalesced = state
+                        .schedule
+                        .next_after(&scheduled)
+                        .is_ok_and(|following| following <= wall_now);
                     state.pending = Some(PendingOccurrence {
                         since: now,
                         since_unix_ms: unix_now,
-                        scheduled: state.next_due,
+                        scheduled,
                         retry_at: now,
                         retry_at_unix_ms: unix_now,
-                        coalesced: false,
+                        coalesced,
                         waiting_logged: false,
                     });
                     // A fresh occurrence has no load decision yet.
@@ -426,6 +427,11 @@ impl<'a> Engine<'a> {
             }
         }
 
+        // Every pending occurrence records its latest gate reading and keeps
+        // its retry deadline in the future before either the slot check or
+        // winner selection. Nothing is skipped by ordering.
+        self.refresh_pending_gates(now, unix_now, load);
+
         if !slot_available {
             return Ok(None);
         }
@@ -438,9 +444,7 @@ impl<'a> Engine<'a> {
             let Some(pending) = state.pending.as_ref() else {
                 continue;
             };
-            if pending.retry_at > now
-                || load_gate(&configs[index], load).is_some_and(|(allowed, ..)| !allowed)
-            {
+            if pending.retry_at > now || state.last_gate.as_ref().is_some_and(load_gate_delays) {
                 continue;
             }
             let key = (pending.since, index);
@@ -448,17 +452,9 @@ impl<'a> Engine<'a> {
                 selected = Some(key);
             }
         }
-        let Some((since, index)) = selected else {
-            // Nothing was eligible. Every load-blocked candidate is still
-            // rescheduled here so no pending keeps an elapsed `retry_at`.
-            self.defer_blocked_before(None, now, unix_now, load);
+        let Some((_, index)) = selected else {
             return Ok(None);
         };
-
-        // Defer every load-blocked candidate that would have been visited
-        // before the winner, so an older blocked job neither hides nor is
-        // hidden by the job that takes the free global slot.
-        self.defer_blocked_before(Some((since, index)), now, unix_now, load);
 
         let pending = self.states[index]
             .pending
@@ -1002,7 +998,10 @@ pub(crate) async fn run(
                     elapsed_ms = finished.duration_ms,
                     "scheduled job completed"
                 );
-                engine.publish(Local::now(), None).await;
+                // The next loop iteration ticks before publishing again, so
+                // every pending gate and retry countdown is refreshed before
+                // the terminal record reaches a client. Publishing here would
+                // serve a stale load relation or a past retry.
             }
             SchedulerWake::Child(None) | SchedulerWake::Deadline => {}
             SchedulerWake::Shutdown => {
@@ -1207,9 +1206,9 @@ mod tests {
     /// The next civil occurrence coalesces into the occurrence the gate is
     /// already holding back. Clearing `last_gate` there published it as
     /// `waiting_for_slot` with `load: null` and `next_retry_unix_ms: null` —
-    /// the exact relation the client is required to state — and
-    /// `defer_blocked_before` skips a pending whose `retry_at` is still in the
-    /// future, so nothing restored it before the retry fired.
+    /// the exact relation the client is required to state — and the refresh
+    /// pass leaves a future retry untouched, so nothing restored the reading
+    /// until the next blocked retry.
     #[test]
     fn coalescing_into_a_load_blocked_occurrence_keeps_its_gate_reading() {
         let mut config = job("heavy", Some(1.0));
@@ -1374,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn only_candidates_older_than_the_winner_are_deferred() {
+    fn all_blocked_candidates_are_refreshed_regardless_of_selection_order() {
         let wall = wall_time();
         let mut older = job("older-blocked", Some(8.0));
         older.retry_interval_ms = Some(10_000);
@@ -1389,12 +1388,77 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(configs[launch.index].name, "time-only");
-        // The older blocked job is deferred and stays pending.
+        // Both blocked jobs are refreshed before selection, so neither keeps
+        // an elapsed retry and both carry the reading that is delaying them.
         let older = engine.states[0].pending.as_ref().unwrap();
-        assert_eq!(older.retry_at, mono + Duration::from_millis(10_000));
-        // The younger blocked job sorts after the winner and is left untouched.
+        assert_eq!(older.retry_at, mono + Duration::from_secs(10));
         let younger = engine.states[2].pending.as_ref().unwrap();
-        assert_eq!(younger.retry_at, mono);
+        assert_eq!(younger.retry_at, mono + Duration::from_secs(30));
+        for index in [0, 2] {
+            assert_eq!(
+                engine.states[index].last_gate.as_ref().unwrap().observed,
+                Some(9.0)
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_pending_is_refreshed_even_while_the_slot_is_busy() {
+        let wall = wall_time();
+        let mut config = job("heavy", Some(8.0));
+        config.retry_interval_ms = Some(10_000);
+        let mut engine = Engine::new(
+            std::slice::from_ref(&config),
+            wall,
+            5,
+            SchedulerPublisher::empty(),
+        )
+        .unwrap();
+        let due = engine.states[0].next_due;
+        let mono = Instant::now();
+        assert!(engine
+            .tick(due, mono, ready(9.0, 9.0, 9.0), false)
+            .unwrap()
+            .is_none());
+        let pending = engine.states[0].pending.as_ref().unwrap();
+        assert_eq!(pending.retry_at, mono + Duration::from_millis(10_000));
+        assert_eq!(
+            engine.states[0].last_gate.as_ref().unwrap().observed,
+            Some(9.0)
+        );
+    }
+
+    #[test]
+    fn gate_recovery_with_a_winning_older_job_leaves_younger_waiting_for_slot() {
+        let wall = wall_time();
+        let mut older = job("older-blocked", Some(8.0));
+        older.retry_interval_ms = Some(10_000);
+        let mut younger = job("younger-blocked", Some(8.0));
+        younger.retry_interval_ms = Some(10_000);
+        let configs = [older, younger];
+        let mut engine = Engine::new(&configs, wall, 5, SchedulerPublisher::empty()).unwrap();
+        let due = engine.states[0].next_due;
+        let mono = Instant::now();
+        assert!(engine
+            .tick(due, mono, ready(9.0, 9.0, 9.0), true)
+            .unwrap()
+            .is_none());
+        let retry = engine.states[0].pending.as_ref().unwrap().retry_at;
+        // The gate opens; the older job wins at the retry instant, and the
+        // younger job is no longer load-delayed but still waits for a slot.
+        let launch = engine
+            .tick(due, retry, ready(1.0, 1.0, 1.0), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(configs[launch.index].name, "older-blocked");
+        let younger = engine.states[1].pending.as_ref().unwrap();
+        assert!(younger.retry_at <= retry);
+        let gate = engine.states[1].last_gate.as_ref().unwrap();
+        assert_eq!(gate.observed, Some(1.0));
+        assert!(
+            !gate.observed.is_some_and(|value| value > gate.threshold),
+            "the allowing gate must not read as load-delayed"
+        );
     }
 
     /// A load-gated occurrence that never finds a free candidate must still be
@@ -1414,8 +1478,8 @@ mod tests {
         let due = engine.states[0].next_due;
         let mono = Instant::now();
         // The occurrence becomes due and is gated in the same tick, so no
-        // candidate is ever selected and `defer_blocked_before` used to be
-        // unreachable.
+        // candidate is ever selected, but the refresh pass still reschedules
+        // it with a future retry.
         assert!(engine
             .tick(due, mono, ready(9.0, 9.0, 9.0), true)
             .unwrap()
@@ -1533,6 +1597,55 @@ mod tests {
         assert!(
             retry > summary.generated_at_unix_ms,
             "retry {retry} must be in the future, not the current second"
+        );
+    }
+
+    /// A wall-clock jump must move the published retry countdown while the
+    /// monotonic retry instant stays fixed.
+    #[tokio::test]
+    async fn wall_jump_reprojects_the_published_retry_countdown() {
+        let wall = wall_time();
+        let mut config = job("gated", Some(8.0));
+        config.retry_interval_ms = Some(60_000);
+        config.max_wait_ms = Some(600_000);
+        let publisher = SchedulerPublisher::empty();
+        let mut engine =
+            Engine::new(std::slice::from_ref(&config), wall, 5, publisher.clone()).unwrap();
+        let due = engine.states[0].next_due;
+        let mono = Instant::now();
+        assert!(engine
+            .tick(due, mono, ready(9.0, 9.0, 9.0), true)
+            .unwrap()
+            .is_none());
+        let retry_at = engine.states[0]
+            .pending
+            .as_ref()
+            .expect("load gate defers the job")
+            .retry_at;
+        let jumped_wall = due + chrono::Duration::hours(3);
+        let jumped_now = mono + Duration::from_secs(15);
+        assert!(engine
+            .tick(jumped_wall, jumped_now, ready(9.0, 9.0, 9.0), true)
+            .unwrap()
+            .is_none());
+        let pending = engine.states[0]
+            .pending
+            .as_ref()
+            .expect("the deferred occurrence stays pending");
+        assert_eq!(
+            pending.retry_at, retry_at,
+            "the monotonic retry instant is unchanged by a wall jump"
+        );
+        engine.publish(jumped_wall, None).await;
+        let publication = publisher.current().await;
+        let summary: SchedulerSummaryV2 =
+            serde_json::from_slice(&publication.summary_bytes).expect("valid summary");
+        summary.validate().expect("summary validates");
+        let expected_retry = jumped_wall.timestamp_millis().max(0).unsigned_abs() + 45_000;
+        assert_eq!(
+            summary.jobs[0].next_retry_unix_ms,
+            Some(expected_retry),
+            "the countdown is reprojected from the jumped wall clock and remaining monotonic wait"
         );
     }
 
@@ -1766,6 +1879,10 @@ mod tests {
             .unwrap()
             .expect("a jumped-over occurrence becomes exactly one launch");
         assert_eq!(launch.index, 0);
+        assert!(
+            !launch.coalesced,
+            "one jumped-over occurrence is not a coalesced fold"
+        );
         assert_eq!(engine.pending_count(), 0);
         assert!(
             engine.states[0].next_due > jumped_wall,
@@ -1791,6 +1908,10 @@ mod tests {
             .unwrap()
             .expect("several skipped minutes coalesce to one launch");
         assert_eq!(launch.index, 0);
+        assert!(
+            launch.coalesced,
+            "multiple skipped minutes must publish as coalesced"
+        );
         assert_eq!(engine.pending_count(), 0);
         assert!(engine.states[0].next_due > jumped_wall);
     }

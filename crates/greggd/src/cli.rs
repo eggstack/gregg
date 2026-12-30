@@ -426,6 +426,7 @@ pub(crate) enum EndpointAbsence {
 /// `Occupied` and `Unproven` are distinct outcomes and neither is ever
 /// treated as "absent": the first means another process still holds the
 /// endpoint, the second means the probe could not tell.
+#[cfg(unix)]
 pub(crate) fn wait_for_endpoint_absence(
     target: SocketAddr,
     timeout: std::time::Duration,
@@ -433,12 +434,12 @@ pub(crate) fn wait_for_endpoint_absence(
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + timeout;
     loop {
-        match probe_greggd(target) {
-            CroncheckProbe::Absent => return EndpointAbsence::Absent,
-            CroncheckProbe::Running if Instant::now() >= deadline => {
+        match probe_endpoint_absence(target) {
+            EndpointAbsence::Absent => return EndpointAbsence::Absent,
+            EndpointAbsence::Occupied if Instant::now() >= deadline => {
                 return EndpointAbsence::Occupied;
             }
-            CroncheckProbe::Ambiguous if Instant::now() >= deadline => {
+            EndpointAbsence::Unproven if Instant::now() >= deadline => {
                 return EndpointAbsence::Unproven;
             }
             _ => std::thread::sleep(Duration::from_millis(50)),
@@ -576,7 +577,7 @@ fn classify_health_response(response: &[u8]) -> Option<gregg_protocol::Readiness
 /// Raw outcome of the bounded local health fetch shared by `croncheck`,
 /// restart/update coordination, and `status`.
 #[derive(Debug, PartialEq, Eq)]
-enum FetchOutcome {
+pub(crate) enum FetchOutcome {
     /// The listener definitely refused the connection: nothing accepts
     /// traffic on this address.
     Refused,
@@ -591,19 +592,48 @@ enum FetchOutcome {
 /// connection/read deadline, bounded response body, no service-manager
 /// invocation, no mutation.
 fn fetch_health_bytes(target: SocketAddr) -> FetchOutcome {
+    fetch_health_bytes_with_connect_timeout(target, CRONCHECK_TIMEOUT)
+}
+
+fn fetch_health_bytes_with_connect_timeout(
+    target: SocketAddr,
+    connect_timeout: Duration,
+) -> FetchOutcome {
     let started = std::time::Instant::now();
-    let mut stream = match TcpStream::connect_timeout(&target, CRONCHECK_TIMEOUT) {
+    let connect_timeout = connect_timeout.min(CRONCHECK_DEADLINE);
+    let mut stream = match TcpStream::connect_timeout(&target, connect_timeout) {
         Ok(stream) => stream,
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
             return FetchOutcome::Refused
         }
-        Err(_) => return FetchOutcome::Failed,
+        Err(error) => {
+            tracing::debug!(
+                %target,
+                kind = ?error.kind(),
+                os_error = ?error.raw_os_error(),
+                elapsed_ms = ?started.elapsed().as_millis(),
+                "health probe connect failed"
+            );
+            return FetchOutcome::Failed;
+        }
     };
-    let _ = stream.set_write_timeout(Some(CRONCHECK_TIMEOUT));
-    if stream
+    let remaining = CRONCHECK_DEADLINE
+        .checked_sub(started.elapsed())
+        .unwrap_or(Duration::ZERO);
+    if remaining.is_zero() {
+        return FetchOutcome::Failed;
+    }
+    let _ = stream.set_write_timeout(Some(remaining.min(CRONCHECK_TIMEOUT)));
+    if let Err(error) = stream
         .write_all(b"GET /v2/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .is_err()
     {
+        tracing::debug!(
+            %target,
+            kind = ?error.kind(),
+            os_error = ?error.raw_os_error(),
+            elapsed_ms = ?started.elapsed().as_millis(),
+            "health probe write failed"
+        );
         return FetchOutcome::Failed;
     }
     let mut response = Vec::new();
@@ -628,10 +658,78 @@ fn fetch_health_bytes(target: SocketAddr) -> FetchOutcome {
                 }
                 response.extend_from_slice(&chunk[..read]);
             }
-            Err(_) => return FetchOutcome::Failed,
+            Err(error) => {
+                tracing::debug!(
+                    %target,
+                    kind = ?error.kind(),
+                    os_error = ?error.raw_os_error(),
+                    elapsed_ms = ?started.elapsed().as_millis(),
+                    "health probe read failed"
+                );
+                return FetchOutcome::Failed;
+            }
         }
     }
     FetchOutcome::Responded(response)
+}
+
+/// Whether a raw health-fetch outcome proves that nothing accepts traffic
+/// on the endpoint.
+///
+/// Only an explicit connection refusal proves absence. A timeout,
+/// unreachable host, write/read failure, over-cap response, or an answer
+/// from a non-Gregg peer all fail closed: something may still hold the
+/// endpoint, so callers gating irreversible actions must not treat them as
+/// proven absence.
+pub(crate) fn fetch_outcome_proves_absence(outcome: &FetchOutcome) -> bool {
+    matches!(outcome, FetchOutcome::Refused)
+}
+
+/// Pure classification of a raw health-fetch outcome into the three-way
+/// absence answer shared by the watchdog and the uninstall deletion gate.
+///
+/// `Occupied` means a valid Gregg endpoint answered; `Unproven` means the
+/// probe could not establish absence (failure or a non-Gregg peer).
+pub(crate) fn classify_endpoint_absence(outcome: &FetchOutcome) -> EndpointAbsence {
+    if fetch_outcome_proves_absence(outcome) {
+        EndpointAbsence::Absent
+    } else if matches!(
+        outcome,
+        FetchOutcome::Responded(bytes) if classify_health_response(bytes).is_some()
+    ) {
+        EndpointAbsence::Occupied
+    } else {
+        EndpointAbsence::Unproven
+    }
+}
+
+/// Bounded probe returning the three-way absence classification.
+///
+/// The uninstall deletion gate relies on this: only
+/// [`EndpointAbsence::Absent`] (a connection refusal) permits deletion.
+pub(crate) fn probe_endpoint_absence(target: SocketAddr) -> EndpointAbsence {
+    probe_endpoint_absence_with_timeout(target, CRONCHECK_TIMEOUT)
+}
+
+/// Final deletion gate: Windows can take longer to report loopback connection refusal.
+/// Allow the explicit result to arrive without extending the total health-fetch budget.
+pub(crate) fn probe_endpoint_absence_for_deletion(target: SocketAddr) -> EndpointAbsence {
+    let connect_timeout = if cfg!(windows) {
+        Duration::from_secs(3)
+    } else {
+        CRONCHECK_TIMEOUT
+    };
+    probe_endpoint_absence_with_timeout(target, connect_timeout)
+}
+
+fn probe_endpoint_absence_with_timeout(
+    target: SocketAddr,
+    connect_timeout: Duration,
+) -> EndpointAbsence {
+    let outcome = fetch_health_bytes_with_connect_timeout(target, connect_timeout);
+    let absence = classify_endpoint_absence(&outcome);
+    tracing::debug!(%target, ?absence, "endpoint absence probe completed");
+    absence
 }
 
 /// Detailed local health classification used by `greggd status`.
@@ -672,12 +770,10 @@ pub(crate) fn probe_greggd(target: SocketAddr) -> CroncheckProbe {
     // Same bounded fetch and strict validation as probe_health; only the
     // three-way watchdog answer differs. Refusal alone permits spawning;
     // anything else that is not a valid Gregg response stays ambiguous.
-    match fetch_health_bytes(target) {
-        FetchOutcome::Refused => CroncheckProbe::Absent,
-        FetchOutcome::Responded(bytes) if classify_health_response(&bytes).is_some() => {
-            CroncheckProbe::Running
-        }
-        FetchOutcome::Responded(_) | FetchOutcome::Failed => CroncheckProbe::Ambiguous,
+    match probe_endpoint_absence(target) {
+        EndpointAbsence::Absent => CroncheckProbe::Absent,
+        EndpointAbsence::Occupied => CroncheckProbe::Running,
+        EndpointAbsence::Unproven => CroncheckProbe::Ambiguous,
     }
 }
 
@@ -1363,5 +1459,93 @@ mod native_tests {
         let args: Vec<std::ffi::OsString> =
             cmd.get_args().map(std::ffi::OsStr::to_os_string).collect();
         assert_eq!(args, vec![std::ffi::OsString::from("run")]);
+    }
+
+    const WARMING_HEALTH: &str =
+        r#"{"schema_version":2,"state":"warming","category":"warming","message":"warming"}"#;
+
+    #[test]
+    fn only_connection_refusal_proves_endpoint_absence() {
+        assert!(fetch_outcome_proves_absence(&FetchOutcome::Refused));
+        assert!(!fetch_outcome_proves_absence(&FetchOutcome::Failed));
+        assert!(!fetch_outcome_proves_absence(&FetchOutcome::Responded(
+            Vec::new()
+        )));
+        assert!(!fetch_outcome_proves_absence(&FetchOutcome::Responded(
+            WARMING_HEALTH.as_bytes().to_vec()
+        )));
+    }
+
+    #[test]
+    fn endpoint_absence_classification_fails_closed() {
+        assert_eq!(
+            classify_endpoint_absence(&FetchOutcome::Refused),
+            EndpointAbsence::Absent
+        );
+        assert_eq!(
+            classify_endpoint_absence(&FetchOutcome::Failed),
+            EndpointAbsence::Unproven
+        );
+        let unrelated = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".to_vec();
+        assert_eq!(
+            classify_endpoint_absence(&FetchOutcome::Responded(unrelated)),
+            EndpointAbsence::Unproven,
+            "a non-Gregg peer does not prove the endpoint is absent"
+        );
+        let warming_http = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            WARMING_HEALTH.len(),
+            WARMING_HEALTH
+        )
+        .into_bytes();
+        assert_eq!(
+            classify_endpoint_absence(&FetchOutcome::Responded(warming_http)),
+            EndpointAbsence::Occupied
+        );
+    }
+
+    #[test]
+    fn probe_endpoint_absence_reports_refusal_as_absent() {
+        assert_eq!(
+            probe_endpoint_absence(unbound_loopback()),
+            EndpointAbsence::Absent
+        );
+    }
+
+    #[test]
+    fn deletion_probe_reports_refusal_as_absent() {
+        assert_eq!(
+            probe_endpoint_absence_for_deletion(unbound_loopback()),
+            EndpointAbsence::Absent
+        );
+    }
+
+    #[test]
+    fn deletion_probe_does_not_treat_a_silent_peer_as_absent() {
+        assert_eq!(
+            probe_endpoint_absence_for_deletion(silent_fixture()),
+            EndpointAbsence::Unproven
+        );
+    }
+
+    #[test]
+    fn probe_endpoint_absence_reports_timeout_as_unproven() {
+        assert_eq!(
+            probe_endpoint_absence(silent_fixture()),
+            EndpointAbsence::Unproven,
+            "a timeout must not be mistaken for proven absence"
+        );
+    }
+
+    #[test]
+    fn probe_endpoint_absence_reports_non_gregg_http_as_unproven() {
+        let target = http_fixture(200, r#"{"ok":true}"#);
+        assert_eq!(probe_endpoint_absence(target), EndpointAbsence::Unproven);
+    }
+
+    #[test]
+    fn probe_endpoint_absence_reports_valid_gregg_answer_as_occupied() {
+        let target = http_fixture(503, WARMING_HEALTH);
+        assert_eq!(probe_endpoint_absence(target), EndpointAbsence::Occupied);
     }
 }

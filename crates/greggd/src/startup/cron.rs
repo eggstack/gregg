@@ -55,8 +55,13 @@ pub fn shell_quote(path: &Path) -> Result<String, ShellQuoteError> {
 // ── Cron block rendering ──────────────────────────────────────────────────
 pub const CRON_MANAGED_MARKER: &str = "# greggd managed watchdog";
 
-/// Classify the managed cron block by the executable it actually invokes.
+/// Classify the managed cron blocks by the executable they actually invoke.
 /// The marker alone is not ownership evidence.
+///
+/// Every marker-delimited block is classified independently: any well-formed
+/// block naming `exe` makes the table `Owned`; otherwise any malformed block
+/// makes it `Unknown`; otherwise any well-formed foreign block makes it
+/// `Foreign`; a table with no marker is `Absent`.
 ///
 /// NOTE: this is exe-scoped ownership only — a block invoking the same
 /// executable with a *different* `--config` still classifies `Owned`.
@@ -65,40 +70,102 @@ pub const CRON_MANAGED_MARKER: &str = "# greggd managed watchdog";
 /// block's config identity.
 pub fn cron_block_ownership(crontab: &str, exe: &Path) -> ArtifactOwnership {
     let lines: Vec<&str> = crontab.lines().collect();
-    let markers: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| (line.trim() == CRON_MANAGED_MARKER).then_some(index))
-        .collect();
-    let Some(&marker) = markers.first() else {
+    let blocks = scan_cron_blocks(&lines);
+    if blocks.is_empty() {
         return ArtifactOwnership::Absent;
-    };
-    if markers.len() != 1 || marker + 2 >= lines.len() {
-        return ArtifactOwnership::Unknown;
     }
-    let first = parse_cron_command_target(lines[marker + 1]);
-    let second = parse_cron_command_target(lines[marker + 2]);
-    let (Ok(first), Ok(second)) = (first, second) else {
-        return ArtifactOwnership::Unknown;
-    };
-    if lines
-        .get(marker + 3)
-        .is_some_and(|line| line.contains("croncheck"))
-    {
-        return ArtifactOwnership::Unknown;
+    let mut any_unknown = false;
+    let mut any_foreign = false;
+    for block in blocks {
+        match parse_cron_block(&lines[block.marker + 1..block.end]) {
+            None => any_unknown = true,
+            Some((block_exe, _)) => {
+                if gregg_update::uninstall::paths_equivalent(&block_exe, exe) {
+                    return ArtifactOwnership::Owned;
+                }
+                any_foreign = true;
+            }
+        }
     }
-    if first != second {
-        return ArtifactOwnership::Unknown;
-    }
-    if gregg_update::uninstall::paths_equivalent(&first, exe) {
-        ArtifactOwnership::Owned
-    } else {
+    if any_unknown {
+        ArtifactOwnership::Unknown
+    } else if any_foreign {
         ArtifactOwnership::Foreign
+    } else {
+        ArtifactOwnership::Unknown
     }
 }
 
-fn parse_cron_command_target(line: &str) -> Result<PathBuf, ()> {
-    parse_cron_command_parts(line).map(|(exe, _)| exe)
+/// One marker plus its immediately following `croncheck` lines.
+struct CronBlock {
+    marker: usize,
+    end: usize,
+}
+
+/// Scan every managed block: a marker line plus the immediately following
+/// lines that contain `croncheck`.
+fn scan_cron_blocks(lines: &[&str]) -> Vec<CronBlock> {
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].trim() != CRON_MANAGED_MARKER {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        while end < lines.len() && lines[end].contains("croncheck") {
+            end += 1;
+        }
+        blocks.push(CronBlock { marker: index, end });
+        index = end;
+    }
+    blocks
+}
+
+/// A well-formed managed block: exactly two parseable command lines that
+/// agree on equivalent executable and config paths. Returns the shared
+/// identity; malformed or disagreeing blocks return `None`.
+fn parse_cron_block(block: &[&str]) -> Option<(PathBuf, Option<PathBuf>)> {
+    if block.len() != 2 {
+        return None;
+    }
+    let (first_exe, first_config) = parse_cron_command_parts(block[0]).ok()?;
+    let (second_exe, second_config) = parse_cron_command_parts(block[1]).ok()?;
+    if !gregg_update::uninstall::paths_equivalent(&first_exe, &second_exe) {
+        return None;
+    }
+    let configs_agree = match (&first_config, &second_config) {
+        (Some(first), Some(second)) => gregg_update::uninstall::paths_equivalent(first, second),
+        (None, None) => true,
+        _ => false,
+    };
+    if !configs_agree {
+        return None;
+    }
+    Some((first_exe, first_config))
+}
+
+fn parsed_block_matches_selected(
+    block_exe: &Path,
+    block_config: Option<&PathBuf>,
+    exe: &Path,
+    config: &Path,
+) -> bool {
+    if !gregg_update::uninstall::paths_equivalent(block_exe, exe) {
+        return false;
+    }
+    // A managed block may omit `--config` (the implicit default form) or
+    // name the default path explicitly. Both select the same config, and a
+    // custom config must match the block's explicit path. Compare resolved
+    // paths with the same equivalence rule used to classify manager configs
+    // so ownership never depends on whether `--config` was printed.
+    match block_config {
+        Some(block_config) => gregg_update::uninstall::paths_equivalent(block_config, config),
+        None => gregg_update::uninstall::paths_equivalent(
+            &crate::config::Config::default_path(),
+            config,
+        ),
+    }
 }
 
 /// Decode the leading shell-quoted word emitted by [`shell_quote`].
@@ -124,82 +191,120 @@ fn decode_shell_quoted_word(input: &str) -> Option<(String, &str)> {
 }
 
 /// Parse a managed cron command line into its executable and optional
-/// `--config` identity. Returns `(exe, config)` where `config` is `None`
-/// for implicit-default blocks (no `--config` flag).
+/// `--config` identity.
+///
+/// The grammar is exactly what [`cron_block`] renders: a schedule prefix
+/// (`@reboot` or five whitespace-separated fields), a required whitespace
+/// separator, a single-quoted executable word, required whitespace, and then
+/// either the exact `croncheck` verb or `--config` + required whitespace +
+/// a single-quoted config word + required whitespace + exact `croncheck`.
+/// Only trailing whitespace may follow. Concatenated tokens, extra arguments,
+/// unquoted words, and malformed shell quoting are rejected.
 fn parse_cron_command_parts(line: &str) -> Result<(PathBuf, Option<PathBuf>), ()> {
-    let command = if let Some(rest) = line.strip_prefix("@reboot ") {
-        rest
-    } else {
-        let mut fields = line.splitn(6, char::is_whitespace);
-        for _ in 0..5 {
-            fields.next().ok_or(())?;
-        }
-        fields.next().ok_or(())?.trim_start()
-    };
+    let command = strip_cron_schedule(line)?;
     let (target, remainder) = decode_shell_quoted_word(command).ok_or(())?;
-    let remainder = remainder.trim();
-    if target.is_empty()
-        || remainder.contains([';', '|', '&', '$', '\n', '\r'])
-        || !(remainder == "croncheck" || remainder.ends_with(" croncheck"))
-    {
+    if target.is_empty() {
         return Err(());
     }
-    // Strip the trailing `croncheck` verb to isolate `--config '...'`.
-    let args = remainder.strip_suffix("croncheck").ok_or(())?.trim();
-    let config = if args.is_empty() {
-        None
-    } else {
-        let cfg_quoted = args.strip_prefix("--config").ok_or(())?.trim();
-        let (decoded, rest) = decode_shell_quoted_word(cfg_quoted).ok_or(())?;
-        if !rest.trim().is_empty() || decoded.is_empty() {
-            return Err(());
-        }
-        Some(PathBuf::from(decoded))
-    };
-    Ok((PathBuf::from(target), config))
+    let (args, separated) = strip_required_whitespace(remainder);
+    if !separated {
+        return Err(());
+    }
+    let args = args.trim_end_matches(char::is_whitespace);
+    if args == "croncheck" {
+        return Ok((PathBuf::from(target), None));
+    }
+    let after_flag = args.strip_prefix("--config").ok_or(())?;
+    let (after_flag, separated) = strip_required_whitespace(after_flag);
+    if !separated {
+        return Err(());
+    }
+    let (config, remainder) = decode_shell_quoted_word(after_flag).ok_or(())?;
+    if config.is_empty() {
+        return Err(());
+    }
+    let (after_config, separated) = strip_required_whitespace(remainder);
+    if !separated {
+        return Err(());
+    }
+    if after_config.trim_end_matches(char::is_whitespace) != "croncheck" {
+        return Err(());
+    }
+    Ok((PathBuf::from(target), Some(PathBuf::from(config))))
 }
 
-/// Config-aware ownership: `Owned` only when the block invokes `exe` *and*
-/// its config identity matches the selected config (`explicit` selects
-/// whether `--config <config>` or an implicit block is expected).
+fn strip_required_whitespace(input: &str) -> (&str, bool) {
+    let trimmed = input.trim_start_matches(char::is_whitespace);
+    (trimmed, trimmed.len() != input.len())
+}
+
+fn strip_cron_schedule(line: &str) -> Result<&str, ()> {
+    let line = line.trim_start_matches(char::is_whitespace);
+    if let Some(rest) = line.strip_prefix("@reboot") {
+        let (command, separated) = strip_required_whitespace(rest);
+        if !separated || command.is_empty() {
+            return Err(());
+        }
+        return Ok(command);
+    }
+    let mut rest = line;
+    for _ in 0..5 {
+        let end = rest.find(char::is_whitespace).ok_or(())?;
+        if end == 0 {
+            return Err(());
+        }
+        rest = &rest[end..];
+        let (next, separated) = strip_required_whitespace(rest);
+        if !separated {
+            return Err(());
+        }
+        rest = next;
+    }
+    if rest.is_empty() {
+        return Err(());
+    }
+    Ok(rest)
+}
+
+/// Config-aware ownership over every managed block.
+///
+/// `Owned` when any well-formed block invokes `exe` *and* its config identity
+/// matches the selected config; otherwise `Unknown` when any block is
+/// malformed; otherwise `Foreign` when any well-formed block belongs to
+/// something else; `Absent` when there is no marker. A block without
+/// `--config` selects the default config path, and an explicit default path
+/// is equivalent to it; `explicit` is retained for call-site compatibility
+/// and no longer selects the expected block form.
 pub fn cron_block_ownership_for_config(
     crontab: &str,
     exe: &Path,
     config: &Path,
-    explicit: bool,
+    _explicit: bool,
 ) -> ArtifactOwnership {
-    match cron_block_ownership(crontab, exe) {
-        ArtifactOwnership::Owned => {}
-        other => return other,
-    }
     let lines: Vec<&str> = crontab.lines().collect();
-    let Some(marker) = lines
-        .iter()
-        .enumerate()
-        .find_map(|(index, line)| (line.trim() == CRON_MANAGED_MARKER).then_some(index))
-    else {
+    let blocks = scan_cron_blocks(&lines);
+    if blocks.is_empty() {
         return ArtifactOwnership::Absent;
-    };
-    // `cron_block_ownership` already validated shape (two matching exe
-    // targets); re-parse configs here.
-    let Ok((_, first_cfg)) = parse_cron_command_parts(lines.get(marker + 1).unwrap_or(&"")) else {
-        return ArtifactOwnership::Unknown;
-    };
-    let Ok((_, second_cfg)) = parse_cron_command_parts(lines.get(marker + 2).unwrap_or(&"")) else {
-        return ArtifactOwnership::Unknown;
-    };
-    if first_cfg != second_cfg {
-        return ArtifactOwnership::Unknown;
     }
-    let matches_selected = match (&first_cfg, explicit) {
-        (Some(block_cfg), true) => block_cfg == config,
-        (None, false) => true,
-        _ => false,
-    };
-    if matches_selected {
-        ArtifactOwnership::Owned
-    } else {
+    let mut any_unknown = false;
+    let mut any_foreign = false;
+    for block in blocks {
+        match parse_cron_block(&lines[block.marker + 1..block.end]) {
+            None => any_unknown = true,
+            Some((block_exe, block_config)) => {
+                if parsed_block_matches_selected(&block_exe, block_config.as_ref(), exe, config) {
+                    return ArtifactOwnership::Owned;
+                }
+                any_foreign = true;
+            }
+        }
+    }
+    if any_unknown {
+        ArtifactOwnership::Unknown
+    } else if any_foreign {
         ArtifactOwnership::Foreign
+    } else {
+        ArtifactOwnership::Unknown
     }
 }
 
@@ -278,32 +383,41 @@ pub fn remove_managed_cron_block(crontab: &str) -> String {
     result
 }
 
-/// True when this managed block invokes `exe` with the selected config
-/// identity, so it is the one this install/uninstall owns.
+/// True when this managed block is well-formed and invokes `exe` with the
+/// selected config identity, so it is the one this install/uninstall owns.
 ///
-/// Every command in the block must parse and agree: a block whose lines
-/// disagree with each other is not provably owned by anything and is preserved.
-fn block_is_owned_by(exe: &Path, config: &Path, explicit: bool, block: &[&str]) -> bool {
-    let Some(first) = block.first() else {
+/// A block whose lines disagree with each other or that cannot be parsed is
+/// not provably owned by anything and is preserved.
+fn block_is_owned_by(exe: &Path, config: &Path, _explicit: bool, block: &[&str]) -> bool {
+    let Some((block_exe, block_config)) = parse_cron_block(block) else {
         return false;
     };
-    let Ok((block_exe, block_config)) = parse_cron_command_parts(first) else {
-        return false;
-    };
-    if !gregg_update::uninstall::paths_equivalent(&block_exe, exe) {
-        return false;
-    }
-    let all_agree = block.iter().all(|line| {
-        parse_cron_command_parts(line).is_ok_and(|(line_exe, line_config)| {
-            gregg_update::uninstall::paths_equivalent(&line_exe, exe) && line_config == block_config
-        })
-    });
-    all_agree
-        && match (&block_config, explicit) {
-            (Some(block_config), true) => block_config == config,
-            (None, false) => true,
-            _ => false,
+    parsed_block_matches_selected(&block_exe, block_config.as_ref(), exe, config)
+}
+
+/// Remove blocks selected by `should_remove`, preserving every other line and
+/// every other managed block byte-for-byte.
+fn remove_cron_blocks_with(
+    crontab: &str,
+    mut should_remove: impl FnMut(&[&str]) -> bool,
+) -> String {
+    let lines: Vec<&str> = crontab.lines().collect();
+    let blocks = scan_cron_blocks(&lines);
+    let mut out: Vec<&str> = Vec::new();
+    let mut cursor = 0;
+    for block in blocks {
+        out.extend_from_slice(&lines[cursor..block.marker]);
+        if !should_remove(&lines[block.marker + 1..block.end]) {
+            out.extend_from_slice(&lines[block.marker..block.end]);
         }
+        cursor = block.end;
+    }
+    out.extend_from_slice(&lines[cursor..]);
+    let mut result = out.join("\n");
+    if !crontab.is_empty() && crontab.ends_with('\n') && !result.is_empty() {
+        result.push('\n');
+    }
+    result
 }
 
 /// Remove only the managed block that names `exe` with the selected config
@@ -321,34 +435,9 @@ pub fn remove_managed_cron_block_for_config(
     config: &Path,
     explicit: bool,
 ) -> String {
-    let lines: Vec<&str> = crontab.lines().collect();
-    let mut out: Vec<&str> = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index];
-        if line.trim() != CRON_MANAGED_MARKER {
-            out.push(line);
-            index += 1;
-            continue;
-        }
-        // The block is the marker plus every immediately following croncheck
-        // line, exactly as the marker-scoped removal defines it.
-        let mut end = index + 1;
-        while end < lines.len() && lines[end].contains("croncheck") {
-            end += 1;
-        }
-        if block_is_owned_by(exe, config, explicit, &lines[index + 1..end]) {
-            index = end;
-            continue;
-        }
-        out.extend_from_slice(&lines[index..end]);
-        index = end;
-    }
-    let mut result = out.join("\n");
-    if !crontab.is_empty() && crontab.ends_with('\n') && !result.is_empty() {
-        result.push('\n');
-    }
-    result
+    remove_cron_blocks_with(crontab, |block| {
+        block_is_owned_by(exe, config, explicit, block)
+    })
 }
 
 /// Merge an existing crontab with a new canonical block idempotently.
@@ -501,24 +590,27 @@ pub fn cron_uninstall_changed(existing: &str) -> Option<String> {
     }
 }
 
-/// Return the stripped crontab only when the managed block targets `exe`.
-/// Foreign and ambiguous blocks are preserved.
+/// Return the stripped crontab when any managed block targets `exe`,
+/// removing only those blocks. Foreign and ambiguous blocks are preserved.
 ///
-/// NOTE: exe-scoped; see [`cron_block_ownership`] for the config-aware
-/// variant.
+/// NOTE: exe-scoped; see [`cron_uninstall_changed_for_config`] for the
+/// config-aware variant.
 #[must_use]
 pub fn cron_uninstall_changed_for(existing: &str, exe: &Path) -> Option<String> {
-    (cron_block_ownership(existing, exe) == ArtifactOwnership::Owned)
-        .then(|| remove_managed_cron_block(existing))
+    let stripped = remove_cron_blocks_with(existing, |block| {
+        parse_cron_block(block).is_some_and(|(block_exe, _)| {
+            gregg_update::uninstall::paths_equivalent(&block_exe, exe)
+        })
+    });
+    (stripped != existing).then_some(stripped)
 }
 
 /// Config-aware variant: strips only the block that targets `exe` with the
 /// selected config identity.
 ///
 /// Uses the same per-block removal as install, so uninstall still works after a
-/// second config's block is present: a crontab carrying several managed blocks
-/// is `Unknown` to the whole-table classifier, but each block is still
-/// individually provable. Foreign and ambiguous blocks are preserved.
+/// second config's block is present. Foreign, malformed, and other-config
+/// blocks are preserved.
 #[must_use]
 pub fn cron_uninstall_changed_for_config(
     existing: &str,
@@ -832,6 +924,298 @@ mod tests {
         assert_eq!(
             cron_block_ownership(&malformed, Path::new("/tmp/greggd")),
             ArtifactOwnership::Unknown
+        );
+    }
+
+    #[test]
+    fn cron_quoting_round_trips_shell_metacharacters_and_quotes() {
+        let exe = Path::new(r#"/tmp/my greggd; | & $ ` \ " '"#);
+        let cfg = Path::new(r#"/tmp/config; | & $ ` \ " ' [x]*?.toml"#);
+        let block = cron_block_with_config(exe, cfg).unwrap();
+        for (index, line) in block.lines().skip(1).enumerate() {
+            assert_eq!(
+                parse_cron_command_parts(line),
+                Ok((exe.to_path_buf(), Some(cfg.to_path_buf()))),
+                "line {index}: {line}"
+            );
+        }
+        assert_eq!(cron_block_ownership(&block, exe), ArtifactOwnership::Owned);
+        assert_eq!(
+            cron_block_ownership_for_config(&block, exe, cfg, true),
+            ArtifactOwnership::Owned
+        );
+        assert!(cron_uninstall_changed_for_config(&block, exe, cfg, true).is_some());
+    }
+
+    #[test]
+    fn cron_parser_accepts_only_the_exact_managed_grammar() {
+        let good = [
+            "@reboot '/usr/local/bin/greggd' croncheck",
+            "@reboot '/usr/local/bin/greggd' --config '/etc/gregg/greggd.toml' croncheck",
+            "* * * * * '/usr/local/bin/greggd' croncheck",
+            "1\t2\t3\t4\t5\t'/usr/local/bin/greggd' --config '/etc/gregg/greggd.toml' croncheck   ",
+            "  @reboot '/tmp/my greggd' --config '/tmp/it'\\''s.toml' croncheck",
+        ];
+        for line in good {
+            assert!(
+                parse_cron_command_parts(line).is_ok(),
+                "must accept {line:?}"
+            );
+        }
+        let bad = [
+            "",
+            "@reboot",
+            "@reboot'/usr/local/bin/greggd' croncheck",
+            "@reboot '/usr/local/bin/greggd'croncheck",
+            "@reboot '/usr/local/bin/greggd' --config'/etc/gregg/greggd.toml' croncheck",
+            "@reboot '/usr/local/bin/greggd' --config '/etc/gregg/greggd.toml'croncheck",
+            "@reboot '/usr/local/bin/greggd' --config '/etc/gregg/greggd.toml' croncheck extra",
+            "@reboot '/usr/local/bin/greggd' --config /etc/gregg/greggd.toml croncheck",
+            "@reboot '/usr/local/bin/greggd' --config '/etc/gregg/greggd.toml' croncheck;",
+            "@reboot /usr/local/bin/greggd croncheck",
+            "@reboot '/usr/local/bin/greggd",
+            "* * * * '/usr/local/bin/greggd' croncheck",
+            "* * * * * '/usr/local/bin/greggd'",
+            "* * * * * '/usr/local/bin/greggd' --config '/etc/gregg/greggd.toml'",
+            "@reboot '/usr/local/bin/greggd' --config '/etc/gregg/greggd.toml' --config '/x' croncheck",
+        ];
+        for line in bad {
+            assert!(
+                parse_cron_command_parts(line).is_err(),
+                "must reject {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_block_ownership_finds_owned_and_reports_malformed_unknown() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let first = Path::new("/etc/gregg/first.toml");
+        let second = Path::new("/etc/gregg/second.toml");
+        let third = Path::new("/etc/gregg/third.toml");
+        let first_block = cron_block_with_config(exe, first).unwrap();
+        let second_block = cron_block_with_config(exe, second).unwrap();
+        let table = format!("FOO=bar\n{first_block}{second_block}");
+        assert_eq!(
+            cron_block_ownership_for_config(&table, exe, first, true),
+            ArtifactOwnership::Owned
+        );
+        assert_eq!(
+            cron_block_ownership_for_config(&table, exe, second, true),
+            ArtifactOwnership::Owned
+        );
+        assert_eq!(
+            cron_block_ownership_for_config(&table, exe, third, true),
+            ArtifactOwnership::Foreign
+        );
+        assert_eq!(cron_block_ownership(&table, exe), ArtifactOwnership::Owned);
+        assert_eq!(
+            cron_block_ownership_for_config("FOO=bar\n", exe, first, true),
+            ArtifactOwnership::Absent
+        );
+
+        let malformed =
+            format!("{CRON_MANAGED_MARKER}\n@reboot '/usr/local/bin/greggd' croncheck\n");
+        let with_owned = format!("{table}{malformed}");
+        assert_eq!(
+            cron_block_ownership_for_config(&with_owned, exe, first, true),
+            ArtifactOwnership::Owned,
+            "an owned block outranks a malformed one"
+        );
+        assert_eq!(
+            cron_block_ownership_for_config(&with_owned, exe, third, true),
+            ArtifactOwnership::Unknown,
+            "without a matching block, any malformed block makes it Unknown"
+        );
+
+        let other_exe = Path::new("/opt/oracle/greggd");
+        let foreign_block = cron_block_with_config(other_exe, first).unwrap();
+        let foreign_only = foreign_block.clone();
+        assert_eq!(
+            cron_block_ownership(&foreign_only, exe),
+            ArtifactOwnership::Foreign
+        );
+        let fully_foreign = format!("{foreign_block}{second_block}");
+        assert_eq!(
+            cron_block_ownership_for_config(&fully_foreign, exe, third, true),
+            ArtifactOwnership::Foreign
+        );
+        let foreign_malformed = format!("{foreign_block}{malformed}");
+        assert_eq!(
+            cron_block_ownership_for_config(&foreign_malformed, exe, first, true),
+            ArtifactOwnership::Unknown
+        );
+        assert_eq!(
+            cron_block_ownership(&foreign_malformed, exe),
+            ArtifactOwnership::Unknown
+        );
+    }
+
+    #[test]
+    fn equivalent_config_and_executable_spellings_are_owned() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let config = Path::new("/etc/gregg/greggd.toml");
+        let block = cron_block_with_config(exe, config).unwrap();
+        assert_eq!(
+            cron_block_ownership_for_config(
+                &block,
+                Path::new("/usr/local/bin/./greggd"),
+                Path::new("/etc/gregg/../gregg/greggd.toml"),
+                true
+            ),
+            ArtifactOwnership::Owned,
+            "lexical spellings resolve to the same path"
+        );
+        let odd_block = cron_block_with_config(
+            Path::new("/usr/local/bin/./greggd"),
+            Path::new("/etc/gregg/../gregg/greggd.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            cron_block_ownership_for_config(&odd_block, exe, config, true),
+            ArtifactOwnership::Owned
+        );
+        assert_eq!(
+            cron_block_ownership(&odd_block, exe),
+            ArtifactOwnership::Owned
+        );
+        assert!(cron_uninstall_changed_for_config(&odd_block, exe, config, true).is_some());
+    }
+
+    #[test]
+    fn block_shape_requires_two_agreeing_command_lines() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let first = Path::new("/etc/gregg/a.toml");
+        let block = cron_block_with_config(exe, first).unwrap();
+        let lines: Vec<&str> = block.lines().collect();
+        let marker = lines[0];
+        let line = lines[1];
+        let disagree = format!(
+            "{marker}\n{line}\n{}\n",
+            lines[2].replace("a.toml", "b.toml")
+        );
+        assert_eq!(
+            cron_block_ownership(&disagree, exe),
+            ArtifactOwnership::Unknown
+        );
+        assert_eq!(
+            cron_block_ownership_for_config(&disagree, exe, first, true),
+            ArtifactOwnership::Unknown
+        );
+        assert_eq!(
+            remove_managed_cron_block_for_config(&disagree, exe, first, true),
+            disagree,
+            "disagreeing lines are not provably owned and must be preserved"
+        );
+        assert!(cron_uninstall_changed_for(&disagree, exe).is_none());
+
+        let extra = format!("{marker}\n{line}\n{line}\n{line}\n");
+        assert_eq!(
+            cron_block_ownership(&extra, exe),
+            ArtifactOwnership::Unknown
+        );
+        assert_eq!(
+            remove_managed_cron_block_for_config(&extra, exe, first, true),
+            extra
+        );
+
+        let short = format!("{marker}\n{line}\n");
+        assert_eq!(
+            cron_block_ownership(&short, exe),
+            ArtifactOwnership::Unknown
+        );
+        assert_eq!(
+            remove_managed_cron_block_for_config(&short, exe, first, true),
+            short
+        );
+    }
+
+    #[test]
+    fn implicit_default_block_and_explicit_default_path_are_equivalent_ownership() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let default = crate::config::Config::default_path();
+        let implicit = cron_block(exe, &default, false).unwrap();
+        let explicit_default = cron_block(exe, &default, true).unwrap();
+        assert!(!implicit.contains("--config"), "{implicit}");
+        assert!(explicit_default.contains("--config"), "{explicit_default}");
+
+        // Implicit block + explicit default selection.
+        assert_eq!(
+            cron_block_ownership_for_config(&implicit, exe, &default, true),
+            ArtifactOwnership::Owned
+        );
+        // Explicit default block + implicit default selection.
+        assert_eq!(
+            cron_block_ownership_for_config(&explicit_default, exe, &default, false),
+            ArtifactOwnership::Owned
+        );
+        // Both forms are removable from either selection form.
+        assert!(cron_uninstall_changed_for_config(&implicit, exe, &default, true).is_some());
+        assert!(
+            cron_uninstall_changed_for_config(&explicit_default, exe, &default, false).is_some()
+        );
+        assert!(
+            remove_managed_cron_block_for_config(&implicit, exe, &default, true).is_empty(),
+            "the implicit default block is provably owned and removed"
+        );
+        assert!(
+            remove_managed_cron_block_for_config(&explicit_default, exe, &default, false)
+                .is_empty(),
+            "the explicit default block is provably owned and removed"
+        );
+
+        // A block omitting --config selects the default config, never a
+        // custom one; a custom explicit block does not match the default.
+        let custom = Path::new("/tmp/operator/custom.toml");
+        assert_eq!(
+            cron_block_ownership_for_config(&implicit, exe, custom, true),
+            ArtifactOwnership::Foreign
+        );
+        let custom_block = cron_block(exe, custom, true).unwrap();
+        assert_eq!(
+            cron_block_ownership_for_config(&custom_block, exe, &default, true),
+            ArtifactOwnership::Foreign
+        );
+    }
+
+    #[test]
+    fn config_aware_uninstall_preserves_other_and_malformed_blocks() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let first = Path::new("/etc/gregg/a.toml");
+        let second = Path::new("/etc/gregg/b.toml");
+        let first_block = cron_block_with_config(exe, first).unwrap();
+        let second_block = cron_block_with_config(exe, second).unwrap();
+        let malformed =
+            format!("{CRON_MANAGED_MARKER}\n@reboot '/usr/local/bin/greggd' croncheck\n");
+        let combined = format!("{first_block}{second_block}{malformed}");
+        let stripped = cron_uninstall_changed_for_config(&combined, exe, second, true)
+            .expect("config B's block is provably owned");
+        assert!(!stripped.contains(&format!("--config '{}'", second.display())));
+        assert!(
+            stripped.contains(&format!("--config '{}'", first.display())),
+            "another config's block survives: {stripped}"
+        );
+        assert!(
+            stripped.contains("@reboot '/usr/local/bin/greggd' croncheck"),
+            "the malformed block is preserved: {stripped}"
+        );
+    }
+
+    #[test]
+    fn exe_scoped_uninstall_removes_only_matching_blocks() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let other_exe = Path::new("/opt/other/greggd");
+        let first_block = cron_block_with_config(exe, Path::new("/etc/gregg/a.toml")).unwrap();
+        let second_block = cron_block_with_config(exe, Path::new("/etc/gregg/b.toml")).unwrap();
+        let foreign_block =
+            cron_block_with_config(other_exe, Path::new("/etc/gregg/c.toml")).unwrap();
+        let table = format!("{first_block}{second_block}{foreign_block}");
+        let stripped = cron_uninstall_changed_for(&table, exe).expect("owned blocks removed");
+        assert!(!stripped.contains("--config '/etc/gregg/a.toml'"));
+        assert!(!stripped.contains("--config '/etc/gregg/b.toml'"));
+        assert!(
+            stripped.contains("--config '/etc/gregg/c.toml'"),
+            "another executable's block survives: {stripped}"
         );
     }
 }

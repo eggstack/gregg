@@ -832,6 +832,52 @@ mod tests {
     }
 
     #[test]
+    fn v2_drive_names_are_preserved_exactly_for_association() {
+        let payload = gregg_protocol::test_support::LinuxSnapshotV2Builder::default()
+            .drives(Some(vec![
+                gregg_protocol::v2::DriveMetrics {
+                    name: "/".into(),
+                    used_bytes: 1,
+                    total_bytes: 2,
+                    available_bytes: None,
+                },
+                gregg_protocol::v2::DriveMetrics {
+                    name: " /".into(),
+                    used_bytes: 1,
+                    total_bytes: 2,
+                    available_bytes: None,
+                },
+            ]))
+            .disk_io(Some(gregg_protocol::v2::DiskIoPayload {
+                aggregate_read_bytes_per_sec: 0,
+                aggregate_write_bytes_per_sec: 0,
+                devices: vec![gregg_protocol::v2::DiskIoMetrics {
+                    id: "sda".into(),
+                    name: "sda".into(),
+                    read_bytes_per_sec: 1,
+                    write_bytes_per_sec: 2,
+                    drive_name: Some(" /".into()),
+                }],
+            }))
+            .build_payload();
+        let normalized = NormalizedSnapshot::from_v2_payload(&payload);
+        let names: Vec<&str> = normalized
+            .drives
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|drive| drive.name.as_str())
+            .collect();
+        assert_eq!(names, ["/", " /"]);
+        assert_eq!(
+            normalized.disk_io.as_ref().unwrap().devices[0]
+                .drive_name
+                .as_deref(),
+            Some(" /")
+        );
+    }
+
+    #[test]
     fn network_utilization_uses_max_direction_not_sum() {
         assert_eq!(
             network_utilization_pct(

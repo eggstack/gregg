@@ -81,10 +81,10 @@ filesystem call cannot extend critical daemon shutdown.
 
 `gregg-host/src/drives.rs` provides shared normalization (46 `test_fixtures/`
 files under `crates/greggd/src/collector/test_fixtures/` for the facade freeze
-suite; 39 tests in `greggd` facade `linux/tests.rs`, 12 in `gregg-host`
+suite; 39 tests in `greggd` facade `linux/tests.rs`, 16 in `gregg-host`
 `linux/tests.rs`, plus source/drive helpers):
 - Validate candidates (non-empty identity/name, name ≤512 bytes, positive total, `free ≤ total`, `available ≤ total`)
-- Deduplicate by identity (`sort_by(identity,name)` → `dedup_by(identity)`, keeping the smallest name), then deduplicate trimmed names at the shared boundary; Linux mount selection keeps the topmost mount when stacked mounts share a mount point
+- Deduplicate by identity (`sort_by(identity,name)` → `dedup_by(identity)`, keeping the smallest name), then deduplicate exact names at the shared boundary — names are never trimmed, matching the validator's exact duplicate/association keys and the renderer's exact disk-I/O association; Linux mount selection keeps the topmost mount when stacked mounts share a mount point
 
 Capacity candidates retain total filesystem free space and caller-available
 space separately. Linux and macOS use `f_bfree`/`f_bavail`; Windows retains
@@ -154,7 +154,9 @@ already clamps `SwapFree` to `SwapTotal`.
 
 ### Drives
 
-- Parses `/proc/self/mountinfo` on the optional refresh worker
+- Parses `/proc/self/mountinfo` from raw bytes on the optional refresh worker,
+  decoding each record independently and skipping invalid-UTF-8 records so one
+  malformed line never drops the valid drives
 - Excludes pseudo, network, `autofs`, and generic FUSE filesystem types
 - Ranks candidates so a record with `mount_point == "/"` or `root == "/"` wins over other mounts
 - Uses `statvfs` for capacity (the contained `unsafe` FFI lives in
@@ -218,9 +220,10 @@ utilization is measured against.
 point or filesystem type that is not valid UTF-8 drops that one macOS drive, not
 every drive; an interface name that is not valid UTF-8 drops that one interface,
 not the whole `getifaddrs` list; an invalid UTF-16 logical-drive record drops
-that one Windows drive rather than aborting the enumeration. Linux already
-recovered per entry in `parse_mountinfo_line`. A malformed FreeBSD mount record
-likewise drops only that record instead of failing the whole mount list. The `getifaddrs` list itself is owned by a scope guard
+that one Windows drive rather than aborting the enumeration. Linux decodes mountinfo line-by-line
+from raw bytes and skips invalid-UTF-8 records while keeping the valid drives.
+A malformed FreeBSD mount record likewise drops only that record instead of
+failing the whole mount list. The `getifaddrs` list itself is owned by a scope guard
 installed immediately after the success check, so every exit path — including
 the per-record skips — releases it exactly once.
 
@@ -450,17 +453,16 @@ From `GetLogicalDriveStringsW` + `GetDiskFreeSpaceExW`. Fixed and removable driv
 ### Disk I/O
 
 `IOCTL_DISK_PERFORMANCE` on a `\\.\PhysicalDriveN` handle, composed from its
-published parts as `CTL_CODE(FILE_DEVICE_DISK, 0x20, METHOD_BUFFERED,
-FILE_READ_ACCESS)` = `0x00074080`. Both halves of this request have to be right
-together: the handle is opened with `FILE_READ_ACCESS` because the I/O manager
-compares the control code's `RequiresFileAccess` against the access already
-granted to the handle *before* the driver sees the request, so a zero-access
-handle fails `ERROR_ACCESS_DENIED`. The neighbouring `0x00070020` decodes as
-`FILE_DEVICE_DISK`, function `0x08`, `FILE_ANY_ACCESS` — that is
-`IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`, a different request with a different output
-structure, which can never populate `DISK_PERFORMANCE`. Either mistake alone left
-`disk_io` empty on every host, and the collector then publishes `disk_io: None`
-because the rule is "non-empty or absent", never a fabricated zero.
+published parts as `CTL_CODE(FILE_DEVICE_DISK, 0x08, METHOD_BUFFERED,
+FILE_ANY_ACCESS)` = `0x00070020`. The handle is opened with `FILE_ANY_ACCESS`
+(zero desired access), matching the control code's `RequiresFileAccess` bits
+that the I/O manager checks against the handle *before* the driver sees the
+request. `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` is function `0x28` and composes to
+`0x000700A0` with `FILE_ANY_ACCESS` — a different request with a different
+output structure, which can never populate `DISK_PERFORMANCE`. A mis-composed
+code left `disk_io` empty on every host, and the collector then publishes
+`disk_io: None` because the rule is "non-empty or absent", never a fabricated
+zero.
 
 ### Capabilities
 
@@ -521,7 +523,7 @@ abstraction; NetBSD/OpenBSD remain separate future backends.
 | Swap | Unsupported (truthful absence); `kvm_getswapinfo` unprivileged validation is a recorded follow-up |
 | Frequency | Unsupported (no validated unprivileged source); recorded follow-up |
 | Drives | `getmntinfo`/`statfs` via libc with `MNT_LOCAL` selection + shared normalization/slow-probe isolation |
-| Disk I/O | Base `libdevstat` (`devstat_checkversion` gate, null-kvm `devstat_getdevs`, generation-aware — a generation change carried by the payload clears the disk baselines — plausibility-gated entries, shared reset-safe baselines) |
+| Disk I/O | Base `libdevstat` (`devstat_checkversion` gate, null-kvm `devstat_getdevs`, generation-aware — the generation header is read at native `long` width and the 64-bit byte counters at the ABI-aligned offset after `device_name`/`unit_number` with bounds checks, a generation change carried by the payload clears the disk baselines — plausibility-gated entries, shared reset-safe baselines; the layout is verified on 64-bit FreeBSD and native CI remains authority for other ABIs) |
 | Network | `ifmib(4)` integer-MIB rows (`net.link.generic.system.ifcount` + `IFMIB_IFDATA` rows, sparse-tolerant, plausibility-gated, loopback detail-only). Each row is copied out of the `Vec<u8>` with `read_unaligned` before it is read, because that buffer only guarantees alignment 1 while `IfmibData` embeds `u64` counters — the same treatment the macOS collector gives its integer-struct reads. `ifmib_record` is unit tested against synthetic rows (name charset/length filtering, `IFF_UP` operational state, loopback by flag or `IFT_LOOP`, zero baudrate as unknown capacity) |
 
 Capabilities: `cpu_iowait=false`, `load_average=true`, `swap=false`,

@@ -439,6 +439,33 @@ impl CronCache {
         self.per_job
     }
 
+    /// Change the per-job depth, truncating retained history when it shrinks.
+    ///
+    /// Oldest records are dropped first, matching the streaming depth drain, so
+    /// a reload that lowers `cron.cache_history` takes effect on records already
+    /// held rather than only on future history merges. Returns whether the
+    /// depth changed.
+    pub fn set_per_job(&mut self, per_job: usize) -> bool {
+        let clamped = per_job.clamp(1, MAX_CACHE_HISTORY);
+        if clamped == self.per_job {
+            return false;
+        }
+        let shrinking = clamped < self.per_job;
+        self.per_job = clamped;
+        if shrinking {
+            for system in self.systems.values_mut() {
+                for job in system.jobs.values_mut() {
+                    let excess = job.records.len().saturating_sub(clamped);
+                    if excess > 0 {
+                        job.records.drain(..excess);
+                    }
+                }
+            }
+            self.recount();
+        }
+        true
+    }
+
     /// The global record ceiling.
     #[must_use]
     pub fn total_cap(&self) -> usize {
@@ -1191,6 +1218,52 @@ mod tests {
             CronCache::new(1, 9_999_999).total_cap(),
             MAX_TOTAL_CRON_RECORDS
         );
+    }
+
+    #[test]
+    fn set_per_job_truncates_oldest_records_and_reports_changes() {
+        let mut cache = CronCache::new(5, MAX_TOTAL_CRON_RECORDS);
+        for system in ["sys-a", "sys-b"] {
+            cache.apply_history(
+                system,
+                &history_document(
+                    epoch(1_000, 1),
+                    1,
+                    "backup",
+                    (1..=5)
+                        .map(|sequence| record(sequence, 1_700_000_001_000 + sequence))
+                        .collect(),
+                ),
+            );
+        }
+        assert_eq!(cache.total_records(), 10);
+
+        assert!(cache.set_per_job(2), "a depth change is reported");
+        assert_eq!(cache.per_job(), 2);
+        assert_eq!(cache.total_records(), 4);
+        for system in ["sys-a", "sys-b"] {
+            let retained: Vec<u64> = cache
+                .system(system)
+                .expect("system")
+                .job_records("backup")
+                .iter()
+                .map(|record| record.record.sequence)
+                .collect();
+            assert_eq!(retained, vec![4, 5], "oldest records are dropped first");
+        }
+        assert!(!cache.set_per_job(2), "an unchanged depth is not a change");
+
+        assert!(
+            cache.set_per_job(0),
+            "a below-range depth is clamped and applied"
+        );
+        assert_eq!(cache.per_job(), 1);
+        assert_eq!(cache.total_records(), 2);
+        assert!(
+            cache.set_per_job(usize::MAX),
+            "above-range depth is clamped to the hard maximum"
+        );
+        assert_eq!(cache.per_job(), MAX_CACHE_HISTORY);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! systemd unit content, installation, and restart.
 
 use super::install::{
-    elevated_command, ensure_config_preserved, ensure_standard_binary, is_privileged,
-    manager_error_is_permission, repair_system_config_permissions, write_atomic_text, InstallError,
+    config_flag_required, elevated_command, ensure_config_preserved, ensure_standard_binary,
+    is_privileged, manager_error_is_permission, repair_system_config_permissions,
+    write_atomic_text, InstallError,
 };
 #[cfg(test)]
 use super::method::standard_systemd_config;
@@ -12,6 +13,7 @@ use super::method::{
 };
 use super::process::{run_bounded_command, MANAGER_COMMAND_TIMEOUT};
 use super::ArtifactOwnership;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self};
 use std::path::{Path, PathBuf};
@@ -37,18 +39,59 @@ pub fn systemd_unit_content(config_path: &Path) -> String {
     template
 }
 
-/// Quote a path for systemd `ExecStart`: bare when safe, otherwise
-/// double-quoted with backslash/quote escaping per systemd.syntax.
+/// Quote a path for systemd `ExecStart`.
+///
+/// The default config path stays byte-identical to the packaged unit
+/// (bare `/etc/gregg/greggd.toml`). Anything containing whitespace, control
+/// characters, or shell-quote-sensitive characters is double-quoted and
+/// encoded with systemd's reversible escapes: `%` and `$` are doubled
+/// because systemd expands specifiers and variables after unquoting,
+/// backslash and double quote are escaped, and control characters use the
+/// C escapes from `systemd.syntax`.
 fn systemd_quote_path(path: &Path) -> String {
     let s = path.to_string_lossy();
-    let needs_quote = s.is_empty()
-        || s.chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '\'' | ';' | '$' | '`'));
-    if !needs_quote {
-        return s.into_owned();
+    let escaped = systemd_escape_value(&s);
+    if systemd_needs_quote(&s) {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
     }
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+}
+
+fn systemd_needs_quote(value: &str) -> bool {
+    value.is_empty()
+        || !value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | ',')
+        })
+}
+
+fn systemd_escape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{b}' => out.push_str("\\v"),
+            '\u{c}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{code:04x}");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Unit template with the canonical `ExecStart` config path substituted at
@@ -118,40 +161,37 @@ pub(crate) fn systemd_is_active() -> bool {
     )
 }
 
-/// Parse the narrow `ExecStart` shape emitted by Gregg's unit. The parser
-/// intentionally rejects ambiguous lines instead of trying to understand
-/// arbitrary systemd syntax.
+/// Parse the narrow `ExecStart` shape emitted by Gregg's unit, or the
+/// structured value `systemctl show` prints for an already-loaded unit.
+///
+/// Unit-file text is decoded with systemd's quoting/C-escape rules and its
+/// literal `%%`/`$$` escapes; `systemctl show` output is already expanded, so
+/// its `path=` and `argv[]=` fields are unquoted/unescaped without specifier
+/// decoding. Anything ambiguous or malformed returns `None` so a hand-edited
+/// unit is preserved rather than claimed.
 pub fn parse_exec_start_target(text: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        return parse_systemctl_show_exec_start(trimmed);
+    }
     let value = text
         .lines()
-        .find_map(|line| line.trim().strip_prefix("ExecStart="))
-        .or_else(|| {
-            let trimmed = text.trim();
-            trimmed.starts_with('{').then_some(trimmed)
-        })?
+        .find_map(|line| line.trim().strip_prefix("ExecStart="))?
         .trim();
-    parse_command_target(value)
+    let tokens = tokenize_systemd_words(value)?;
+    let tokens: Vec<String> = tokens
+        .iter()
+        .map(|token| decode_unit_specifiers(token))
+        .collect();
+    command_target_from_tokens(&tokens)
 }
 
-fn parse_command_target(value: &str) -> Option<(PathBuf, Option<PathBuf>)> {
-    let command = value
-        .strip_prefix("{ path=")
-        .or_else(|| value.strip_prefix("{path="))
-        .unwrap_or(value);
-    let target = command
-        .split(|c: char| c.is_whitespace() || c == ';' || c == '}')
-        .next()?
-        .trim_matches('"')
-        .strip_prefix('-')
-        .unwrap_or(command.split_whitespace().next()?)
-        .trim_matches('"');
+fn command_target_from_tokens(tokens: &[String]) -> Option<(PathBuf, Option<PathBuf>)> {
+    let first = tokens.first()?;
+    let target = first.strip_prefix('-').unwrap_or(first);
     if target.is_empty() || target.contains('=') || !target.starts_with('/') {
         return None;
     }
-    let tokens: Vec<&str> = value
-        .split_whitespace()
-        .map(|token| token.trim_matches('"').trim_matches(';').trim_matches('}'))
-        .collect();
     let config = tokens
         .windows(2)
         .find(|pair| pair[0] == "--config")
@@ -161,16 +201,308 @@ fn parse_command_target(value: &str) -> Option<(PathBuf, Option<PathBuf>)> {
     Some((PathBuf::from(target), config))
 }
 
+fn parse_systemctl_show_exec_start(text: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?;
+    let mut path: Option<String> = None;
+    let mut argv: Option<Vec<String>> = None;
+    for field in split_show_fields(inner)? {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let (key, value) = field.split_once('=')?;
+        match key.trim() {
+            "path" => {
+                if path.is_some() {
+                    return None;
+                }
+                path = Some(decode_show_scalar(value.trim())?);
+            }
+            "argv[]" => {
+                if argv.is_some() {
+                    return None;
+                }
+                argv = Some(tokenize_systemd_words(value.trim())?);
+            }
+            _ => {}
+        }
+    }
+    let argv = argv.unwrap_or_default();
+    let target = match path {
+        Some(path) => path,
+        None => argv.first()?.clone(),
+    };
+    let target = target.strip_prefix('-').unwrap_or(&target);
+    if target.is_empty() || target.contains('=') || !target.starts_with('/') {
+        return None;
+    }
+    let config = argv
+        .windows(2)
+        .find(|pair| pair[0] == "--config")
+        .and_then(|pair| pair.get(1))
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    Some((PathBuf::from(target), config))
+}
+
+fn split_show_fields(inner: &str) -> Option<Vec<&str>> {
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, c) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quote == Some('\'') {
+            if c == '\'' {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if c == active {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            ';' => {
+                fields.push(&inner[start..index]);
+                start = index + 1;
+            }
+            '{' | '}' => return None,
+            _ => {}
+        }
+    }
+    if escaped || quote.is_some() {
+        return None;
+    }
+    fields.push(&inner[start..]);
+    Some(fields)
+}
+
+/// Decode one quoted/escaped scalar value (used for the show `path=` field),
+/// preserving literal spaces in unquoted and quoted text.
+fn decode_show_scalar(value: &str) -> Option<String> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\'' => {
+                index += 1;
+                let start = index;
+                let mut closed = false;
+                while index < chars.len() {
+                    if chars[index] == '\'' {
+                        for c in &chars[start..index] {
+                            out.push(*c);
+                        }
+                        closed = true;
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                index += 1;
+                let mut closed = false;
+                while index < chars.len() {
+                    match chars[index] {
+                        '"' => {
+                            closed = true;
+                            index += 1;
+                            break;
+                        }
+                        '\\' => {
+                            index += 1;
+                            let (decoded, next) = decode_systemd_escape(&chars, index)?;
+                            out.push(decoded);
+                            index = next;
+                        }
+                        other => {
+                            out.push(other);
+                            index += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                index += 1;
+                let (decoded, next) = decode_systemd_escape(&chars, index)?;
+                out.push(decoded);
+                index = next;
+            }
+            other => {
+                out.push(other);
+                index += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn decode_unit_specifiers(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if (c == '%' || c == '$') && chars.get(index + 1) == Some(&c) {
+            out.push(c);
+            index += 2;
+        } else {
+            out.push(c);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Tokenize a systemd command line using systemd.syntax quoting: single
+/// quotes are literal, double quotes and unquoted text honor C escapes, and
+/// adjacent quoted/unquoted segments form one word. Unknown escapes and
+/// unterminated quotes are rejected rather than guessed.
+fn tokenize_systemd_words(input: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if c.is_whitespace() {
+            if started {
+                words.push(std::mem::take(&mut current));
+                started = false;
+            }
+            index += 1;
+        } else if c == '\'' {
+            started = true;
+            index += 1;
+            let mut closed = false;
+            while index < chars.len() {
+                if chars[index] == '\'' {
+                    closed = true;
+                    index += 1;
+                    break;
+                }
+                current.push(chars[index]);
+                index += 1;
+            }
+            if !closed {
+                return None;
+            }
+        } else if c == '"' {
+            started = true;
+            index += 1;
+            let mut closed = false;
+            while index < chars.len() {
+                match chars[index] {
+                    '"' => {
+                        closed = true;
+                        index += 1;
+                        break;
+                    }
+                    '\\' => {
+                        index += 1;
+                        let (decoded, next) = decode_systemd_escape(&chars, index)?;
+                        current.push(decoded);
+                        index = next;
+                    }
+                    other => {
+                        current.push(other);
+                        index += 1;
+                    }
+                }
+            }
+            if !closed {
+                return None;
+            }
+        } else if c == '\\' {
+            started = true;
+            index += 1;
+            let (decoded, next) = decode_systemd_escape(&chars, index)?;
+            current.push(decoded);
+            index = next;
+        } else {
+            started = true;
+            current.push(c);
+            index += 1;
+        }
+    }
+    if started {
+        words.push(current);
+    }
+    Some(words)
+}
+
+/// Decode one C escape from `systemd.syntax` after the backslash. Returns the
+/// decoded character and the next unread index.
+fn decode_systemd_escape(chars: &[char], index: usize) -> Option<(char, usize)> {
+    let c = *chars.get(index)?;
+    let simple = |decoded: char| Some((decoded, index + 1));
+    match c {
+        'a' => simple('\u{7}'),
+        'b' => simple('\u{8}'),
+        'f' => simple('\u{c}'),
+        'n' => simple('\n'),
+        'r' => simple('\r'),
+        't' => simple('\t'),
+        'v' => simple('\u{b}'),
+        '\\' => simple('\\'),
+        '"' => simple('"'),
+        '\'' => simple('\''),
+        's' => simple(' '),
+        'x' => decode_hex_escape(chars, index + 1, 2),
+        'u' => decode_hex_escape(chars, index + 1, 4),
+        'U' => decode_hex_escape(chars, index + 1, 8),
+        '0'..='7' => decode_octal_escape(chars, index),
+        _ => None,
+    }
+}
+
+fn decode_hex_escape(chars: &[char], index: usize, count: usize) -> Option<(char, usize)> {
+    let digits = chars.get(index..index + count)?;
+    let mut value = 0u32;
+    for &digit in digits {
+        value = value.checked_mul(16)?.checked_add(digit.to_digit(16)?)?;
+    }
+    Some((char::from_u32(value)?, index + count))
+}
+
+fn decode_octal_escape(chars: &[char], index: usize) -> Option<(char, usize)> {
+    let digits = chars.get(index..index + 3)?;
+    let mut value = 0u32;
+    for &digit in digits {
+        value = value.checked_mul(8)?.checked_add(digit.to_digit(8)?)?;
+    }
+    if value > 0xff {
+        return None;
+    }
+    Some((char::from_u32(value)?, index + 3))
+}
+
 /// Classify the canonical systemd artifact relative to `exe`. A present
 /// unit whose target cannot be parsed is `Unknown`, never owned by name.
 pub fn systemd_artifact_ownership(exe: &Path) -> (ArtifactOwnership, bool, Option<PathBuf>) {
     let unit_path = standard_systemd_unit_path();
     let unit_exists = unit_path.exists();
-    let active = if unit_exists || is_systemd_environment() {
-        systemd_is_active()
-    } else {
-        false
-    };
+    let active = (unit_exists || is_systemd_environment()) && systemd_is_active();
     let command = if unit_exists {
         fs::read_to_string(&unit_path).ok()
     } else if active {
@@ -206,7 +538,60 @@ pub fn systemd_artifact_ownership(exe: &Path) -> (ArtifactOwnership, bool, Optio
     };
     (ownership, active, config)
 }
+/// Pure parser for `/etc/group`: whether the `greggd` group entry exists.
+fn etc_group_has_greggd(contents: &str) -> bool {
+    contents
+        .lines()
+        .any(|line| line.split(':').next() == Some("greggd"))
+}
+
+/// Whether the system `greggd` group exists.
+///
+/// Prefers a bounded `getent group greggd` so groups stored outside
+/// `/etc/group` are seen; if `getent` is unavailable or fails, falls back to
+/// reading `/etc/group` directly.
+fn greggd_group_exists() -> io::Result<bool> {
+    if let Ok(output) = run_bounded_command("getent", &["group", "greggd"], MANAGER_COMMAND_TIMEOUT)
+    {
+        if output.status.success() {
+            return Ok(true);
+        }
+        // `getent` exits 2 when the key does not exist.
+        if output.status.code() == Some(2) {
+            return Ok(false);
+        }
+    }
+    match fs::read_to_string("/etc/group") {
+        Ok(contents) => Ok(etc_group_has_greggd(&contents)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ensure the `greggd` system group exists before the unit's `Group=greggd`
+/// and `useradd --gid greggd` reference it.
+fn ensure_greggd_group() -> io::Result<()> {
+    if greggd_group_exists()? {
+        return Ok(());
+    }
+    let output = run_bounded_command("groupadd", &["--system", "greggd"], MANAGER_COMMAND_TIMEOUT)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // A concurrent install may have created the group between the check and
+    // `groupadd`; treat a now-present group as success.
+    if greggd_group_exists().unwrap_or(false) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "groupadd --system greggd failed with status {}",
+        output.status
+    )))
+}
+
 fn ensure_greggd_user() -> io::Result<()> {
+    // The unit runs as `User=greggd` / `Group=greggd`, so both must exist.
+    ensure_greggd_group()?;
     // Check if user exists via `id -u greggd`, bounded like every other
     // manager invocation so a hung NSS backend cannot stall install forever.
     let exists = matches!(
@@ -216,11 +601,13 @@ fn ensure_greggd_user() -> io::Result<()> {
     if exists {
         return Ok(());
     }
-    // Create system user
+    // Create system user in the greggd group.
     let output = run_bounded_command(
         "useradd",
         &[
             "--system",
+            "--gid",
+            "greggd",
             "--no-create-home",
             "--shell",
             "/usr/sbin/nologin",
@@ -274,7 +661,13 @@ fn run_systemctl(args: &[&str]) -> io::Result<()> {
         )))
     }
 }
-fn systemd_manager_error(exe: &Path, args: &[&str], error: io::Error) -> InstallError {
+fn systemd_manager_error(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+    args: &[&str],
+    error: io::Error,
+) -> InstallError {
     if error.kind() == io::ErrorKind::PermissionDenied
         || manager_error_is_permission(&error.to_string())
     {
@@ -282,7 +675,7 @@ fn systemd_manager_error(exe: &Path, args: &[&str], error: io::Error) -> Install
             message: format!(
                 "systemctl {} was denied; rerun as root: {}",
                 args.join(" "),
-                elevated_command(exe, StartupMethodArg::Systemd)
+                elevated_command(exe, StartupMethodArg::Systemd, config_path, explicit)
             ),
         }
     } else {
@@ -298,7 +691,7 @@ fn systemd_manager_error(exe: &Path, args: &[&str], error: io::Error) -> Install
 /// `config_path` is the configuration the installed unit must load; it is
 /// rendered into `ExecStart` so `restart`/`update`/`uninstall` ownership
 /// checks see the same config the operator selected.
-pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallError> {
+pub fn install_systemd(exe: &Path, config_path: &Path, explicit: bool) -> Result<(), InstallError> {
     // Verify systemd environment.
     if !is_systemd_environment() {
         return Err(InstallError::SystemdNotDetected {
@@ -318,14 +711,14 @@ pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
     ensure_standard_binary(exe, &bin_path)?;
     // Privilege check: if not root, print elevated command and return PermissionDenied.
     if !is_privileged() {
-        let cmd = elevated_command(exe, StartupMethodArg::Systemd);
+        let cmd = elevated_command(exe, StartupMethodArg::Systemd, config_path, explicit);
         return Err(InstallError::Permission {
             message: format!("permission denied: rerun as root: {cmd}"),
         });
     }
     // Device steps (idempotent)
     ensure_greggd_user().map_err(|e| InstallError::Io {
-        path: PathBuf::from("useradd greggd"),
+        path: PathBuf::from("greggd system user/group"),
         source: e,
     })?;
     // Ensure the selected config dir and config exist. Using `config_path`
@@ -355,7 +748,7 @@ pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
                 message: format!(
                     "permission denied writing {}: rerun as root: {}",
                     unit_path.display(),
-                    elevated_command(exe, StartupMethodArg::Systemd)
+                    elevated_command(exe, StartupMethodArg::Systemd, config_path, explicit)
                 ),
             }
         } else {
@@ -373,19 +766,23 @@ pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
     }
     // daemon-reload, enable, start/restart
     let daemon_reload = ["daemon-reload"];
-    run_systemctl(&daemon_reload).map_err(|e| systemd_manager_error(exe, &daemon_reload, e))?;
+    run_systemctl(&daemon_reload)
+        .map_err(|e| systemd_manager_error(exe, config_path, explicit, &daemon_reload, e))?;
     let enable = ["enable", "greggd"];
-    run_systemctl(&enable).map_err(|e| systemd_manager_error(exe, &enable, e))?;
+    run_systemctl(&enable)
+        .map_err(|e| systemd_manager_error(exe, config_path, explicit, &enable, e))?;
     // Decide start vs restart: if active, restart; else start.
     if systemd_is_active() {
         let restart = ["restart", "greggd"];
-        run_systemctl(&restart).map_err(|e| systemd_manager_error(exe, &restart, e))?;
+        run_systemctl(&restart)
+            .map_err(|e| systemd_manager_error(exe, config_path, explicit, &restart, e))?;
     } else {
         // Try start; if it fails because already running, try restart.
         if let Err(e) = run_systemctl(&["start", "greggd"]) {
             eprintln!("systemctl start failed ({e}), trying restart...");
             let restart = ["restart", "greggd"];
-            run_systemctl(&restart).map_err(|e2| systemd_manager_error(exe, &restart, e2))?;
+            run_systemctl(&restart)
+                .map_err(|e2| systemd_manager_error(exe, config_path, explicit, &restart, e2))?;
         }
     }
     println!("greggd systemd service installed: {}", unit_path.display());
@@ -394,39 +791,41 @@ pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
     println!("logs:   journalctl -u greggd -f");
     Ok(())
 }
-pub(crate) fn restart_systemd(exe: &Path) -> Result<(), InstallError> {
+pub(crate) fn restart_systemd(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+) -> Result<(), InstallError> {
     if !systemd_unit_exists() {
-        return Err(InstallError::Other(
-            "systemd unit not installed: run `sudo greggd startup install --method systemd`".into(),
-        ));
+        return Err(InstallError::Other(format!(
+            "systemd unit not installed: run `{}`",
+            elevated_command(exe, StartupMethodArg::Systemd, config_path, explicit)
+        )));
     }
     match run_systemctl(&["restart", "greggd"]) {
         Ok(()) => {
             println!("greggd restarted via systemd");
             Ok(())
         }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(InstallError::Permission {
-            message: format!(
-                "permission denied: rerun as root: sudo systemctl restart greggd (original exe: {})",
-                exe.display()
-            ),
-        }),
-        Err(e) => {
-            let msg = e.to_string();
-            if manager_error_is_permission(&msg) {
-                Err(InstallError::Permission {
-                    message: format!(
-                        "permission denied: rerun as root: sudo systemctl restart greggd (exe: {})",
-                        exe.display()
-                    ),
-                })
-            } else {
-                Err(InstallError::Io {
-                    path: PathBuf::from("systemctl restart greggd"),
-                    source: e,
-                })
-            }
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                || manager_error_is_permission(&e.to_string()) =>
+        {
+            Err(InstallError::Permission {
+                message: format!(
+                    "permission denied: rerun as root: {}",
+                    gregg_update::elevated_rerun_command(
+                        exe,
+                        "restart",
+                        config_flag_required(config_path, explicit).then_some(config_path)
+                    )
+                ),
+            })
         }
+        Err(e) => Err(InstallError::Io {
+            path: PathBuf::from("systemctl restart greggd"),
+            source: e,
+        }),
     }
 }
 // ── systemd uninstall ──────────────────────────────────────────────────────
@@ -474,9 +873,14 @@ pub fn systemd_uninstall_steps(unit_exists: bool, active: bool) -> Vec<SystemdUn
 ///
 /// Missing/stopped/disabled state is idempotent success. Genuine manager
 /// failures and permission denials surface with the exact elevated
-/// `sudo <exe> uninstall` rerun hint. The `greggd` system account is
-/// intentionally left in place.
-pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
+/// rerun hint (quoting the executable, selected config, and `--purge`). The
+/// `greggd` system account is intentionally left in place.
+pub fn uninstall_systemd(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+    purge: bool,
+) -> Result<(), InstallError> {
     let unit_path = standard_systemd_unit_path();
     let (ownership, active, _) = systemd_artifact_ownership(exe);
     if !ownership.is_owned() {
@@ -491,11 +895,15 @@ pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
         match step {
             SystemdUninstallStep::Stop => {
                 let args = ["stop", "greggd"];
-                run_systemctl(&args).map_err(|e| systemd_manager_error_for(exe, &args, e))?;
+                run_systemctl(&args).map_err(|e| {
+                    systemd_manager_error_for(exe, config_path, explicit, purge, &args, e)
+                })?;
             }
             SystemdUninstallStep::Disable => {
                 let args = ["disable", "greggd"];
-                run_systemctl(&args).map_err(|e| systemd_manager_error_for(exe, &args, e))?;
+                run_systemctl(&args).map_err(|e| {
+                    systemd_manager_error_for(exe, config_path, explicit, purge, &args, e)
+                })?;
             }
             SystemdUninstallStep::RemoveUnit => {
                 match fs::remove_file(&unit_path) {
@@ -507,9 +915,9 @@ pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
                             // Quoted for the same reason as `elevated_command`:
                             // this is a command the operator copies verbatim.
                             message: format!(
-                                "permission denied removing {}: rerun as root: sudo {} uninstall",
+                                "permission denied removing {}: rerun as root: {}",
                                 unit_path.display(),
-                                gregg_update::stage::unix_shell_quote(exe)
+                                systemd_uninstall_hint(exe, config_path, explicit, purge)
                             ),
                         });
                     }
@@ -523,7 +931,9 @@ pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
             }
             SystemdUninstallStep::DaemonReload => {
                 let args = ["daemon-reload"];
-                run_systemctl(&args).map_err(|e| systemd_manager_error_for(exe, &args, e))?;
+                run_systemctl(&args).map_err(|e| {
+                    systemd_manager_error_for(exe, config_path, explicit, purge, &args, e)
+                })?;
             }
         }
     }
@@ -531,17 +941,36 @@ pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
+fn systemd_uninstall_hint(exe: &Path, config_path: &Path, explicit: bool, purge: bool) -> String {
+    gregg_update::elevated_rerun_command(
+        exe,
+        if purge {
+            "uninstall --purge"
+        } else {
+            "uninstall"
+        },
+        config_flag_required(config_path, explicit).then_some(config_path),
+    )
+}
+
 /// `systemd_manager_error` variant whose elevated hint names `uninstall`
 /// instead of `startup install`.
-fn systemd_manager_error_for(exe: &Path, args: &[&str], error: io::Error) -> InstallError {
+fn systemd_manager_error_for(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+    purge: bool,
+    args: &[&str],
+    error: io::Error,
+) -> InstallError {
     if error.kind() == io::ErrorKind::PermissionDenied
         || manager_error_is_permission(&error.to_string())
     {
         InstallError::Permission {
             message: format!(
-                "systemctl {} was denied; rerun as root: sudo {} uninstall",
+                "systemctl {} was denied; rerun as root: {}",
                 args.join(" "),
-                gregg_update::stage::unix_shell_quote(exe)
+                systemd_uninstall_hint(exe, config_path, explicit, purge)
             ),
         }
     } else {
@@ -633,16 +1062,65 @@ mod tests {
         let error = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
         let err = systemd_manager_error_for(
             Path::new("/opt/My Tools/it's greggd"),
+            &crate::config::Config::default_path(),
+            false,
+            false,
             &["stop", "greggd"],
             error,
         );
         match err {
             InstallError::Permission { message } => assert_eq!(
                 message,
-                "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' uninstall"
+                if cfg!(windows) {
+                    r#"systemctl stop greggd was denied; rerun as root: run from an Administrator terminal/PowerShell: "/opt/My Tools/it's greggd" uninstall"#
+                } else {
+                    "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' uninstall"
+                }
             ),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn permission_hints_preserve_selected_config_and_purge() {
+        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let exe = Path::new("/opt/My Tools/it's greggd");
+        let cfg = Path::new("/opt/My Tools/custom config.toml");
+        let err = systemd_manager_error_for(exe, cfg, true, true, &["stop", "greggd"], denied());
+        match err {
+            InstallError::Permission { message } => assert_eq!(
+                message,
+                if cfg!(windows) {
+                    r#"systemctl stop greggd was denied; rerun as root: run from an Administrator terminal/PowerShell: "/opt/My Tools/it's greggd" --config "/opt/My Tools/custom config.toml" uninstall --purge"#
+                } else {
+                    "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' --config '/opt/My Tools/custom config.toml' uninstall --purge"
+                }
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let err = systemd_manager_error(exe, cfg, true, &["daemon-reload"], denied());
+        match err {
+            InstallError::Permission { message } => assert_eq!(
+                message,
+                "systemctl daemon-reload was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' startup install --method systemd --config '/opt/My Tools/custom config.toml'"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn etc_group_parser_matches_only_the_greggd_group_entry() {
+        assert!(etc_group_has_greggd("root:x:0:\ngreggd:x:999:\n"));
+        assert!(!etc_group_has_greggd("root:x:0:\ngreggdx:x:999:\n"));
+        assert!(!etc_group_has_greggd("root:x:0:\n"));
+        assert!(!etc_group_has_greggd(""));
+    }
+
+    #[test]
+    fn systemd_unit_runs_with_the_greggd_group() {
+        let content = systemd_unit_content(&standard_systemd_config());
+        assert!(content.contains("User=greggd"));
+        assert!(content.contains("Group=greggd"));
     }
 
     #[test]
@@ -668,5 +1146,180 @@ mod tests {
     fn malformed_exec_start_is_not_owned() {
         assert!(parse_exec_start_target("ExecStart=\n").is_none());
         assert!(parse_exec_start_target("ExecStart=not a command =").is_none());
+    }
+
+    #[test]
+    fn systemd_quoting_round_trips_special_paths_through_the_unit() {
+        for raw in [
+            "/srv/My Configs/greggd.toml",
+            "/srv/od\"d/greggd.toml",
+            "/srv/it's/greggd.toml",
+            "/srv/back\\slash/greggd.toml",
+            "/srv/100%/greggd.toml",
+            "/srv/$HOME/greggd.toml",
+            "/srv/a;b/greggd.toml",
+            "/srv/line\nbreak/greggd.toml",
+            "/srv/tab\there/greggd.toml",
+            "/srv/ctrl\u{1}char/greggd.toml",
+        ] {
+            let path = PathBuf::from(raw);
+            let content = systemd_unit_content(&path);
+            let (target, config) = parse_exec_start_target(&content)
+                .unwrap_or_else(|| panic!("rendered unit must parse for {raw:?}: {content}"));
+            assert_eq!(target, PathBuf::from("/usr/local/bin/greggd"));
+            assert_eq!(
+                config.as_deref(),
+                Some(path.as_path()),
+                "config round-trips for {raw:?}"
+            );
+        }
+        let quoted = systemd_unit_content(Path::new("/srv/100%/greggd.toml"));
+        assert!(
+            quoted.contains("%%"),
+            "literal percent is doubled: {quoted}"
+        );
+        let quoted = systemd_unit_content(Path::new("/srv/$HOME/greggd.toml"));
+        assert!(quoted.contains("$$"), "literal dollar is doubled: {quoted}");
+        let quoted = systemd_unit_content(Path::new("/srv/ctrl\u{1}char/greggd.toml"));
+        assert!(
+            quoted.contains("\\x01"),
+            "control char uses a C escape: {quoted}"
+        );
+    }
+
+    #[test]
+    fn exec_start_tokenizer_decodes_systemd_quotes_and_c_escapes() {
+        let cases = [
+            (
+                "/usr/local/bin/greggd run --config \"/srv/my config.toml\"",
+                PathBuf::from("/srv/my config.toml"),
+            ),
+            (
+                "'/usr/local/bin/greggd' run --config '/srv/single config.toml'",
+                PathBuf::from("/srv/single config.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/my\\sconfig.toml",
+                PathBuf::from("/srv/my config.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/\\x6dy.toml",
+                PathBuf::from("/srv/my.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/\\155y.toml",
+                PathBuf::from("/srv/my.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/\\u006dy.toml",
+                PathBuf::from("/srv/my.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/\\U0000006dy.toml",
+                PathBuf::from("/srv/my.toml"),
+            ),
+            (
+                r#"/usr/local/bin/greggd run --config "/srv/a\"b.toml""#,
+                PathBuf::from("/srv/a\"b.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config '/srv/a\\b.toml'",
+                PathBuf::from("/srv/a\\b.toml"),
+            ),
+            (
+                "-/usr/local/bin/greggd run --config /etc/gregg/greggd.toml",
+                PathBuf::from("/etc/gregg/greggd.toml"),
+            ),
+        ];
+        for (line, expected_config) in cases {
+            let text = format!("ExecStart={line}\n");
+            let (target, config) =
+                parse_exec_start_target(&text).unwrap_or_else(|| panic!("must parse: {line}"));
+            assert_eq!(target, PathBuf::from("/usr/local/bin/greggd"));
+            assert_eq!(config, Some(expected_config), "config for {line}");
+        }
+    }
+
+    #[test]
+    fn exec_start_tokenizer_rejects_malformed_input() {
+        for text in [
+            "ExecStart=\n",
+            "ExecStart=\"/usr/local/bin/greggd run --config /x\n",
+            "ExecStart='/usr/local/bin/greggd run --config /x\n",
+            "ExecStart=/usr/local/bin/greggd run --config /srv/\\q.toml\n",
+            "ExecStart=/usr/local/bin/greggd run --config /srv/trailing\\\n",
+            "ExecStart=/usr/local/bin/greggd=bad run --config /x\n",
+            "ExecStart=/usr/local/bin/greggd run --config /srv/\\xZZ.toml\n",
+            "ExecStart=/usr/local/bin/greggd run --config /srv/\\u12.toml\n",
+        ] {
+            assert!(
+                parse_exec_start_target(text).is_none(),
+                "must reject malformed input: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_show_output_honors_quotes_escapes_and_spaces() {
+        let parsed = parse_exec_start_target(
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config \"/srv/my config.toml\" ; ignore_errors=no ; status=0 }",
+        )
+        .expect("quoted argv parses");
+        assert_eq!(parsed.0, PathBuf::from("/usr/local/bin/greggd"));
+        assert_eq!(parsed.1, Some(PathBuf::from("/srv/my config.toml")));
+
+        let parsed = parse_exec_start_target(
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /srv/my\\x20config.toml ; }",
+        )
+        .expect("escaped argv parses");
+        assert_eq!(parsed.1, Some(PathBuf::from("/srv/my config.toml")));
+
+        let parsed = parse_exec_start_target(
+            "{ path=\"/srv/my greggd\" ; argv[]=\"/srv/my greggd\" run --config /etc/gregg/greggd.toml ; }",
+        )
+        .expect("quoted show path parses");
+        assert_eq!(parsed.0, PathBuf::from("/srv/my greggd"));
+        assert_eq!(parsed.1, Some(PathBuf::from("/etc/gregg/greggd.toml")));
+
+        let parsed = parse_exec_start_target(
+            "{ path=/srv/my greggd ; argv[]=/srv/my greggd run --config /etc/gregg/greggd.toml ; }",
+        )
+        .expect("unquoted show path with spaces parses");
+        assert_eq!(parsed.0, PathBuf::from("/srv/my greggd"));
+
+        let parsed = parse_exec_start_target(
+            "{ argv[]=/usr/local/bin/greggd run --config /etc/gregg/greggd.toml ; }",
+        )
+        .expect("argv fallback parses");
+        assert_eq!(parsed.0, PathBuf::from("/usr/local/bin/greggd"));
+        assert_eq!(parsed.1, Some(PathBuf::from("/etc/gregg/greggd.toml")));
+
+        let parsed = parse_exec_start_target(
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /srv/100%%/greggd.toml ; }",
+        )
+        .expect("show output parses");
+        assert_eq!(
+            parsed.1,
+            Some(PathBuf::from("/srv/100%%/greggd.toml")),
+            "already-expanded show output must not apply unit specifier decoding"
+        );
+    }
+
+    #[test]
+    fn structured_show_output_rejects_trailing_garbage_and_malformed_fields() {
+        for text in [
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /x ; } trailing",
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /x ; ",
+            "{ path=/usr/local/bin/greggd ; garbage ; }",
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config \"/unterminated ; }",
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /srv/\\q ; }",
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /x ; nested={ ; }",
+            "{ path=/usr/local/bin/greggd ; path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd ; }",
+        ] {
+            assert!(
+                parse_exec_start_target(text).is_none(),
+                "must reject malformed show output: {text}"
+            );
+        }
     }
 }

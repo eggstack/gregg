@@ -497,9 +497,8 @@ impl SchedulerObserver {
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
         if self.limit == 0 {
-            // History disabled: still advance the revision so a client can
-            // observe that a run completed even though nothing is retained.
-            self.history_revision = self.history_revision.saturating_add(1);
+            // History disabled: nothing is retained, so the published history
+            // document cannot change and its revision must not advance.
             return sequence;
         }
         let Some(history) = self.histories.get_mut(index) else {
@@ -628,6 +627,13 @@ pub(crate) fn job_state(
         // be rendered as load-delayed.
         None => SchedulerJobStateV2::WaitingForSlot,
         Some(gate) if gate.observed.is_none() => SchedulerJobStateV2::LoadUnavailable,
+        Some(gate)
+            if gate
+                .observed
+                .is_some_and(|observed| observed.is_finite() && observed <= gate.threshold) =>
+        {
+            SchedulerJobStateV2::WaitingForSlot
+        }
         Some(_) => SchedulerJobStateV2::LoadHigh,
     }
 }
@@ -846,13 +852,14 @@ mod tests {
     }
 
     #[test]
-    fn disabled_history_retains_nothing_but_still_advances_the_revision() {
+    fn disabled_history_retains_nothing_and_does_not_advance_the_revision() {
         let mut observer =
             SchedulerObserver::new(&names(1), 0, 1_700_000_000_000, SchedulerPublisher::empty());
         assert!(!observer.capture_enabled());
         observer.record_terminal(0, success_record(), SchedulerOutcomeV2::Success);
+        observer.record_terminal(0, success_record(), SchedulerOutcomeV2::Failed);
         assert!(observer.histories[0].records.is_empty());
-        assert_eq!(observer.history_revision, 1);
+        assert_eq!(observer.history_revision, 0);
     }
 
     #[test]
@@ -966,6 +973,11 @@ mod tests {
             threshold: 8.0,
             observed: None,
         };
+        let allowing = SchedulerLoadGateV2 {
+            window: "15m".to_owned(),
+            threshold: 8.0,
+            observed: Some(8.0),
+        };
         assert_eq!(job_state(false, false, None), SchedulerJobStateV2::Idle);
         assert_eq!(
             job_state(false, true, None),
@@ -974,6 +986,10 @@ mod tests {
         assert_eq!(
             job_state(false, true, Some(&high)),
             SchedulerJobStateV2::LoadHigh
+        );
+        assert_eq!(
+            job_state(false, true, Some(&allowing)),
+            SchedulerJobStateV2::WaitingForSlot
         );
         assert_eq!(
             job_state(false, true, Some(&missing)),

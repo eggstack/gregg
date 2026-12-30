@@ -74,11 +74,12 @@ after a valid sample.
   swap sample whenever the swap capability is asserted, so there is no
   representation for "could not read swap". A real `SwapTotal: 0` is valid.
 - Load: `/proc/loadavg`
-- Identity: `gethostname()`, `/proc/sys/kernel/osrelease`, `/etc/os-release`
-- Drives: `/proc/self/mountinfo` + `statvfs` on the optional refresh worker
-  (the only unsafe in this module); retain both total-free (`f_bfree`) and
-  caller-available (`f_bavail`) bytes; skip `autofs`, generic `fuse`, and
-  `fuse.*` filesystems
+- Identity: `/proc/sys/kernel/hostname` (fails closed when empty), `/proc/sys/kernel/osrelease`, `/etc/os-release`
+- Drives: `/proc/self/mountinfo` (raw bytes decoded and skipped per record, so
+  one non-UTF-8 line never drops valid drives) + `statvfs` on the optional
+  refresh worker (the only unsafe in this module); retain both total-free
+  (`f_bfree`) and caller-available (`f_bavail`) bytes; skip `autofs`, generic
+  `fuse`, and `fuse.*` filesystems
 
 Capabilities: `cpu_iowait: true`, `load_average: true`, `swap: true`, `memory_commit: false`
 
@@ -160,15 +161,16 @@ MIB_IF_ROW2 data. Inaccessible disks and failed optional API calls are skipped
 or omitted without failing the core sample; disconnected adapters and loopback
 do not contribute aggregate capacity.
 
-Two things about the disk request have to be right together, because either one
-alone leaves `disk_io` empty on every host (and the collector then publishes
-`disk_io: None`, since the rule is "non-empty or absent"): the control code is
-`IOCTL_DISK_PERFORMANCE` = `CTL_CODE(FILE_DEVICE_DISK, 0x20, METHOD_BUFFERED,
-FILE_READ_ACCESS)` = `0x00074080` — the similar-looking `0x00070020` decodes as
-`IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` — and the `\\.\PhysicalDriveN` handle is
-opened with `FILE_READ_ACCESS`, because the I/O manager checks the code's
-required access against the handle's granted access before the driver runs.
-Compose the code from its parts and never transcribe the literal. Tunnel and
+The disk request's control code and handle access have to agree, or it fails
+on every host (and the collector then publishes `disk_io: None`, since the rule
+is "non-empty or absent"): `IOCTL_DISK_PERFORMANCE` =
+`CTL_CODE(FILE_DEVICE_DISK, 0x08, METHOD_BUFFERED, FILE_ANY_ACCESS)` =
+`0x00070020`, and the `\\.\PhysicalDriveN` handle carries `FILE_ANY_ACCESS`
+(zero desired access), matching the code's required-access bits that the I/O
+manager checks against the handle before the driver runs.
+`IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` is function `0x28` (`0x000700A0`), a
+different request. Compose the code from its parts and never transcribe the
+literal. Tunnel and
 pseudo adapters (`IF_TYPE_PPP`, `IF_TYPE_SOFTWARE_LOOPBACK`, `IF_TYPE_TUNNEL`)
 are excluded from the aggregate; Ethernet and Wi-Fi stay in.
 
@@ -192,14 +194,18 @@ remains Linux/macOS/Windows).
 
 First post-extraction backend (Plan 136): FreeBSD sysctl-based collection
 through the same `SystemCollector`-compatible native surface, shared
-`rate.rs` baselines, and the `DriveRefreshCache` slow probe. Qualified on
-FreeBSD CI (`cargo test -p gregg-host`). NetBSD/OpenBSD remain explicit later
-ports.
+`rate.rs` baselines, and the `DriveRefreshCache` slow probe. Disk I/O reads the
+payload generation at native `long` width and the 64-bit byte counters at the
+ABI-aligned offset after `device_name`/`unit_number` with bounds checks; the
+layout is verified on 64-bit FreeBSD and native CI remains authority for other
+ABIs. Qualified on FreeBSD CI (`cargo test -p gregg-host`). NetBSD/OpenBSD
+remain explicit later ports.
 
 ## Key constraints
 
 - No external command execution for metrics collection
 - Use kernel interfaces (`/proc`), Mach APIs, or Windows native APIs
+- Drive names are exact strings everywhere (never trimmed): host deduplication, protocol duplicate/association checks, and renderer disk-I/O association all compare exact names
 - Current CPU frequency is optional OS-reported frequency, never a base/max
   claim; macOS remains absent when no supported unprivileged source exists
 - Disk capacity is distinct from disk I/O; `R/s`/`W/s` and `Rx/s`/`Tx/s` are

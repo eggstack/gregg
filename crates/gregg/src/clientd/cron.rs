@@ -2,6 +2,7 @@
 //! separate cadence/limits, and scheduler capability never changes reachability.
 //! The cron-plane invariants are documented in `architecture/gregg-client.md`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::stream::FuturesUnordered;
@@ -16,6 +17,11 @@ use tokio_util::sync::CancellationToken;
 use crate::cron::{CronCache, CronFetchError, CronSystemState};
 use crate::endpoint::{Endpoint, EndpointError};
 use crate::state::now_unix_ms;
+
+/// Whole-millisecond representation of a request deadline for the shared handle.
+fn timeout_millis(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
+}
 
 /// Map a transport failure onto a scheduler error.
 ///
@@ -134,16 +140,17 @@ impl CronClient {
 
     /// Read `/v2/scheduler` for one endpoint.
     pub async fn summary(&self, endpoint: &Endpoint) -> SummaryOutcome {
-        let url = match scheduler_url(&endpoint.host, endpoint.port) {
-            Ok(url) => url,
-            Err(error) => {
-                return SummaryOutcome::Failed(CronFetchError::Transport(format!(
-                    "could not build a scheduler URL: {error}"
-                )))
-            }
-        };
+        let target =
+            match crate::poller::request_target(&endpoint.host, endpoint.port, "/v2/scheduler") {
+                Ok(target) => target,
+                Err(error) => {
+                    return SummaryOutcome::Failed(CronFetchError::Transport(format!(
+                        "could not build a scheduler URL: {error}"
+                    )))
+                }
+            };
         let cap = gregg_protocol::MAX_SCHEDULER_SUMMARY_BODY_BYTES;
-        match self.get_json(&url, cap).await {
+        match self.get_json(&target, cap).await {
             Ok(Some(body)) => match serde_json::from_slice::<SchedulerSummaryV2>(&body) {
                 Ok(summary) => {
                     if summary.validate().is_err() {
@@ -174,11 +181,13 @@ impl CronClient {
         &self,
         endpoint: &Endpoint,
     ) -> Result<Option<SchedulerHistoryV2>, CronFetchError> {
-        let url = scheduler_history_url(&endpoint.host, endpoint.port).map_err(|error| {
-            CronFetchError::Transport(format!("could not build a scheduler URL: {error}"))
-        })?;
+        let target =
+            crate::poller::request_target(&endpoint.host, endpoint.port, "/v2/scheduler/history")
+                .map_err(|error| {
+                CronFetchError::Transport(format!("could not build a scheduler URL: {error}"))
+            })?;
         let cap = gregg_protocol::MAX_SCHEDULER_HISTORY_BODY_BYTES;
-        let Some(body) = self.get_json(&url, cap).await? else {
+        let Some(body) = self.get_json(&target, cap).await? else {
             return Ok(None);
         };
         let history: SchedulerHistoryV2 = serde_json::from_slice(&body)
@@ -192,12 +201,17 @@ impl CronClient {
     }
 
     /// GET one JSON body, or `None` for a 404.
-    async fn get_json(&self, url: &str, cap: usize) -> Result<Option<Vec<u8>>, CronFetchError> {
+    async fn get_json(
+        &self,
+        target: &crate::poller::RequestTarget,
+        cap: usize,
+    ) -> Result<Option<Vec<u8>>, CronFetchError> {
         let builder = self
             .client
-            .get(url)
-            .map_err(|error| CronFetchError::Transport(error.to_string()))?
-            .max_decoded_body_size(cap);
+            .get(target.url.as_ref())
+            .map_err(|error| CronFetchError::Transport(error.to_string()))?;
+        let builder =
+            crate::poller::apply_resolved_addresses(builder.max_decoded_body_size(cap), target);
         let mut response = builder
             .send_detailed()
             .await
@@ -477,15 +491,36 @@ enum HistoryAttempt {
 pub struct CronWorker {
     client: CronClient,
     gate: HistoryGate,
+    timeout_ms: Arc<AtomicU64>,
+    applied_timeout_ms: u64,
 }
 
 impl CronWorker {
     /// Create a worker with the given request deadline.
     #[must_use]
     pub fn new(timeout: Duration) -> Self {
+        let ms = timeout_millis(timeout);
+        Self::with_timeout_handle(ms, Arc::new(AtomicU64::new(ms)))
+    }
+
+    /// Create a worker whose request deadline follows a shared millisecond
+    /// handle, so a config reload can update it without restarting the worker.
+    #[must_use]
+    pub fn with_timeout_handle(timeout_ms: u64, handle: Arc<AtomicU64>) -> Self {
         Self {
-            client: CronClient::new(timeout),
+            client: CronClient::new(Duration::from_millis(timeout_ms)),
             gate: HistoryGate::default(),
+            timeout_ms: handle,
+            applied_timeout_ms: timeout_ms,
+        }
+    }
+
+    /// Rebuild the HTTP client when the shared timeout handle changed.
+    fn sync_timeout(&mut self) {
+        let current = self.timeout_ms.load(Ordering::SeqCst);
+        if current != self.applied_timeout_ms {
+            self.applied_timeout_ms = current;
+            self.client = CronClient::new(Duration::from_millis(current));
         }
     }
 
@@ -521,6 +556,7 @@ impl CronWorker {
         );
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            self.sync_timeout();
             let current = lock_endpoints(&endpoints);
             let live: Vec<String> = current
                 .iter()
@@ -573,7 +609,7 @@ impl CronWorker {
         reload: &Notify,
         cancel: &CancellationToken,
     ) -> RoundOutcome {
-        let Self { client, gate } = self;
+        let Self { client, gate, .. } = self;
         // One snapshot per round rather than one per endpoint. It is read-only
         // inside the concurrent phase and never shared between endpoints — each
         // entry belongs to exactly one configured system — so a snapshot taken
@@ -616,6 +652,7 @@ impl CronWorker {
 
     /// One bounded observation for one endpoint.
     pub async fn observe(&mut self, endpoint: &Endpoint) -> CronObservation {
+        self.sync_timeout();
         let finished = fetch(&self.client, endpoint.clone(), &self.gate).await;
         let (observation, commit) = settle(finished);
         // The caller receives the observation directly, so delivery is part of
@@ -2596,5 +2633,50 @@ mod tests {
     async fn the_cron_budgets_are_unchanged() {
         assert_eq!(CRON_CHANNEL_CAPACITY, 64);
         assert_eq!(CRON_MAX_IN_FLIGHT, 4);
+    }
+
+    #[tokio::test]
+    async fn observe_syncs_the_shared_timeout_handle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept");
+            std::future::pending::<()>().await;
+        });
+        let handle = Arc::new(AtomicU64::new(10_000));
+        let mut worker = CronWorker::with_timeout_handle(10_000, Arc::clone(&handle));
+        handle.store(100, Ordering::SeqCst);
+
+        tokio::time::timeout(Duration::from_secs(2), worker.observe(&endpoint(port)))
+            .await
+            .expect("observe must rebuild the client with the 100ms deadline");
+        assert_eq!(worker.applied_timeout_ms, 100);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_syncs_the_shared_timeout_handle_before_the_first_round() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept");
+            std::future::pending::<()>().await;
+        });
+        let handle = Arc::new(AtomicU64::new(10_000));
+        let worker = CronWorker::with_timeout_handle(10_000, Arc::clone(&handle));
+        handle.store(100, Ordering::SeqCst);
+        let endpoints = Arc::new(std::sync::Mutex::new(vec![endpoint(port)]));
+        let reload = Arc::new(Notify::new());
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(worker.run(endpoints, reload, tx, cancel.clone()));
+
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("run must apply the shared timeout before the first round")
+            .expect("the failed summary read is still delivered");
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        server.abort();
     }
 }

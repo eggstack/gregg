@@ -32,8 +32,8 @@ the wire protocol (`gregg-protocol` is deliberately not involved).
 | `target` | `src/target.rs` | `SUPPORTED_TARGETS`, host mapping, asset naming, GitHub URLs; drift test against `scripts/release-targets.txt` |
 | `exec` | `src/exec.rs` | `curl`/Cargo discovery, bounded child execution with kill/reap, crates.io `max_stable_version` lookup, downloads (404-only fallback signal) |
 | `verify` | `src/verify.rs` | SHA-256 checksum + staged candidate `version` identity verification (`"<program> X.Y.Z"`) |
-| `stage` | `src/stage.rs` | Owner-private `TempDir` staging, current-exe resolution, permission probe (`check_write_permission_for` names the caller operation), `self-replace` replacement |
-| `uninstall` | `src/uninstall.rs` | Generic executable-uninstall primitives: exact current-exe resolution, shared path equivalence, writable-parent preflight with `uninstall` elevation hints, `self-replace` self-deletion, Cargo-ownership detection via `cargo install --list` confirmation (never pathname guessing), Cargo handoff/delegation |
+| `stage` | `src/stage.rs` | Owner-private `TempDir` staging, current-exe resolution, permission probe (`check_write_permission_for` names the caller operation), shared `elevated_rerun_command`/`windows_shell_quote` hint helpers (quote exe and selected `--config`, preserve operation flags such as `--purge`), `self-replace` replacement |
+| `uninstall` | `src/uninstall.rs` | Generic executable-uninstall primitives: exact current-exe resolution, shared path equivalence, writable-parent preflight with config-aware `uninstall` elevation hints, `self-replace` self-deletion, Cargo-ownership detection via `cargo install --list` confirmation (never pathname guessing), Cargo handoff/delegation |
 
 ## Contract
 
@@ -47,7 +47,8 @@ Both binaries share the same binary-first policy (see also
 2. Host mapping resolves to one of five prebuilt targets
    (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
    `x86_64-apple-darwin`, `aarch64-apple-darwin`,
-   `x86_64-pc-windows-msvc`); `armv7l`/unknown go straight to Cargo fallback.
+   `x86_64-pc-windows-msvc`); source-only hosts (Linux ARMv7, Windows ARM64)
+   and unknown hosts go straight to Cargo fallback.
 3. Exact URLs `.../releases/download/vX.Y.Z/<program>-<target>[.exe]` +
    `.sha256`; only an exact asset-URL HTTP 404 falls back to
    `cargo install --locked --version "=X.Y.Z"` staged under a private root.
@@ -61,14 +62,16 @@ Both binaries share the same binary-first policy (see also
    Windows running-image semantics — preserving symlink targets, never
   overwriting the symlink file itself). Unix uses same-filesystem atomic rename via `self-replace`; Windows uses
   the same helper for running-image semantics. Never elevate internally;
-  permission failures return `PermissionDenied` with a platform-correct rerun
-  hint: `sudo '<exe>' update` on Unix, or the exact executable/operation from
-  an Administrator terminal/PowerShell on Windows (`greggd` maps it to exit
-  `4`; `gregg` surfaces it as operation failure exit `3` with the hint in the
-  message — exit mapping is caller-owned). The Unix hint quotes the path
-  POSIX-style (single quotes, embedded `'` as `'\''`), so an install path
-  containing a space does not paste into a command that runs the wrong binary —
-  the same reason the Windows branch quotes its argument.
+  permission failures return `PermissionDenied` with a platform-correct
+  `elevated_rerun_command` hint that quotes the executable and any selected
+  `--config` and preserves operation flags such as `--purge`: Unix emits
+  `sudo ... <operation>`, Windows emits Administrator terminal/PowerShell
+  guidance (never `sudo`). `greggd` maps it to exit `4`; `gregg` surfaces it as
+  operation failure exit `3` with the hint in the message — exit mapping is
+  caller-owned. The Unix hint quotes POSIX-style (single quotes, embedded `'`
+  as `'\''`); the Windows helper follows `CommandLineToArgvW` quoting,
+  including escaped quotes and doubled trailing backslashes, so a path
+  containing a space or quote re-parses as one argument.
 
   Paths reach external commands as `OsStr`/`Path` arguments and are **never**
   lossily converted. `TempDir` is built from `env::temp_dir()`, so a `TMPDIR`
@@ -80,18 +83,28 @@ Both binaries share the same binary-first policy (see also
 
 ## Caller split
 
-- `crates/gregg/src/update.rs` — thin CLI adapter: binds the client identity
-  and delegates the full flow to `run_simple_update`, preserving variant
-  structure with program-prefixed `Display`
+- `crates/gregg/src/update.rs` — thin CLI adapter and client-daemon lifecycle
+  coordinator: binds the client identity, resolves the plan with
+  `resolve_plan`, preflights the executable with `preflight_exe_writable`,
+  stages and verifies the candidate with `prepare_candidate`, then under the
+  launch lock probes the identified config's client daemon (status errors
+  propagate; a daemon stopped during preparation stays stopped), replaces the
+  executable through `replace_current_exe`, and relaunches only a daemon that
+  was running. It
+  preserves variant structure with program-prefixed `Display`
   (`AlreadyCurrent` / `UpdatedBinary` / `UpdatedFromCargo`; the shared crate
-  has no `UpdatedButRestartFailed` — `greggd` adds it).
+  has no `UpdatedButRestartFailed` — `greggd` adds it) and does not call
+  `run_simple_update`, because executable replacement must happen inside the
+  stop-replace-relaunch transaction.
 - `crates/greggd/src/update.rs` — lifecycle coordinator: binds the daemon
   identity, permission-probes before download, prepares via
   `prepare_candidate`, observes exact-executable `UpdateLifecycle` only after
   full preparation (Unix manager ownership + selected health; Windows SCM
-  `query_registration()` revalidated immediately before quiescence, owned
-  running/start-pending only may stop, owned stop-pending waits stopped
-  without restart, foreign/unknown/not-installed do zero SCM mutation),
+  `query_registration()` revalidated immediately before quiescence and
+  re-queried after any stop, owned running/start-pending only may stop, owned
+  stop-pending waits stopped without restart, an owned service that stopped
+  during preparation is not resurrected, owned-to-foreign/unknown fails before
+  replacement, foreign/unknown/not-installed do zero SCM mutation),
   replaces, then restarts only `ManagedRunning`/`DirectRunning` through
   exact-executable-aware `restart_daemon()`. Stopped/foreign stay
   stopped/preserved without fabricated restart claims. Successful replacement with

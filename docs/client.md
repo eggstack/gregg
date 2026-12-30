@@ -20,12 +20,16 @@ gregg
 ```
 
 `gregg add` requires an explicit port. It accepts `host:port`, `[ipv6]:port`,
-`nickname@host:port`, or `http://host:port/`. HTTPS, host-only input, and a
-nickname supplied both inline and with `--name` are rejected. The optional
-`default_port` configuration setting is retained for compatibility but is not
-used by `gregg add`.
+`nickname@host:port`, or `http://host:port/`, including zoned IPv6 HTTP URLs
+(for example `http://[fe80::1%25eth0]:11310/`). A portless bracketed IPv6 URL
+reports the missing explicit port. HTTPS, host-only input, and a nickname
+supplied both inline and with `--name` are rejected. The optional `default_port`
+configuration setting is retained for compatibility but is not used by
+`gregg add`.
 
-Bracketed endpoint syntax is reserved for IPv6 literals. IPv6 link-local zone
+Bracketed endpoint syntax is reserved for IPv6 literals. A host containing `:`
+that is not a valid IPv6 literal is rejected (`web:01`) by `gregg add`,
+`gregg eggpool add`, and configuration validation. IPv6 link-local zone
 identifiers are supported. `gregg remove` accepts a host without a port,
 including bare or bracketed IPv6 literals, and removes the matching configured
 host.
@@ -59,10 +63,12 @@ is resolved against the current directory before the daemon identity and
 startup paths are computed.
 
 In the Systems pane, `Ctrl-R` is the config reload boundary. The client daemon
-re-reads the file and polls immediately. If the file is missing or invalid, it
-keeps the last valid configuration and displays a diagnostic. In the EggPool
-pane, `Ctrl-R` refreshes that pane. Commands that change the host list or
-polling interval notify a running client daemon best-effort.
+re-reads the file and polls immediately, and on success hot-applies changed
+`refresh_seconds`, `request_timeout_ms`, `max_concurrent_requests`, EggPool and
+cron timeouts, and cron cache/display depths. If the file is missing or
+invalid, it keeps the last valid configuration and displays a diagnostic. In
+the EggPool pane, `Ctrl-R` refreshes that pane. Commands that change the host
+list or polling interval notify a running client daemon best-effort.
 
 ## Client daemon
 
@@ -105,25 +111,36 @@ Startup folder. A root or Administrator install does not register startup for
 another user. Startup registration is optional because running `gregg` starts
 the daemon on demand. `gregg daemon startup install` exits nonzero and prints
 the manual instructions when registration fails, and `gregg daemon startup
-instructions` prints the complete unit or plist body to save. On Linux the
-systemd user unit lives under `$XDG_CONFIG_HOME/systemd/user/` (default
+instructions` prints the complete unit or plist body to save with executable,
+config, and artifact paths quoted in its manual commands. `gregg daemon
+startup status` and `remove` inspect every startup method available on this OS
+(including both user systemd and managed cron on Linux), report each entry, and
+continue removing the rest if one method fails. On Linux the systemd user unit
+lives under `$XDG_CONFIG_HOME/systemd/user/` (default
 `~/.config/systemd/user/`). Installing a second config merges its managed cron
 block beside the first config's known Gregg block and any unrelated jobs.
+Managed blocks use strict two-line parsing matched by executable/config path
+equivalence; a marker owns only its announced managed command, an orphaned or
+edited marker never removes or suppresses an unrelated job, and installing
+over an existing exact owned command does not duplicate it.
 
 `gregg update` updates the exact executable you invoked. It prepares and
 verifies the replacement before stopping a running client daemon, then stops
 the identified daemon, replaces the binary, and relaunches that exact new
 executable while holding the launch lock across the whole stop-replace-relaunch
-window. If relaunch fails, it reports that the binary was updated and gives a
-retry command.
+window. Once the candidate is ready it re-checks the config's daemon under the
+lock: a status-probe failure is reported rather than treated as "not running",
+a daemon started during preparation is stopped and relaunched, and a daemon
+stopped during preparation is left stopped. If relaunch fails, it reports that
+the binary was updated and gives a retry command.
 
-`gregg uninstall --dry-run` previews the executable, daemon, and startup entry
-that would be removed. Uninstall preserves configuration by default. Add
+`gregg uninstall --dry-run` previews the executable, daemon, and every startup
+entry that would be removed. Uninstall preserves configuration by default. Add
 `--purge` to remove the client configuration as well. It removes only the
 invoked client executable and does not remove a sibling `greggd` binary.
 Before stopping the daemon or removing startup entries it probes the
 executable directory, the configuration directory when `--purge` would remove
-the config, and the owned startup entry's directory; a permission failure
+the config, and each owned startup entry's directory; a permission failure
 leaves the running installation untouched.
 
 ## EggPool
@@ -159,6 +176,8 @@ memory-only history cache, which is lost when that daemon restarts.
 
 A daemon that does not support the scheduler routes is shown as unsupported,
 not offline. Scheduler read failures keep the last data and mark it stale.
+Load-gate rows state the actual comparison (`>` or `<=`) between the observed
+load and the threshold, and a missing reading is shown as unavailable.
 Schedules use the remote host's local time. Run timestamps are UTC because the
 remote timezone is not reported. Remote command output is escaped before it is
 displayed. Anyone who can reach a daemon listener can read its scheduler

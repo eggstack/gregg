@@ -422,7 +422,7 @@ fn native_disk_write_traffic_advances_write_counters() {
     use super::source::{FreeBsdSource, NativeFreeBsdSource};
     let source = NativeFreeBsdSource;
     let before = source.disk_io().expect("devstat readable");
-    assert!(!before.is_empty());
+    assert!(!before.records.is_empty());
     let path = std::env::temp_dir().join("gregg-host-direction-probe");
     let payload = vec![0xA5u8; 4_194_304];
     std::fs::write(&path, &payload).expect("probe write");
@@ -432,8 +432,12 @@ fn native_disk_write_traffic_advances_write_counters() {
     let after = source.disk_io().expect("devstat readable");
     let _ = std::fs::remove_file(&path);
     let mut advanced = false;
-    for current in &after {
-        if let Some(previous) = before.iter().find(|dev| dev.id == current.id) {
+    assert_eq!(
+        before.generation, after.generation,
+        "device table changed during native test"
+    );
+    for current in &after.records {
+        if let Some(previous) = before.records.iter().find(|dev| dev.id == current.id) {
             assert!(
                 current.read_bytes >= previous.read_bytes
                     && current.write_bytes >= previous.write_bytes,

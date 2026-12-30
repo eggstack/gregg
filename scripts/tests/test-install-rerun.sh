@@ -1219,6 +1219,91 @@ else
   fail "v-prefixed stable --version (status=$STATUS, out=$OUT)"
 fi
 
+# --- 11. Plan 190 Linux installer architecture preflight --------------------------
+#
+# packaging/install-linux.sh must decode GNU `file` spellings (`x86-64`, `ARM`),
+# tolerate unknown `file` output, and fail on a real mismatch — all without
+# aborting under `set -euo pipefail`. The script's test seam runs the real
+# architecture preflight with a fake `file`; no root or installation needed.
+
+ARCHBIN="${SANDBOX}/archbin"
+mkdir -p "$ARCHBIN"
+cat > "${ARCHBIN}/file" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${FAKE_FILE_OUT:-}"
+EOF
+chmod +x "${ARCHBIN}/file"
+ARCH_BINARY="${SANDBOX}/arch-binary"
+: > "$ARCH_BINARY"
+
+run_linux_arch_check() {
+  # run_linux_arch_check <host_arch> <file_output> — run only the preflight.
+  local host_arch="$1"
+  local file_out="$2"
+  set +e
+  ARCH_OUT="$(PATH="${ARCHBIN}:${PATH}" FAKE_FILE_OUT="$file_out" \
+    GREGG_INSTALL_LINUX_TEST_ARCH=1 GREGG_TEST_HOST_ARCH="$host_arch" \
+    bash "${REPO_ROOT}/packaging/install-linux.sh" "$ARCH_BINARY" 2>&1)"
+  ARCH_STATUS=$?
+  set -e
+}
+
+run_linux_arch_check x86_64 "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked"
+if [[ $ARCH_STATUS -eq 0 && "$ARCH_OUT" == *"architecture check passed"* ]]; then
+  ok "GNU x86-64 spelling passes the host architecture preflight"
+else
+  fail "GNU x86-64 spelling (status=$ARCH_STATUS, out=$ARCH_OUT)"
+fi
+
+run_linux_arch_check x86_64 "ELF 64-bit LSB executable, x86_64, version 1 (GNU/Linux)"
+if [[ $ARCH_STATUS -eq 0 ]]; then
+  ok "underscore x86_64 spelling passes the host architecture preflight"
+else
+  fail "underscore x86_64 spelling (status=$ARCH_STATUS, out=$ARCH_OUT)"
+fi
+
+run_linux_arch_check aarch64 "ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV)"
+if [[ $ARCH_STATUS -eq 0 ]]; then
+  ok "ARM aarch64 output does not misclassify as 32-bit ARM"
+else
+  fail "ARM aarch64 classification (status=$ARCH_STATUS, out=$ARCH_OUT)"
+fi
+
+run_linux_arch_check armv7l "ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV)"
+if [[ $ARCH_STATUS -eq 0 ]]; then
+  ok "32-bit ARM output matches an armv7l host"
+else
+  fail "armv7l classification (status=$ARCH_STATUS, out=$ARCH_OUT)"
+fi
+
+run_linux_arch_check x86_64 "ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV)"
+if [[ $ARCH_STATUS -ne 0 && "$ARCH_OUT" == *"does not match host (x86_64)"* ]]; then
+  ok "aarch64 binary on an x86_64 host fails the architecture preflight"
+else
+  fail "architecture mismatch (status=$ARCH_STATUS, out=$ARCH_OUT)"
+fi
+
+run_linux_arch_check x86_64 "ASCII text"
+if [[ $ARCH_STATUS -eq 0 && "$ARCH_OUT" == *"could not determine binary architecture"* ]]; then
+  ok "unknown file output warns instead of aborting under set -e"
+else
+  fail "unknown file output (status=$ARCH_STATUS, out=$ARCH_OUT)"
+fi
+
+NOFILEBIN="${SANDBOX}/nofilebin"
+mkdir -p "$NOFILEBIN"
+ln -s "$(command -v dirname)" "${NOFILEBIN}/dirname"
+set +e
+ARCH_OUT="$(PATH="$NOFILEBIN" GREGG_INSTALL_LINUX_TEST_ARCH=1 GREGG_TEST_HOST_ARCH=x86_64 \
+  /bin/bash "${REPO_ROOT}/packaging/install-linux.sh" "$ARCH_BINARY" 2>&1)"
+ARCH_STATUS=$?
+set -e
+if [[ $ARCH_STATUS -eq 0 && "$ARCH_OUT" == *"'file' command not found"* ]]; then
+  ok "missing file command warns and skips the architecture check"
+else
+  fail "missing file command (status=$ARCH_STATUS, out=$ARCH_OUT)"
+fi
+
 # --- summary -----------------------------------------------------------------------
 
 echo ""

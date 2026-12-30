@@ -37,21 +37,28 @@ pub fn render(f: &mut Frame, state: &AppState) {
 
     let display_order = state.display_order();
 
+    // Derive the entry that will actually be drawn at the top exactly as the
+    // viewport layout does: the first viewport entry is the one named by
+    // `viewport_top_id` (defaulting to the head of display order). Using
+    // `display_order.first()` rendered a blank screen when the top entry was
+    // taller than the head entry and the terminal was just big enough for the
+    // head.
+    let top_pos = state
+        .viewport_top_id
+        .as_ref()
+        .and_then(|top| {
+            display_order
+                .iter()
+                .position(|&index| state.systems.get(index).is_some_and(|s| s.id == *top))
+        })
+        .unwrap_or(0);
+    let top_system = display_order
+        .get(top_pos)
+        .and_then(|&index| state.systems.get(index));
     let minimum_height = match state.system_view_mode {
-        SystemViewMode::Normal => {
-            let first_is_online = display_order
-                .first()
-                .and_then(|&index| state.systems.get(index))
-                .is_some_and(|system| system.reachability == Reachability::Online);
-            if first_is_online {
-                display_order
-                    .first()
-                    .and_then(|&index| state.systems.get(index))
-                    .map_or(1, crate::state::normal_base_height_for)
-            } else {
-                1
-            }
-        }
+        SystemViewMode::Normal => top_system
+            .filter(|system| system.reachability == Reachability::Online)
+            .map_or(1, crate::state::normal_base_height_for),
         SystemViewMode::Condensed => 3,
     };
     if area.width < 24 || area.height < minimum_height || area.height == 0 {
@@ -1552,6 +1559,38 @@ mod tests {
     }
 
     #[test]
+    fn too_small_height_uses_the_top_entry_not_the_first_in_display_order() {
+        let config = test_config(&["legacy", "network"]);
+        let mut state = AppState::synthetic(&config);
+        apply_online(&mut state, 0, linux_snap());
+        apply_online_v2(
+            &mut state,
+            1,
+            LinuxSnapshotV2Builder::default()
+                .network(Some(gregg_protocol::v2::NetworkPayload {
+                    aggregate_rx_bytes_per_sec: 0,
+                    aggregate_tx_bytes_per_sec: 0,
+                    aggregate_rx_capacity_bps: None,
+                    aggregate_tx_capacity_bps: None,
+                    interfaces: vec![],
+                }))
+                .build_payload(),
+            2,
+        );
+        // The taller (network-bearing) entry is the viewport top. The head of
+        // display order would fit in five rows, but this entry needs six, so
+        // the viewport would otherwise be empty instead of saying too small.
+        state.selected_id = Some("id-1".to_string());
+        state.viewport_top_id = Some("id-1".to_string());
+
+        let output = render_state(&state, 80, 5);
+        assert!(
+            output.contains("terminal too small"),
+            "the top entry needs six rows:\n{output}"
+        );
+    }
+
+    #[test]
     fn selection_changes_reversed_style() {
         let config = test_config(&["a", "b"]);
         let mut state = AppState::synthetic(&config);
@@ -1699,6 +1738,75 @@ mod tests {
         );
         state.apply_action(crate::action::Action::MoveUp);
         assert!(!state.selection_highlight_active);
+    }
+
+    #[test]
+    fn pane_repair_is_render_visible_when_eggpool_is_removed_or_added_to_an_empty_fleet() {
+        let entry = crate::config::EggpoolEntry {
+            id: "ep".into(),
+            host: "pool.local".into(),
+            port: 11300,
+            scheme: crate::config::EggpoolScheme::Http,
+            name: None,
+            api_key_env: None,
+        };
+        let mut config = test_config(&["a"]);
+        config.eggpool = Some(entry.clone());
+        let with_pool = crate::state::FleetState::from_config(&config).to_dto(
+            Instant::now(),
+            1_700_000_000_000,
+            1,
+        );
+        let mut state = AppState::from_snapshot(&with_pool);
+        state.apply_action(crate::action::Action::NextPane);
+        assert_eq!(state.active_pane, crate::state::Pane::Eggpool);
+        let pool_frame = render_state(&state, 80, 12);
+        assert!(
+            pool_frame.contains("EggPool —"),
+            "the EggPool pane must be drawn: {pool_frame}"
+        );
+
+        let without_pool_config = test_config(&["a"]);
+        let without_pool = crate::state::FleetState::from_config(&without_pool_config).to_dto(
+            Instant::now(),
+            1_700_000_001_000,
+            2,
+        );
+        assert!(state.adopt_snapshot(&without_pool));
+        assert_eq!(state.active_pane, crate::state::Pane::Systems);
+        let systems_frame = render_state(&state, 80, 12);
+        assert!(
+            !systems_frame.contains("EggPool —"),
+            "the removed EggPool must not keep drawing: {systems_frame}"
+        );
+        assert!(
+            systems_frame.contains('a'),
+            "the Systems pane must draw the fleet: {systems_frame}"
+        );
+
+        let empty = crate::state::FleetState::from_config(&Config::default()).to_dto(
+            Instant::now(),
+            1_700_000_002_000,
+            1,
+        );
+        let mut empty_state = AppState::from_snapshot(&empty);
+        assert_eq!(empty_state.active_pane, crate::state::Pane::Systems);
+        let pool_only = Config {
+            eggpool: Some(entry),
+            ..Config::default()
+        };
+        let pool_only_document = crate::state::FleetState::from_config(&pool_only).to_dto(
+            Instant::now(),
+            1_700_000_003_000,
+            2,
+        );
+        assert!(empty_state.adopt_snapshot(&pool_only_document));
+        assert_eq!(empty_state.active_pane, crate::state::Pane::Eggpool);
+        let empty_pool_frame = render_state(&empty_state, 80, 12);
+        assert!(
+            empty_pool_frame.contains("EggPool —"),
+            "EggPool must render with an empty fleet: {empty_pool_frame}"
+        );
     }
 
     #[test]

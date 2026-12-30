@@ -729,8 +729,8 @@ fn fsid_pair(fsid: &libc::fsid_t) -> (i32, i32) {
 
 // --- Disk I/O via the devstat sysctl -----------------------------------------------
 // `devstat_checkversion(NULL)` gates ABI drift; `kern.devstat.all` supplies the generation and device records without a version-sensitive `devinfo` walk.
-// Entry stride/name offset vary by release, so records are located dynamically; the name/unit/byte-counter adjacency and transaction indices are stable.
-// Accept only entries matching `kern.disks` name and unit. Unmatched data is absent, `pass*` duplicates are excluded, and generation changes or counter decreases re-baseline.
+// The leading generation header is one native `long`; entry stride/name offset vary by release, so records are located dynamically and the 64-bit byte counters are read at the ABI-aligned offset after name/unit with bounds checks. The name/unit/byte-counter adjacency is verified on 64-bit FreeBSD; native FreeBSD CI remains authority for other ABIs.
+// Transaction indices are stable. Accept only entries matching `kern.disks` name and unit. Unmatched data is absent, `pass*` duplicates are excluded, and generation changes or counter decreases re-baseline.
 
 #[cfg(target_os = "freebsd")]
 #[link(name = "devstat")]
@@ -746,6 +746,12 @@ const DEVSTAT_READ_INDEX: usize = 1;
 /// Transaction indices from `devstat_trans_flags` (stable ABI).
 #[cfg(target_os = "freebsd")]
 const DEVSTAT_WRITE_INDEX: usize = 2;
+/// NUL-padded device-name field length (`DEVSTAT_NAME_LEN`; stable ABI).
+#[cfg(any(target_os = "freebsd", test))]
+const DEVSTAT_NAME_LEN: usize = 16;
+/// Native `int unit_number` field width.
+#[cfg(any(target_os = "freebsd", test))]
+const DEVSTAT_UNIT_LEN: usize = std::mem::size_of::<i32>();
 
 #[cfg(target_os = "freebsd")]
 fn disk_io() -> Result<RawDiskIoSnapshot, CollectError> {
@@ -821,11 +827,49 @@ fn kernel_disk_list() -> Result<Vec<(String, i32)>, CollectError> {
     Ok(disks)
 }
 
+/// Decode the leading `long generation` from a raw `kern.devstat.all` payload.
+///
+/// The header width tracks the native `long` ABI instead of assuming eight
+/// bytes; the returned slice starts at the first `struct devstat` byte.
+#[cfg(any(target_os = "freebsd", test))]
+fn split_devstat_generation(payload: &[u8]) -> Option<(u64, &[u8])> {
+    let header_len = std::mem::size_of::<libc::c_long>();
+    let header = payload.get(..header_len)?;
+    let bytes: [u8; std::mem::size_of::<libc::c_long>()] = header.try_into().ok()?;
+    let raw_generation = libc::c_long::from_ne_bytes(bytes);
+    let generation = u64::from_ne_bytes(i64::from(raw_generation).to_ne_bytes());
+    Some((generation, &payload[header_len..]))
+}
+
+/// ABI-aligned offset of the first 64-bit transaction counter after the
+/// fixed `device_name` and `unit_number` fields.
+#[cfg(any(target_os = "freebsd", test))]
+fn devstat_counter_offset(name_offset: usize) -> Option<usize> {
+    let after_unit = name_offset
+        .checked_add(DEVSTAT_NAME_LEN)?
+        .checked_add(DEVSTAT_UNIT_LEN)?;
+    let align = std::mem::align_of::<u64>();
+    after_unit
+        .checked_add(align - 1)
+        .map(|value| value & !(align - 1))
+}
+
+/// Read one 64-bit transaction counter at `index` from the aligned byte block.
+#[cfg(any(target_os = "freebsd", test))]
+fn read_devstat_counter(payload: &[u8], bytes_off: usize, index: usize) -> Option<u64> {
+    let relative = index.checked_mul(std::mem::size_of::<u64>())?;
+    let start = bytes_off.checked_add(relative)?;
+    let end = start.checked_add(std::mem::size_of::<u64>())?;
+    let bytes: [u8; std::mem::size_of::<u64>()] = payload.get(start..end)?.try_into().ok()?;
+    Some(u64::from_ne_bytes(bytes))
+}
+
 /// Read the raw `kern.devstat.all` payload and its leading generation head.
 #[cfg(target_os = "freebsd")]
 fn read_devstat_payload() -> Result<(u64, Vec<u8>), CollectError> {
     use std::ffi::CString;
     let name = CString::new("kern.devstat.all").expect("static name");
+    let header_len = std::mem::size_of::<libc::c_long>();
     let mut len: libc::size_t = 0;
     // Safety: length query with a null buffer; return checked.
     let queried = unsafe {
@@ -837,7 +881,7 @@ fn read_devstat_payload() -> Result<(u64, Vec<u8>), CollectError> {
             0,
         )
     };
-    if queried != 0 || len <= 8 || len > 10_000_000 {
+    if queried != 0 || len <= header_len || len > 10_000_000 {
         return Err(CollectError::new(
             CollectErrorKind::SourceUnavailable,
             "kern.devstat.all length query failed",
@@ -855,67 +899,49 @@ fn read_devstat_payload() -> Result<(u64, Vec<u8>), CollectError> {
             0,
         )
     };
-    if fetched != 0 || got <= 8 || got > buf.len() {
+    if fetched != 0 || got <= header_len || got > buf.len() {
         return Err(CollectError::new(
             CollectErrorKind::SourceUnavailable,
             "kern.devstat.all read failed",
         ));
     }
     buf.truncate(got);
-    let head = &buf[..8];
-    let generation = u64::from_ne_bytes([
-        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
-    ]);
-    Ok((generation, buf[8..].to_vec()))
+    let Some((generation, payload)) = split_devstat_generation(&buf) else {
+        return Err(CollectError::new(
+            CollectErrorKind::SourceUnavailable,
+            "kern.devstat.all generation header unreadable",
+        ));
+    };
+    Ok((generation, payload.to_vec()))
 }
 
 /// Locate a devstat entry by its NUL-padded name and adjacent unit, then copy validated byte counters.
 #[cfg(target_os = "freebsd")]
 fn find_devstat_entry(payload: &[u8], prefix: &str, unit: i32) -> Option<RawDiskIo> {
-    if payload.len() < 32 || prefix.len() > 15 {
+    let prefix_bytes = prefix.as_bytes();
+    if prefix_bytes.len() >= DEVSTAT_NAME_LEN {
         return None;
     }
-    // Byte-wise scan: the name offset differs across releases (observed 44
-    // on 14.2 versus 52 in newer headers), so no alignment is assumed.
-    // Payloads are small (bounded by the sysctl length cap above). On a
-    // unit mismatch the scan continues: several same-prefix disks (vtbd0,
-    // vtbd1, ...) share one prefix window each.
+    // Byte-wise scan: the entry stride and name offset differ across releases
+    // (observed 44 on 14.2 versus 52 in newer headers), so no entry alignment
+    // is assumed. Payloads are small (bounded by the sysctl length cap above).
+    // On a unit mismatch the scan continues: several same-prefix disks
+    // (vtbd0, vtbd1, ...) share one prefix window each.
     let mut offset = 0;
-    while offset + 16 <= payload.len() {
-        if payload[offset..offset + prefix.len()] == *prefix.as_bytes()
-            && payload[offset + prefix.len()] == 0
-            && payload[offset..offset + 16]
-                .iter()
-                .skip(prefix.len() + 1)
-                .all(|b| *b == 0)
+    while offset + DEVSTAT_NAME_LEN <= payload.len() {
+        let name = &payload[offset..offset + DEVSTAT_NAME_LEN];
+        if name.starts_with(prefix_bytes)
+            && name[prefix_bytes.len()] == 0
+            && name[prefix_bytes.len() + 1..].iter().all(|b| *b == 0)
         {
-            let unit_bytes: [u8; 4] = match payload
-                .get(offset + 16..offset + 20)
-                .and_then(|w| w.try_into().ok())
-            {
-                Some(words) => words,
-                None => return None,
-            };
+            let unit_start = offset + DEVSTAT_NAME_LEN;
+            let unit_end = unit_start + DEVSTAT_UNIT_LEN;
+            let unit_bytes: [u8; DEVSTAT_UNIT_LEN] =
+                payload.get(unit_start..unit_end)?.try_into().ok()?;
             if i32::from_ne_bytes(unit_bytes) == unit {
-                let bytes_off = offset + 20;
-                let read = u64::from_ne_bytes(
-                    payload
-                        .get(
-                            bytes_off + DEVSTAT_READ_INDEX * 8
-                                ..bytes_off + DEVSTAT_READ_INDEX * 8 + 8,
-                        )?
-                        .try_into()
-                        .ok()?,
-                );
-                let write = u64::from_ne_bytes(
-                    payload
-                        .get(
-                            bytes_off + DEVSTAT_WRITE_INDEX * 8
-                                ..bytes_off + DEVSTAT_WRITE_INDEX * 8 + 8,
-                        )?
-                        .try_into()
-                        .ok()?,
-                );
+                let bytes_off = devstat_counter_offset(offset)?;
+                let read = read_devstat_counter(payload, bytes_off, DEVSTAT_READ_INDEX)?;
+                let write = read_devstat_counter(payload, bytes_off, DEVSTAT_WRITE_INDEX)?;
                 let id = format!("{prefix}{unit}");
                 return Some(RawDiskIo {
                     id: id.clone(),
@@ -1343,5 +1369,70 @@ mod tests {
         assert!(mock.physical_memory().is_ok());
         assert!(mock.identity().is_ok());
         assert!(!mock.mounted_filesystems().expect("mounts").is_empty());
+    }
+
+    #[test]
+    fn devstat_generation_header_tracks_native_long_width() {
+        let value: libc::c_long = 7;
+        let mut payload = value.to_ne_bytes().to_vec();
+        payload.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let (generation, rest) =
+            split_devstat_generation(&payload).expect("native long header decodes");
+        assert_eq!(generation, 7);
+        assert_eq!(rest, &[0xAA, 0xBB, 0xCC]);
+        let header_len = std::mem::size_of::<libc::c_long>();
+        assert!(
+            split_devstat_generation(&payload[..header_len - 1]).is_none(),
+            "a header shorter than one native long is rejected"
+        );
+    }
+
+    #[test]
+    fn devstat_counter_offset_is_aligned_after_name_and_unit() {
+        let align = std::mem::align_of::<u64>();
+        let after_unit = 44 + DEVSTAT_NAME_LEN + DEVSTAT_UNIT_LEN;
+        assert_eq!(
+            devstat_counter_offset(44),
+            Some(after_unit.next_multiple_of(align))
+        );
+        assert_eq!(devstat_counter_offset(44).unwrap() % align, 0);
+        assert_eq!(devstat_counter_offset(52), Some(72));
+        let unaligned = 45;
+        let after_unaligned = unaligned + DEVSTAT_NAME_LEN + DEVSTAT_UNIT_LEN;
+        assert_eq!(
+            devstat_counter_offset(unaligned),
+            Some(after_unaligned.next_multiple_of(align))
+        );
+        assert_eq!(devstat_counter_offset(usize::MAX), None);
+    }
+
+    #[test]
+    fn devstat_entry_reads_aligned_counters_and_rejects_truncated_input() {
+        let name_offset = 44usize;
+        let unit = 7i32;
+        let bytes_off = devstat_counter_offset(name_offset).expect("offset fits");
+        let counter_len = std::mem::size_of::<u64>();
+        let write_offset = bytes_off + DEVSTAT_WRITE_INDEX * counter_len;
+        let mut payload = vec![0u8; write_offset + counter_len];
+        payload[name_offset..name_offset + 3].copy_from_slice(b"ada");
+        let unit_start = name_offset + DEVSTAT_NAME_LEN;
+        payload[unit_start..unit_start + DEVSTAT_UNIT_LEN].copy_from_slice(&unit.to_ne_bytes());
+        let read_offset = bytes_off + DEVSTAT_READ_INDEX * counter_len;
+        payload[read_offset..read_offset + counter_len].copy_from_slice(&1234u64.to_ne_bytes());
+        payload[write_offset..write_offset + counter_len].copy_from_slice(&5678u64.to_ne_bytes());
+
+        let record = find_devstat_entry(&payload, "ada", unit).expect("aligned entry");
+        assert_eq!(record.id, "ada7");
+        assert_eq!(record.read_bytes, 1234);
+        assert_eq!(record.write_bytes, 5678);
+        assert!(find_devstat_entry(&payload, "ada", unit + 1).is_none());
+        assert!(
+            find_devstat_entry(&payload[..write_offset + 4], "ada", unit).is_none(),
+            "a truncated counter cannot be read past the payload bounds"
+        );
+        assert!(
+            find_devstat_entry(&payload[..name_offset + DEVSTAT_NAME_LEN], "ada", unit).is_none(),
+            "a missing unit field rejects the candidate"
+        );
     }
 }

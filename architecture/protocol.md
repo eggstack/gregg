@@ -317,12 +317,18 @@ new v2 values are copied into client-owned normalized structures without
 formatting. The pure network helper evaluates directional capacities
 independently and returns no percentage when neither direction has a valid
 capacity.
-Normalized drive records preserve source order. `aggregate_drives` owns the
-used/total/available/percentage calculation and returns no aggregate for an
-empty, invalid, or overflowing list. Live disk-I/O and network aggregates are
-daemon-provided and remain separate from their detail lists; the client does
-not sum overlapping records or rediscover network topology. Formatting
-(`GHz`, `MiB/s`, and percentage text) remains in the renderer layer.
+Normalized drive records preserve source order and exact names. Duplicate
+drive-name checks and disk-I/O device-to-drive associations compare names
+with exact string equality (never trimmed), and the protocol validator and
+host-side deduplication use the same exact keys. `aggregate_drives` owns the
+used/total/available/percentage calculation: it skips invalid or overflowing
+individual drives (zero total, used above total, available above total, or an
+addition that would overflow) and aggregates the remaining valid drives,
+returning no aggregate only when none is valid or the summed total is zero.
+Live disk-I/O and network aggregates are daemon-provided and remain separate
+from their detail lists; the client does not sum overlapping records or
+rediscover network topology. Formatting (`GHz`, `MiB/s`, and percentage
+text) remains in the renderer layer.
 
 ## Scheduler observability routes
 
@@ -344,9 +350,19 @@ GET/HEAD /v2/scheduler/history    -> SchedulerHistoryV2
 
 Both routes are validated by `validate_summary` / `validate_history`, which
 return structured `ValidationViolationScheduler` entries rather than serde
-errors: schema version, job and record counts, field byte bounds, load-gate
-well-formedness, record/child consistency, monotonic sequences, and duplicate
-job names. **A job name must be non-empty on both routes** (`EmptyJobName`).
+errors. Kinds: `UnsupportedSchemaVersion`, `TooManyJobs`, `TooManyRecords`,
+`FieldTooLong` (job name and schedule raw UTF-8 byte bounds), `EmptyJobName`,
+`NonFiniteLoad`, `InconsistentLoadDecision`, `ConflictingChildStatus` (a child
+outcome may not carry both `exit_code` and `signal`), `RunningTimestampMismatch`
+(`running_since_unix_ms` is present exactly on a `running` row),
+`StatusWithoutChild`, `DurationWithoutChild`, `NonMonotonicSequence`,
+`DuplicateJobName`, `TimestampOutOfRange`, and `UnknownLoadWindow`.
+`InconsistentLoadDecision` covers a load-deferred row with no gate, a
+`load_high` row without a finite observed reading **strictly above** its
+threshold, a `load_unavailable` row with an observed reading, a deferred row
+marked running, and `next_retry_unix_ms` on a non-deferred row; retained gates
+on idle/running/slot-waiting rows are valid. **A job name must be non-empty on
+both routes** (`EmptyJobName`).
 This is a separate rule from the byte bound and not reachable through it —
 `""` is within any length limit — because the client keys cron rows by job name
 and skips an empty one, so an empty name would silently drop published
@@ -396,7 +412,9 @@ time, and a process-lifetime counter — dependency-free, and distinct for two
 restarts in the same millisecond. It is a deduplication aid, never an
 authentication token. The summary's `history_revision` changes **only** when
 retained terminal history changes, so a live transition such as a job moving to
-load-delayed does not force a client history refetch.
+load-delayed does not force a client history refetch. With retention disabled
+(`0`), a terminal occurrence still advances `sequence` but `history_revision`
+stays unchanged because nothing was retained.
 
 ### Bounded resources
 
@@ -407,6 +425,9 @@ MAX_SCHEDULER_HISTORY_LIMIT      10      hard per-job maximum
 MAX_SCHEDULER_OUTPUT_BYTES      1024      raw captured tail, per stream
 MAX_SCHEDULER_OUTPUT_TEXT_BYTES  512      published text, per stream,
                                             measured in JSON-ESCAPED bytes
+MAX_SCHEDULER_JOB_NAME_BYTES     128      job name, UTF-8 bytes
+MAX_SCHEDULER_SCHEDULE_BYTES     128      schedule, UTF-8 bytes (daemon config
+                                            also bounds JSON-escaped bytes)
 MAX_SCHEDULER_HISTORY_BODY_BYTES  1 MiB   client cap
 MAX_SCHEDULER_SUMMARY_BODY_BYTES 64 KiB   client cap
 ~~~

@@ -62,8 +62,11 @@ configured jobs, their state and latest result, and recent history for the job
 selected with `Shift-J` or `Shift-K`. The drive, network, and scheduler details
 are independent and share the available vertical space.
 
-Load-gated jobs show the load observation and threshold that delayed a run. A
-missing load observation is shown as unavailable, never as zero. Records for
+Load-gated jobs show the load observation and threshold that delayed a run,
+with the comparison (`>` or `<=`) reflecting the actual reading and threshold;
+running and idle rows label a retained gate as `start` or `last gate` so an old
+reading is not presented as current load. A missing load observation is shown
+as unavailable, never as zero. Records for
 runs that did not start a child have no fabricated duration. Older daemons that
 do not provide the scheduler routes are shown as unsupported, not offline.
 Transient scheduler failures retain the last known data and mark it stale.

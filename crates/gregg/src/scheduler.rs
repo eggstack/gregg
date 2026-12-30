@@ -11,8 +11,10 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::clock::Clock;
-use crate::endpoint::{Endpoint, EndpointError};
-use crate::poller::{HttpClient, PollBatch, PollOutcome, PollResult};
+use crate::endpoint::Endpoint;
+use crate::poller::{
+    HttpClient, PollBatch, PollOutcome, PollResult, RequestTarget, RequestTargetError,
+};
 
 /// Scheduler-private prepared poll targets.
 ///
@@ -24,24 +26,18 @@ use crate::poller::{HttpClient, PollBatch, PollOutcome, PollResult};
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedTarget {
     pub(crate) endpoint: Endpoint,
-    pub(crate) v1_url: Result<Arc<str>, EndpointError>,
-    pub(crate) v2_url: Result<Arc<str>, EndpointError>,
+    pub(crate) v1_target: Result<RequestTarget, RequestTargetError>,
+    pub(crate) v2_target: Result<RequestTarget, RequestTargetError>,
 }
 
 /// Build prepared targets once per installed endpoint list.
 fn prepare_targets(endpoints: &[Endpoint]) -> Vec<PreparedTarget> {
     endpoints
         .iter()
-        .map(|endpoint| {
-            let v1_url =
-                crate::poller::status_url(&endpoint.host, endpoint.port).map(Arc::<str>::from);
-            let v2_url =
-                crate::poller::v2_status_url(&endpoint.host, endpoint.port).map(Arc::<str>::from);
-            PreparedTarget {
-                endpoint: endpoint.clone(),
-                v1_url,
-                v2_url,
-            }
+        .map(|endpoint| PreparedTarget {
+            endpoint: endpoint.clone(),
+            v1_target: crate::poller::request_target(&endpoint.host, endpoint.port, "/v1/status"),
+            v2_target: crate::poller::request_target(&endpoint.host, endpoint.port, "/v2/status"),
         })
         .collect()
 }
@@ -53,13 +49,34 @@ pub enum SchedulerRunError {
     ReceiverDropped,
 }
 
+/// Timing and concurrency settings the scheduler applies to its polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollSettings {
+    /// Delay between periodic generations.
+    pub refresh_interval: Duration,
+    /// Whole-request deadline for each endpoint poll.
+    pub request_timeout: Duration,
+    /// Maximum number of endpoint polls in flight at once.
+    pub max_concurrent: usize,
+}
+
+/// Endpoint list plus polling settings delivered by a config reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerReload {
+    /// The reconciled endpoint list.
+    pub endpoints: Vec<Endpoint>,
+    /// Polling settings read from the same accepted configuration.
+    pub settings: PollSettings,
+}
+
 /// Commands accepted by the systems poll scheduler.
 #[derive(Debug)]
 pub enum SchedulerCommand {
     /// Poll the current endpoint list immediately.
     Refresh,
-    /// Atomically replace the endpoint list and poll it immediately.
-    ReplaceEndpoints(Vec<Endpoint>),
+    /// Atomically replace the endpoint list and polling settings, then poll
+    /// the new list immediately.
+    Reload(SchedulerReload),
 }
 
 /// Receiver and completion handle for an observed scheduler run.
@@ -164,7 +181,10 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
         cancel: CancellationToken,
         mut command_rx: mpsc::Receiver<SchedulerCommand>,
     ) -> Result<(), SchedulerRunError> {
-        let semaphore = Arc::new(Semaphore::new(self.max_concurrent));
+        let mut client = self.client.clone();
+        let mut max_concurrent = self.max_concurrent;
+        let mut semaphore = Arc::new(Semaphore::new(max_concurrent));
+        let mut refresh_interval = self.refresh_interval;
         let mut generation: u64 = 0;
         let mut command_open = true;
         // Prepared targets are built once per installed list.
@@ -173,24 +193,15 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
         // Use a fixed-cadence interval so manual refresh does not reset
         // the periodic schedule. Skip missed ticks if a generation runs
         // long, preserving the no-overlap invariant.
-        let mut interval = tokio::time::interval(self.refresh_interval);
+        let mut interval = tokio::time::interval(refresh_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         // First generation is immediate when there are endpoints. An empty
         // config keeps the scheduler alive so Ctrl-R can add systems.
         if !endpoints.is_empty() {
             advance_generation(&mut generation);
-            let batch = self
-                .poll_generation(&prepared, &semaphore, generation, &cancel)
-                .await;
-            // Prefer cancellation over delivery during shutdown.
-            if tokio::select! {
-                biased;
-                () = cancel.cancelled() => false,
-                result = tx.send(batch) => result.is_err(),
-            } {
-                return Err(SchedulerRunError::ReceiverDropped);
-            }
+            self.poll_and_deliver(&client, &prepared, &semaphore, generation, &tx, &cancel)
+                .await?;
         }
 
         // Reset the cadence after the (possibly slow) first generation so
@@ -208,26 +219,55 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
                 msg = command_rx.recv(), if command_open => {
                     match msg {
                         Some(command) => {
-                            if let SchedulerCommand::ReplaceEndpoints(replacement) = command {
+                            let mut reset_after_poll = false;
+                            if let SchedulerCommand::Reload(reload) = command {
+                                let SchedulerReload {
+                                    endpoints: replacement,
+                                    settings,
+                                } = reload;
                                 endpoints = replacement;
-                                // Atomically replace prepared
-                                // targets with the endpoint list.
+                                // Atomically replace prepared targets with the
+                                // endpoint list.
                                 prepared = prepare_targets(&endpoints);
+                                if client.timeout() != settings.request_timeout {
+                                    client = client.with_timeout(settings.request_timeout);
+                                }
+                                let next_max = settings.max_concurrent.max(1);
+                                if next_max != max_concurrent {
+                                    max_concurrent = next_max;
+                                    semaphore = Arc::new(Semaphore::new(max_concurrent));
+                                }
+                                let next_interval =
+                                    settings.refresh_interval.max(Duration::from_millis(1));
+                                if next_interval != refresh_interval {
+                                    refresh_interval = next_interval;
+                                    interval = tokio::time::interval(refresh_interval);
+                                    interval.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Skip,
+                                    );
+                                    // The immediate reload poll below resets this
+                                    // new cadence once it finishes.
+                                    reset_after_poll = true;
+                                }
                             }
                             if endpoints.is_empty() {
+                                if reset_after_poll {
+                                    interval.reset();
+                                }
                                 continue;
                             }
                             advance_generation(&mut generation);
-                            let batch = self
-                                .poll_generation(&prepared, &semaphore, generation, &cancel)
-                                .await;
-                            // Prefer cancellation over delivery during shutdown.
-                            if tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => false,
-                                result = tx.send(batch) => result.is_err(),
-                            } {
-                                return Err(SchedulerRunError::ReceiverDropped);
+                            self.poll_and_deliver(
+                                &client,
+                                &prepared,
+                                &semaphore,
+                                generation,
+                                &tx,
+                                &cancel,
+                            )
+                            .await?;
+                            if reset_after_poll {
+                                interval.reset();
                             }
                         }
                         None => {
@@ -241,20 +281,42 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
                 _ = interval.tick() => {
                     if !endpoints.is_empty() {
                         advance_generation(&mut generation);
-                        let batch = self
-                            .poll_generation(&prepared, &semaphore, generation, &cancel)
-                            .await;
-                        // Prefer cancellation over delivery during shutdown.
-                        if tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => false,
-                            result = tx.send(batch) => result.is_err(),
-                        } {
-                            return Err(SchedulerRunError::ReceiverDropped);
-                        }
+                        self.poll_and_deliver(
+                            &client,
+                            &prepared,
+                            &semaphore,
+                            generation,
+                            &tx,
+                            &cancel,
+                        )
+                        .await?;
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Run one generation and deliver its batch, preferring cancellation
+    /// over delivery during shutdown.
+    async fn poll_and_deliver(
+        &self,
+        http: &HttpClient,
+        prepared: &[PreparedTarget],
+        semaphore: &Arc<Semaphore>,
+        generation: u64,
+        tx: &mpsc::Sender<PollBatch>,
+        cancel: &CancellationToken,
+    ) -> Result<(), SchedulerRunError> {
+        let batch = self
+            .poll_generation(http, prepared, semaphore, generation, cancel)
+            .await;
+        if tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            result = tx.send(batch) => result.is_err(),
+        } {
+            return Err(SchedulerRunError::ReceiverDropped);
         }
         Ok(())
     }
@@ -272,6 +334,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
     /// full clone previously held beside every `JoinHandle`.
     async fn poll_generation(
         &self,
+        http: &HttpClient,
         prepared: &[PreparedTarget],
         semaphore: &Arc<Semaphore>,
         generation: u64,
@@ -282,7 +345,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
             Vec::with_capacity(prepared.len());
 
         for (index, target) in prepared.iter().enumerate() {
-            let client = self.client.clone();
+            let client = http.clone();
             let sem = Arc::clone(semaphore);
             // One owned `Endpoint` for cancel paths plus one owned copy
             // for the poll future. Cancel needs full host/port accuracy
@@ -292,8 +355,8 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
             // Owned copy for the poll future; cancel branches borrow
             // `endpoint` so only one branch's ownership is moved.
             let endpoint_for_poll = endpoint.clone();
-            let v1_url = target.v1_url.clone();
-            let v2_url = target.v2_url.clone();
+            let v1_target = target.v1_target.clone();
+            let v2_target = target.v2_target.clone();
             let clock = self.clock.clone();
             let cancel = cancel.clone();
 
@@ -309,7 +372,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => cancelled_result(&endpoint),
-                    result = client.poll_prepared(endpoint_for_poll, &v1_url, &v2_url, &clock) => result,
+                    result = client.poll_prepared(endpoint_for_poll, &v1_target, &v2_target, &clock) => result,
                 }
             });
 
@@ -370,6 +433,22 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// Build a reload command with the given endpoint list and poll settings.
+    fn reload_command(
+        endpoints: Vec<Endpoint>,
+        refresh_interval: Duration,
+        max_concurrent: usize,
+    ) -> SchedulerCommand {
+        SchedulerCommand::Reload(SchedulerReload {
+            endpoints,
+            settings: PollSettings {
+                refresh_interval,
+                request_timeout: Duration::from_secs(5),
+                max_concurrent,
+            },
+        })
+    }
 
     /// Helper: create a channel pair for refresh signals.
     fn refresh_channel() -> (
@@ -517,8 +596,10 @@ mod tests {
         assert_eq!(first.results[0].endpoint, old);
 
         commands
-            .send(SchedulerCommand::ReplaceEndpoints(
+            .send(reload_command(
                 vec![replacement.clone()],
+                Duration::from_secs(60),
+                1,
             ))
             .await
             .unwrap();
@@ -680,7 +761,7 @@ mod tests {
         assert!(result.is_err());
 
         refresh_tx
-            .send(SchedulerCommand::ReplaceEndpoints(vec![ep]))
+            .send(reload_command(vec![ep], Duration::from_millis(10), 4))
             .await
             .unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -1535,11 +1616,20 @@ mod tests {
         assert_eq!(prepared.len(), 1);
         let expected_v1 = crate::poller::status_url("127.0.0.1", 11310).unwrap();
         let expected_v2 = crate::poller::v2_status_url("127.0.0.1", 11310).unwrap();
-        assert_eq!(prepared[0].v1_url.as_deref(), Ok(expected_v1.as_str()));
-        assert_eq!(prepared[0].v2_url.as_deref(), Ok(expected_v2.as_str()));
+        assert_eq!(
+            prepared[0].v1_target.as_ref().map(|t| t.url.as_ref()),
+            Ok(expected_v1.as_str())
+        );
+        assert_eq!(
+            prepared[0].v2_target.as_ref().map(|t| t.url.as_ref()),
+            Ok(expected_v2.as_str())
+        );
         // Manual/periodic generations reuse the same allocation.
         let again = prepare_targets(std::slice::from_ref(&endpoint));
-        assert_eq!(again[0].v1_url.as_deref(), prepared[0].v1_url.as_deref());
+        assert_eq!(
+            again[0].v1_target.as_ref().map(|t| t.url.as_ref()),
+            prepared[0].v1_target.as_ref().map(|t| t.url.as_ref())
+        );
     }
 
     #[tokio::test]
@@ -1553,28 +1643,28 @@ mod tests {
         let ep = endpoint_for_url(&url);
         let client = HttpClient::new(Duration::from_secs(5));
         let clock = FakeClock::new(std::time::Instant::now());
-        let scheduler = PollScheduler::new(clock, client, Duration::from_millis(10), 4);
+        let scheduler = PollScheduler::new(clock, client.clone(), Duration::from_millis(10), 4);
         let prepared = prepare_targets(std::slice::from_ref(&ep));
         let semaphore = Arc::new(Semaphore::new(4));
         let cancel = CancellationToken::new();
-        let v1_before = prepared[0].v1_url.clone();
-        let v2_before = prepared[0].v2_url.clone();
+        let v1_before = prepared[0].v1_target.clone();
+        let v2_before = prepared[0].v2_target.clone();
         let batch1 = scheduler
-            .poll_generation(&prepared, &semaphore, 1, &cancel)
+            .poll_generation(&client, &prepared, &semaphore, 1, &cancel)
             .await;
         assert_eq!(batch1.results.len(), 1);
         let batch2 = scheduler
-            .poll_generation(&prepared, &semaphore, 2, &cancel)
+            .poll_generation(&client, &prepared, &semaphore, 2, &cancel)
             .await;
         assert_eq!(batch2.results.len(), 1);
         // Same prepared allocation reused; URLs unchanged.
         assert!(Arc::ptr_eq(
-            v1_before.as_ref().unwrap(),
-            prepared[0].v1_url.as_ref().unwrap()
+            &v1_before.as_ref().unwrap().url,
+            &prepared[0].v1_target.as_ref().unwrap().url
         ));
         assert!(Arc::ptr_eq(
-            v2_before.as_ref().unwrap(),
-            prepared[0].v2_url.as_ref().unwrap()
+            &v2_before.as_ref().unwrap().url,
+            &prepared[0].v2_target.as_ref().unwrap().url
         ));
         assert_eq!(batch1.results[0].endpoint, ep);
         assert_eq!(batch2.results[0].endpoint, ep);
@@ -1594,8 +1684,8 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].endpoint, replacement);
         assert_ne!(
-            before[0].v1_url.as_deref(),
-            after[0].v1_url.as_deref(),
+            before[0].v1_target.as_ref().map(|t| t.url.as_ref()),
+            after[0].v1_target.as_ref().map(|t| t.url.as_ref()),
             "replacement must rebuild distinct targets"
         );
         // End-to-end atomic replacement still holds with prepared targets.
@@ -1613,8 +1703,10 @@ mod tests {
             .unwrap()
             .unwrap();
         commands
-            .send(SchedulerCommand::ReplaceEndpoints(
+            .send(reload_command(
                 vec![replacement.clone()],
+                Duration::from_secs(60),
+                1,
             ))
             .await
             .unwrap();
@@ -1639,9 +1731,14 @@ mod tests {
         let public = client.poll(&endpoint, &clock).await;
         assert!(matches!(public.outcome, PollOutcome::NetworkError));
         let prepared = prepare_targets(std::slice::from_ref(&endpoint));
-        assert!(prepared[0].v1_url.is_err() || prepared[0].v2_url.is_err());
+        assert!(prepared[0].v1_target.is_err() || prepared[0].v2_target.is_err());
         let owned = client
-            .poll_prepared(endpoint, &prepared[0].v1_url, &prepared[0].v2_url, &clock)
+            .poll_prepared(
+                endpoint,
+                &prepared[0].v1_target,
+                &prepared[0].v2_target,
+                &clock,
+            )
             .await;
         assert!(matches!(owned.outcome, PollOutcome::NetworkError));
         assert_eq!(
@@ -1659,7 +1756,12 @@ mod tests {
         let client = HttpClient::new(Duration::from_secs(5));
         let clock = FakeClock::new(std::time::Instant::now());
         let result = client
-            .poll_prepared(endpoint, &prepared[0].v1_url, &prepared[0].v2_url, &clock)
+            .poll_prepared(
+                endpoint,
+                &prepared[0].v1_target,
+                &prepared[0].v2_target,
+                &clock,
+            )
             .await;
         assert!(
             matches!(result.outcome, PollOutcome::Online(_)),
@@ -1678,8 +1780,12 @@ mod tests {
                     port: 11310,
                     name: None,
                 },
-                v1_url: Err(crate::endpoint::EndpointError::EmptyHost),
-                v2_url: Err(crate::endpoint::EndpointError::EmptyHost),
+                v1_target: Err(crate::poller::RequestTargetError::InvalidHost(
+                    crate::endpoint::EndpointError::EmptyHost,
+                )),
+                v2_target: Err(crate::poller::RequestTargetError::InvalidHost(
+                    crate::endpoint::EndpointError::EmptyHost,
+                )),
             },
             PreparedTarget {
                 endpoint: Endpoint {
@@ -1688,8 +1794,12 @@ mod tests {
                     port: 11311,
                     name: None,
                 },
-                v1_url: Err(crate::endpoint::EndpointError::EmptyHost),
-                v2_url: Err(crate::endpoint::EndpointError::EmptyHost),
+                v1_target: Err(crate::poller::RequestTargetError::InvalidHost(
+                    crate::endpoint::EndpointError::EmptyHost,
+                )),
+                v2_target: Err(crate::poller::RequestTargetError::InvalidHost(
+                    crate::endpoint::EndpointError::EmptyHost,
+                )),
             },
         ];
         // Simulate the scheduler's exceptional panic branch at index 1.
@@ -1753,5 +1863,117 @@ mod tests {
         );
 
         cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn reload_applies_timeout_concurrency_and_cadence() {
+        use crate::poller::PollActivityObserver;
+
+        let mut endpoints = Vec::new();
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let snap = LinuxSnapshotBuilder::default().build();
+                let body = serde_json::to_string(&snap).unwrap();
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            });
+            endpoints.push(Endpoint {
+                id: format!("ep-{}", addr.port()),
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                name: None,
+            });
+        }
+
+        let observer = PollActivityObserver::new();
+        let client = HttpClient::new_with_observer(Duration::from_secs(30), observer.clone());
+        let scheduler = PollScheduler::new(
+            FakeClock::new(std::time::Instant::now()),
+            client,
+            Duration::from_secs(3600),
+            1,
+        );
+        let cancel = CancellationToken::new();
+        let (commands, command_rx) = refresh_channel();
+        let mut batches = scheduler.run(vec![], cancel.clone(), command_rx);
+
+        commands
+            .send(SchedulerCommand::Reload(SchedulerReload {
+                endpoints,
+                settings: PollSettings {
+                    refresh_interval: Duration::from_millis(50),
+                    request_timeout: Duration::from_secs(30),
+                    max_concurrent: 2,
+                },
+            }))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), batches.recv())
+            .await
+            .expect("reload polls immediately")
+            .unwrap();
+        assert_eq!(first.results.len(), 2);
+        assert_eq!(
+            observer.peak(),
+            2,
+            "the reloaded concurrency bound must be in effect"
+        );
+
+        let second = tokio::time::timeout(Duration::from_secs(5), batches.recv())
+            .await
+            .expect("the reloaded cadence produces the next generation")
+            .unwrap();
+        assert_eq!(second.generation, 2);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn reload_applies_the_request_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let endpoint = Endpoint {
+            id: "slow".into(),
+            host: "127.0.0.1".into(),
+            port,
+            name: None,
+        };
+        let scheduler = PollScheduler::new(
+            FakeClock::new(std::time::Instant::now()),
+            HttpClient::new(Duration::from_secs(30)),
+            Duration::from_secs(3600),
+            1,
+        );
+        let cancel = CancellationToken::new();
+        let (commands, command_rx) = refresh_channel();
+        let mut batches = scheduler.run(vec![], cancel.clone(), command_rx);
+        commands
+            .send(SchedulerCommand::Reload(SchedulerReload {
+                endpoints: vec![endpoint],
+                settings: PollSettings {
+                    refresh_interval: Duration::from_secs(3600),
+                    request_timeout: Duration::from_millis(100),
+                    max_concurrent: 1,
+                },
+            }))
+            .await
+            .unwrap();
+        let batch = tokio::time::timeout(Duration::from_secs(5), batches.recv())
+            .await
+            .expect("the reloaded 100ms timeout must replace the 30s startup deadline")
+            .unwrap();
+        assert_eq!(batch.results[0].outcome, PollOutcome::Timeout);
+        cancel.cancel();
+        server.abort();
     }
 }
