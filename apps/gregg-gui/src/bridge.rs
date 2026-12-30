@@ -1275,7 +1275,7 @@ mod evidence {
                 outcome.is_ok(),
                 "bridge phase {phase} timed out; recent lifecycle evidence {recent:?}"
             );
-            eprintln!("bridge phase {phase} passed");
+            eprintln!("bridge phase {phase} passed; recent lifecycle evidence {recent:?}");
         }
         wait_message(&bridge, "initial missing helper", |m| {
             matches!(m, BridgeMessage::Failed { .. })
