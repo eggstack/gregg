@@ -4,6 +4,8 @@
 
 Current lifecycle: the tray click, Esc and explicit close use the same dismissal state. Hidden panels release detailed display intents; an unavailable tray opens a fallback window that never closes just because focus moves. On Linux, watcher ownership alone does not prove a registered tray host. A local background probe checks the host every five seconds, recreates the tray on return, and restores the fallback if the host disappears. Native acceptance is pending.
 
+On macOS, a tray click samples the cursor at callback time, selects its actual screen, and uses the screen's visible frame in logical points. This is a click-relative approximation, not the native icon rectangle. The notch follows the sampled click, clamped within the panel. Display/work-area changes discard the saved click and fall back to the current monitor. A deliberate drag saves a relative offset; the conditional Reset control clears it and returns to the default anchor. Windows and Linux retain the documented approximate monitor-corner fallback (Wayland may leave placement to the compositor). Native click, mixed-DPI desktop and full-screen menu-bar acceptance remain pending.
+
 
 A desktop GUI for Gregg, built on [Slint](https://slint.dev), that attaches to
 the same per-config client daemon the TUI attaches to. It is a **second way to

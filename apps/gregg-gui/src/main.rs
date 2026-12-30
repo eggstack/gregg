@@ -240,6 +240,7 @@ struct UiState {
     /// screen, the right size, and nowhere near the tray — as soon as the
     /// operator moves to a display of another size.
     panel_offset: Option<placement::Offset>,
+    activation_anchor: Option<placement::ActivationAnchor>,
     /// Where the GUI asked for the panel to be, in logical pixels.
     ///
     /// This is the position the GUI *requested*, never the one the window
@@ -281,6 +282,7 @@ impl Default for UiState {
             panel_visible: false,
             panel_epoch: 0,
             panel_offset: None,
+            activation_anchor: None,
             panel_position: None,
             view_mode: ViewMode::default(),
             form: HostForm::default(),
@@ -311,7 +313,8 @@ impl UiState {
         size: (f32, f32),
         area: Option<&placement::WorkArea>,
     ) -> (f32, f32) {
-        let (x, y) = (base.0 + delta.0, base.1 + delta.1);
+        let desired = (base.0 + delta.0, base.1 + delta.1);
+        let (x, y) = area.map_or(desired, |area| area.clamp(desired, size));
         self.panel_position = Some((x, y));
         if let Some(area) = area {
             self.panel_offset =
@@ -750,6 +753,11 @@ struct PulldownHost {
 impl PulldownHost {
     /// Build the pulldown if it does not exist yet, and open it.
     fn open(&self) {
+        self.context
+            .state
+            .lock()
+            .expect("state lock")
+            .activation_anchor = None;
         with_or_create_panel(&self.context, &self.slot, |panel| {
             show_pulldown(panel, self, true);
         });
@@ -757,6 +765,12 @@ impl PulldownHost {
 
     /// The tray's click: open the pulldown, or close it if it is already up.
     fn toggle(&self) {
+        {
+            let mut state = self.context.state.lock().expect("state lock");
+            if !state.panel_visible {
+                state.activation_anchor = platform::tray_activation_anchor();
+            }
+        }
         with_or_create_panel(&self.context, &self.slot, |panel| {
             toggle_pulldown(panel, self);
         });
@@ -788,6 +802,7 @@ impl PulldownHost {
                     return;
                 }
                 state.panel_visible = false;
+                state.activation_anchor = None;
             }
             // The stranded window is hidden first. A visible window keeps its
             // own component alive, and the component is what owns the native
@@ -1207,11 +1222,13 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
         let Some(base) = base else {
             return;
         };
-        let area = placement::work_area(panel.window());
+        validate_activation_anchor(&mut state);
+        let area = panel_work_area(&state, &panel);
         let (x, y) = state.drag_panel(base, (dx, dy), size, area.as_ref());
         panel
             .window()
             .set_position(slint::LogicalPosition::new(x, y));
+        update_panel_pointer(&state, &panel, size.0);
     });
 
     // The placement is remembered across restarts: the operator's position
@@ -1231,6 +1248,21 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
         }
         if let Err(error) = state::store(&callback_path, geometry) {
             eprintln!("gregg-gui: cannot remember the pulldown's placement: {error}");
+        }
+    });
+    let callback_state = Arc::clone(&state);
+    let callback_path = geometry_path.clone();
+    let callback_panel = panel.as_weak();
+    panel.on_reset_placement(move || {
+        let Some(panel) = callback_panel.upgrade() else {
+            return;
+        };
+        let mut state = callback_state.lock().expect("state lock");
+        state.panel_offset = None;
+        let content = content_from_state(&state, &panel);
+        resize_panel(&mut state, &panel, &content);
+        if let Err(error) = state::store(&callback_path, state::PanelGeometry::default()) {
+            eprintln!("gregg-gui: cannot reset saved placement: {error}");
         }
     });
 
@@ -1305,6 +1337,7 @@ fn dismiss_pulldown(panel: &Pulldown, state: &Arc<Mutex<UiState>>, bridge: &Brid
 /// detail and not to a half-typed form.
 fn dismiss_state(state: &mut UiState) {
     state.panel_visible = false;
+    state.activation_anchor = None;
     state.panel_epoch = state.panel_epoch.wrapping_add(1);
     state.view_mode = ViewMode::Fleet;
     state.form = HostForm::default();
@@ -1393,6 +1426,47 @@ fn pulldown_is_ready(area: Option<&placement::WorkArea>, overlay_ready: bool) ->
 /// and the window that is told is the native one. Both need the same
 /// event — the native window's arrival — so both wait on the same bounded
 /// schedule.
+fn validate_activation_anchor(state: &mut UiState) {
+    if state
+        .activation_anchor
+        .is_some_and(|anchor| !platform::tray_activation_is_current(anchor))
+    {
+        state.activation_anchor = None;
+    }
+}
+
+fn panel_work_area(state: &UiState, panel: &Pulldown) -> Option<placement::WorkArea> {
+    state
+        .activation_anchor
+        .map(|anchor| anchor.area)
+        .or_else(|| placement::work_area(panel.window()))
+}
+
+fn panel_open_position(
+    state: &UiState,
+    size: (f32, f32),
+    area: Option<&placement::WorkArea>,
+) -> Option<slint::LogicalPosition> {
+    state
+        .activation_anchor
+        .map(|anchor| anchor.position(size, state.panel_offset))
+        .or_else(|| placement::open_position(state.panel_offset, size, area))
+}
+
+fn update_panel_pointer(state: &UiState, panel: &Pulldown, width: f32) {
+    panel.set_placement_customized(state.panel_offset.is_some());
+    panel.set_pointer_override_x(if state.panel_offset.is_none() {
+        state
+            .activation_anchor
+            .zip(state.panel_position)
+            .map_or(-1.0, |(anchor, position)| {
+                anchor.pointer_x(position.0, width)
+            })
+    } else {
+        -1.0
+    });
+}
+
 fn place_pulldown(panel: &Pulldown, host: &PulldownHost, attempts_left: u8) {
     let state = &host.context.state;
     let Ok(mut guard) = state.lock() else {
@@ -1402,7 +1476,8 @@ fn place_pulldown(panel: &Pulldown, host: &PulldownHost, attempts_left: u8) {
         return;
     }
     let epoch = guard.panel_epoch;
-    let area = placement::work_area(panel.window());
+    validate_activation_anchor(&mut guard);
+    let area = panel_work_area(&guard, panel);
     let overlay_ready = platform::prepare_overlay(panel.get_window_title().as_str());
     let content = (
         placement::metrics::DEFAULT_WIDTH,
@@ -1410,27 +1485,14 @@ fn place_pulldown(panel: &Pulldown, host: &PulldownHost, attempts_left: u8) {
     );
     let size = placement::panel_size(content, area.as_ref());
     panel.window().set_size(size);
-    if let Some(position) =
-        placement::open_position(guard.panel_offset, (size.width, size.height), area.as_ref())
-    {
+    if let Some(position) = panel_open_position(&guard, (size.width, size.height), area.as_ref()) {
         guard.panel_position = Some((position.x, position.y));
-        // The placement is measured against the display it was placed on, so
-        // that what is remembered is what the operator sees — and not a place
-        // that only made sense on the display it was measured on.
-        if let Some(area) = area.as_ref() {
-            guard.panel_offset = Some(area.offset_of(
-                (position.x, position.y),
-                (size.width, size.height),
-                placement::Anchor::for_platform(),
-            ));
-        }
         panel.window().set_position(position);
-        if let Some(area) = area.as_ref() {
-            // The placement, in one machine-readable line.
-            //
-            // It says where the pulldown was put and where it may be put, so
-            // that a native exercise can check the *position* and not only
-            // that a window appeared.
+        update_panel_pointer(&guard, panel, size.width);
+        if guard.activation_anchor.is_some() {
+            println!("gregg-gui: placement-source=macos-cursor-visible-frame");
+        } else if let Some(area) = area.as_ref() {
+            println!("gregg-gui: placement-source=monitor-corner-approximation");
             println!(
                 "gregg-gui: pulldown=placed x={} y={} width={} height={} area={},{},{}x{}",
                 position.x,
@@ -1994,7 +2056,8 @@ fn resize_panel(state: &mut UiState, panel: &Pulldown, content: &placement::Cont
     if !state.panel_visible {
         return;
     }
-    let area = placement::work_area(panel.window());
+    validate_activation_anchor(state);
+    let area = panel_work_area(state, panel);
     let size = placement::panel_size(
         (
             placement::metrics::DEFAULT_WIDTH,
@@ -2003,16 +2066,14 @@ fn resize_panel(state: &mut UiState, panel: &Pulldown, content: &placement::Cont
         area.as_ref(),
     );
     panel.window().set_size(size);
-    // The size changed and the position did not, so the placement is
-    // measured again for the new size: what is remembered is then always
-    // the placement that is on screen.
-    if let (Some(area), Some(position)) = (area.as_ref(), state.panel_position) {
-        state.panel_offset = Some(area.offset_of(
-            position,
-            (size.width, size.height),
-            placement::Anchor::for_platform(),
-        ));
+    if let Some(position) = panel_open_position(state, (size.width, size.height), area.as_ref()) {
+        let requested = Some((position.x, position.y));
+        if state.panel_position != requested {
+            state.panel_position = requested;
+            panel.window().set_position(position);
+        }
     }
+    update_panel_pointer(state, panel, size.width);
 }
 
 /// The connection state, in one line.
@@ -2780,6 +2841,27 @@ mod tests {
             wider_x + 560.0,
             wider.right() - 200.0,
             "the gap is measured from the display it is opened on"
+        );
+    }
+
+    #[test]
+    fn automatic_fallback_placement_does_not_manufacture_a_saved_offset() {
+        let area = placement::WorkArea::new(0.0, 0.0, 1000.0, 600.0);
+        let mut state = UiState::default();
+        let position = panel_open_position(&state, (400.0, 400.0), Some(&area)).unwrap();
+        state.panel_position = Some((position.x, position.y));
+        assert!(state.panel_offset.is_none());
+        let _ = state.drag_panel(
+            (position.x, position.y),
+            (-100.0, 0.0),
+            (400.0, 400.0),
+            Some(&area),
+        );
+        assert!(state.panel_offset.is_some());
+        state.panel_offset = None;
+        assert_eq!(
+            panel_open_position(&state, (400.0, 400.0), Some(&area)),
+            Some(position)
         );
     }
 

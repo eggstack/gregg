@@ -201,6 +201,59 @@ pub fn activate() {
     activate_macos();
 }
 
+/// Slint activation exposes no icon rectangle; use the macOS click-time cursor.
+#[cfg(target_os = "macos")]
+pub fn tray_activation_anchor() -> Option<crate::placement::ActivationAnchor> {
+    let cursor = objc2_app_kit::NSEvent::mouseLocation();
+    macos_screen_anchor((cursor.x, cursor.y))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_screen_anchor(cursor: (f64, f64)) -> Option<crate::placement::ActivationAnchor> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    let marker = MainThreadMarker::new()?;
+    let screens = NSScreen::screens(marker);
+    let primary = screens.firstObject()?.frame();
+    let native: Vec<_> = (0..screens.count())
+        .map(|index| {
+            let screen = screens.objectAtIndex(index);
+            let bounds = screen.frame();
+            let visible = screen.visibleFrame();
+            crate::placement::CocoaScreen {
+                bounds: (
+                    bounds.origin.x,
+                    bounds.origin.y,
+                    bounds.size.width,
+                    bounds.size.height,
+                ),
+                visible: (
+                    visible.origin.x,
+                    visible.origin.y,
+                    visible.size.width,
+                    visible.size.height,
+                ),
+            }
+        })
+        .collect();
+    crate::placement::cocoa_activation_anchor(primary.size.height, cursor, &native)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn tray_activation_anchor() -> Option<crate::placement::ActivationAnchor> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn tray_activation_is_current(anchor: crate::placement::ActivationAnchor) -> bool {
+    macos_screen_anchor(anchor.cocoa_cursor).is_some_and(|current| current.area == anchor.area)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn tray_activation_is_current(_anchor: crate::placement::ActivationAnchor) -> bool {
+    false
+}
+
 /// Whether this platform's tray carries a native menu.
 ///
 /// The tray's **click** opens the pulldown, and on macOS a menu attached to

@@ -495,6 +495,88 @@ impl WorkArea {
     }
 }
 
+/// Click-time logical work area, not a native icon rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActivationAnchor {
+    pub area: WorkArea,
+    pub cursor_x: f32,
+    #[cfg(any(target_os = "macos", test))]
+    pub cocoa_cursor: (f64, f64),
+}
+
+impl ActivationAnchor {
+    pub fn position(self, size: (f32, f32), offset: Option<Offset>) -> LogicalPosition {
+        let desired = offset.map_or((self.cursor_x - size.0 / 2.0, self.area.top), |offset| {
+            self.area.place(offset, size, Anchor::TopRight)
+        });
+        let (x, y) = self.area.clamp(desired, size);
+        LogicalPosition::new(x, y)
+    }
+
+    pub fn pointer_x(self, panel_x: f32, width: f32) -> f32 {
+        (self.cursor_x - panel_x - 7.0).clamp(30.0, (width - 44.0).max(30.0))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy)]
+pub struct CocoaScreen {
+    pub bounds: (f64, f64, f64, f64),
+    pub visible: (f64, f64, f64, f64),
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn cocoa_activation_anchor(
+    primary_height: f64,
+    cursor: (f64, f64),
+    screens: &[CocoaScreen],
+) -> Option<ActivationAnchor> {
+    let (cx, cy) = cursor;
+    if !primary_height.is_finite() || primary_height <= 0.0 || !cx.is_finite() || !cy.is_finite() {
+        return None;
+    }
+    let screen = screens.iter().find(|screen| {
+        let (x, y, w, h) = screen.bounds;
+        [x, y, w, h].iter().all(|v| v.is_finite())
+            && w > 0.0
+            && h > 0.0
+            && cx >= x
+            && cx < x + w
+            && cy >= y
+            && cy < y + h
+    })?;
+    let (x, y, w, h) = screen.bounds;
+    let (vx, vy, vw, vh) = screen.visible;
+    if ![vx, vy, vw, vh].iter().all(|v| v.is_finite()) || vw <= 0.0 || vh <= 0.0 {
+        return None;
+    }
+    let left = vx.max(x) + f64::from(EDGE_MARGIN);
+    let right = (vx + vw).min(x + w) - f64::from(EDGE_MARGIN);
+    let bottom = vy.max(y) + f64::from(EDGE_MARGIN);
+    let top = (vy + vh).min(y + h) - f64::from(EDGE_MARGIN);
+    if right <= left || top <= bottom {
+        return None;
+    }
+    // Winit on macOS uses the primary screen's top as logical y=0.
+    let values = [left, primary_height - top, right - left, top - bottom, cx];
+    if !values
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
+    {
+        return None;
+    }
+    Some(ActivationAnchor {
+        area: WorkArea::new(
+            values[0] as f32,
+            values[1] as f32,
+            values[2] as f32,
+            values[3] as f32,
+        ),
+        cursor_x: values[4] as f32,
+        cocoa_cursor: cursor,
+    })
+}
+
 /// Which corner of the display the panel hangs from.
 ///
 /// Each platform constructs only one of the two — the top-trailing corner
@@ -560,19 +642,23 @@ pub const MIN_PANEL_SIZE: (f32, f32) = (360.0, 220.0);
 pub fn work_area(window: &slint::Window) -> Option<WorkArea> {
     use slint::winit_030::WinitWindowAccessor;
 
-    let scale = window.scale_factor();
-    if scale <= 0.0 {
-        return None;
-    }
-
     let bounds = window.with_winit_window(|native| {
         let monitor = native.current_monitor()?;
         let size = monitor.size();
         let position = monitor.position();
-        Some((position.x, position.y, size.width, size.height))
+        Some((
+            position.x,
+            position.y,
+            size.width,
+            size.height,
+            monitor.scale_factor() as f32,
+        ))
     })??;
 
-    let (x, y, width, height) = bounds;
+    let (x, y, width, height, scale) = bounds;
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
     let area = WorkArea::new(
         x as f32 / scale,
         y as f32 / scale,
@@ -661,6 +747,65 @@ pub fn panel_size(content: (f32, f32), area: Option<&WorkArea>) -> LogicalSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_anchor_uses_secondary_logical_visible_frame_without_dpi_scaling() {
+        let screens = [
+            CocoaScreen {
+                bounds: (0.0, 0.0, 1440.0, 900.0),
+                visible: (0.0, 0.0, 1440.0, 870.0),
+            },
+            CocoaScreen {
+                bounds: (-1920.0, -180.0, 1920.0, 1080.0),
+                visible: (-1880.0, -180.0, 1880.0, 1050.0),
+            },
+        ];
+        let anchor = cocoa_activation_anchor(900.0, (-1200.0, 890.0), &screens).unwrap();
+        assert_eq!(anchor.area, WorkArea::new(-1872.0, 38.0, 1864.0, 1034.0));
+        let position = anchor.position((420.0, 500.0), None);
+        assert_eq!((position.x, position.y), (-1410.0, 38.0));
+        assert!(anchor.area.holds((position.x, position.y), (420.0, 500.0)));
+        assert!(cocoa_activation_anchor(900.0, anchor.cocoa_cursor, &screens[..1]).is_none());
+    }
+
+    #[test]
+    fn click_anchor_clamps_edges_overflow_and_rejects_missing_screen() {
+        let screens = [CocoaScreen {
+            bounds: (0.0, 0.0, 1000.0, 600.0),
+            visible: (0.0, 40.0, 1000.0, 540.0),
+        }];
+        let anchor = cocoa_activation_anchor(600.0, (999.0, 599.0), &screens).unwrap();
+        let right = anchor.position((400.0, 400.0), None);
+        assert_eq!((right.x, right.y), (592.0, 28.0));
+        assert_eq!(anchor.pointer_x(right.x, 400.0), 356.0);
+        let left_anchor = cocoa_activation_anchor(600.0, (0.0, 599.0), &screens).unwrap();
+        let left = left_anchor.position((400.0, 400.0), None);
+        assert_eq!((left.x, left.y), (8.0, 28.0));
+        assert_eq!(left_anchor.pointer_x(left.x, 400.0), 30.0);
+        let oversized = anchor.position((2000.0, 1000.0), None);
+        assert_eq!((oversized.x, oversized.y), (8.0, 28.0));
+        assert!(cocoa_activation_anchor(600.0, (-1.0, 599.0), &screens).is_none());
+        assert!(cocoa_activation_anchor(600.0, (f64::NAN, 599.0), &screens).is_none());
+    }
+
+    #[test]
+    fn click_anchor_on_display_above_primary_has_negative_global_y() {
+        let screens = [
+            CocoaScreen {
+                bounds: (0.0, 0.0, 1440.0, 900.0),
+                visible: (0.0, 0.0, 1440.0, 870.0),
+            },
+            CocoaScreen {
+                bounds: (200.0, 900.0, 1600.0, 1000.0),
+                visible: (200.0, 900.0, 1600.0, 960.0),
+            },
+        ];
+        let anchor = cocoa_activation_anchor(900.0, (850.0, 1890.0), &screens).unwrap();
+        assert_eq!(anchor.area.top, -952.0);
+        let point = anchor.position((400.0, 300.0), None);
+        assert_eq!((point.x, point.y), (650.0, -952.0));
+        assert!(anchor.area.holds((point.x, point.y), (400.0, 300.0)));
+    }
 
     /// A 1920x1080 display with a 28-pixel shell strip at the top.
     fn area() -> WorkArea {

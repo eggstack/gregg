@@ -559,6 +559,9 @@ export component Pulldown inherits Window {
     /// The tray is at the top of the screen on macOS and Linux and at the
     /// bottom on Windows.
     in property <bool> pointer-at-top: true;
+    in property <length> pointer-override-x: -1px;
+    in property <bool> placement-customized: false;
+    callback reset-placement();
 
     /// The height of the pane's scrolling box.
     ///
@@ -889,7 +892,7 @@ export component Pulldown inherits Window {
     private property <length> pointer-width: 14px;
     private property <length> pointer-height: 7px;
     private property <length> pointer-inset: 16px;
-    private property <length> pointer-x: root.width - root.margin - root.pointer-inset - root.pointer-width;
+    private property <length> pointer-x: root.pointer-override-x >= 0px ? root.pointer-override-x : root.width - root.margin - root.pointer-inset - root.pointer-width;
 
     /// The width the panes get: the card without its padding.
     private property <length> pane-width: root.width - 2 * root.margin - 2 * root.pane-padding;
@@ -1583,6 +1586,12 @@ export component Pulldown inherits Window {
                         }
 
                         Link {
+                            label: "Reset";
+                            visible: root.placement-customized;
+                            activated => { root.reset-placement(); }
+                        }
+
+                        Link {
                             label: "About";
                             activated => {
                                 root.about-requested();
@@ -1610,7 +1619,7 @@ export component Pulldown inherits Window {
         // The base of both triangles sits on the card's edge, so the card's
         // outline runs into the pointer's outline instead of crossing it.
         Path {
-            visible: root.pointer-at-top;
+            visible: root.pointer-at-top && !root.placement-customized;
             x: root.pointer-x;
             y: root.margin - root.pointer-height;
             width: root.pointer-width;
@@ -1621,7 +1630,7 @@ export component Pulldown inherits Window {
         }
 
         Path {
-            visible: root.pointer-at-top;
+            visible: root.pointer-at-top && !root.placement-customized;
             x: root.pointer-x + 1px;
             y: root.margin - root.pointer-height + 2px;
             width: root.pointer-width - 2px;
@@ -1632,7 +1641,7 @@ export component Pulldown inherits Window {
         }
 
         Path {
-            visible: !root.pointer-at-top;
+            visible: !root.pointer-at-top && !root.placement-customized;
             x: root.pointer-x;
             y: root.height - root.margin;
             width: root.pointer-width;
@@ -1643,7 +1652,7 @@ export component Pulldown inherits Window {
         }
 
         Path {
-            visible: !root.pointer-at-top;
+            visible: !root.pointer-at-top && !root.placement-customized;
             x: root.pointer-x + 1px;
             y: root.height - root.margin;
             width: root.pointer-width - 2px;

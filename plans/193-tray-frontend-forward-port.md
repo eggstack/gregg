@@ -8,7 +8,8 @@ Forward-port the optional GUI from draft #4 at 70223e3 onto current main without
 - [ ] Native three-platform GUI build/test and ordinary seven core gates.
 - [ ] Actual bounded local-IPC recovery and non-healthy tray while disconnected.
 - [ ] Unified close/focus lifecycle and registered Linux tray host detection in the stacked candidate; native gate pending.
-- [ ] Real native placement and interactive desktop acceptance.
+- [ ] macOS click-time cursor-screen placement with real visible frame; native compile/interactive acceptance pending. Windows/Wayland corner fallback remains explicit.
+- [ ] Full multi-platform interactive desktop placement and menu-bar acceptance.
 - [ ] Current footprint and packaging qualification.
 
 No release, publication or deployment is authorized by this plan.
