@@ -2,14 +2,10 @@
 //! Remote strings are sanitized locally; missing facts and distinct truncation
 //! sources remain visibly distinct. Rules are in `architecture/gregg-client.md`.
 
-use std::fmt::Write as _;
-
 use ratatui::layout::Rect;
 use ratatui::Frame;
 
-use gregg_protocol::{
-    SchedulerJobStateV2, SchedulerJobV2, SchedulerLoadGateV2, SchedulerOutcomeV2,
-};
+use gregg_protocol::{SchedulerJobStateV2, SchedulerJobV2, SchedulerOutcomeV2};
 
 use crate::clientd::snapshot::SystemCronDto;
 use crate::cron::{CronCapability, CronRecord};
@@ -481,15 +477,7 @@ fn schedule_label(schedule: &str) -> String {
 
 /// The current scheduling state, in the fewest words that stay unambiguous.
 fn state_label(state: SchedulerJobStateV2) -> String {
-    match state {
-        SchedulerJobStateV2::Idle => "idle".to_owned(),
-        SchedulerJobStateV2::WaitingForSlot => "waiting for slot".to_owned(),
-        // Distinct words, not a colour: a delayed job and a running job must
-        // never read the same at a glance.
-        SchedulerJobStateV2::LoadHigh => "load delayed".to_owned(),
-        SchedulerJobStateV2::LoadUnavailable => "load unavailable".to_owned(),
-        SchedulerJobStateV2::Running => "running".to_owned(),
-    }
+    crate::cron::state_label(state)
 }
 
 /// Next run or elapsed duration, whichever the state implies.
@@ -526,68 +514,7 @@ fn state_detail(job: &SchedulerJobV2) -> Option<String> {
 /// idle row renders `>`, never a fixed `<=`. A missing reading is always
 /// spelled unavailable — never zero, and never a numeric comparison.
 fn load_gate_label(job: &SchedulerJobV2) -> Option<String> {
-    let gate: &SchedulerLoadGateV2 = job.load.as_ref()?;
-    let window = inert(&gate.window);
-    let max = format!("max {:.2}", gate.threshold);
-    let unavailable = || format!("load{window} unavailable ({max})");
-    let relation = |observed: f32| {
-        if observed > gate.threshold {
-            ">"
-        } else {
-            "<="
-        }
-    };
-    let mut text = match (job.state, gate.observed) {
-        (SchedulerJobStateV2::LoadHigh, Some(observed)) => {
-            format!(
-                "load{window} {observed:.2} {} {:.2}",
-                relation(observed),
-                gate.threshold
-            )
-        }
-        // Admitted under the gate it was started with.
-        (SchedulerJobStateV2::Running, Some(observed)) => {
-            format!(
-                "start load{window} {observed:.2} {} {:.2}",
-                relation(observed),
-                gate.threshold
-            )
-        }
-        // Idle and slot-waiting rows carry the *previous* gate's observation.
-        // "last gate" says so, rather than presenting an old reading as the
-        // machine's current load.
-        (SchedulerJobStateV2::Idle | SchedulerJobStateV2::WaitingForSlot, Some(observed)) => {
-            format!(
-                "last gate load{window} {observed:.2} {} {:.2}",
-                relation(observed),
-                gate.threshold
-            )
-        }
-        (SchedulerJobStateV2::Running, None) => {
-            format!("start load{window} unavailable ({max})")
-        }
-        (SchedulerJobStateV2::Idle | SchedulerJobStateV2::WaitingForSlot, None) => {
-            format!("last gate load{window} unavailable ({max})")
-        }
-        // No reading in any state, including the one that gates on load: there
-        // is no comparison to make, and `— > 8.00` is not one.
-        (SchedulerJobStateV2::LoadHigh | SchedulerJobStateV2::LoadUnavailable, _) => unavailable(),
-    };
-    // The retry context belongs to the *job*, not the gate, and is only
-    // meaningful while a load delay is actually in force. It is appended last
-    // so it is the first thing dropped on a narrow terminal.
-    if matches!(
-        job.state,
-        SchedulerJobStateV2::LoadHigh | SchedulerJobStateV2::LoadUnavailable
-    ) {
-        match job.next_retry_unix_ms {
-            Some(retry) => {
-                let _ = write!(text, " retry {}", countdown_to(retry));
-            }
-            None => text.push_str(" retry pending"),
-        }
-    }
-    Some(text)
+    crate::cron::load_gate_label(job, crate::state::now_unix_ms())
 }
 
 /// The header above the selected job's history.
@@ -689,16 +616,7 @@ fn stream_lines(record: &CronRecord, stream: Stream, depth: usize) -> Vec<String
 
 /// A terminal outcome, named in words rather than by enum spelling.
 fn outcome_label(outcome: SchedulerOutcomeV2) -> String {
-    match outcome {
-        SchedulerOutcomeV2::Success => "ok".to_owned(),
-        SchedulerOutcomeV2::Failed => "failed".to_owned(),
-        SchedulerOutcomeV2::SpawnFailed => "spawn failed".to_owned(),
-        SchedulerOutcomeV2::WaitFailed => "wait failed".to_owned(),
-        // A load-expired occurrence is a real terminal record even though no
-        // child ever ran, so it is named rather than omitted.
-        SchedulerOutcomeV2::LoadExpired => "load expired".to_owned(),
-        SchedulerOutcomeV2::Cancelled => "cancelled".to_owned(),
-    }
+    crate::cron::outcome_label(outcome)
 }
 
 /// Rows one record costs: its headline plus exactly the output lines
@@ -766,25 +684,7 @@ fn civil_from_days(days: i64) -> (u32, u32) {
 /// Crate-visible so the `EggPool` footer reports an age in the same units and
 /// with the same ladder instead of inventing a second one.
 pub(crate) fn duration_label(millis: u64) -> String {
-    const SECOND: u64 = 1_000;
-    const MINUTE: u64 = 60 * SECOND;
-    const HOUR: u64 = 60 * MINUTE;
-    const DAY: u64 = 24 * HOUR;
-    if millis < SECOND {
-        format!("{millis}ms")
-    } else if millis < MINUTE {
-        // Integer arithmetic rather than a float cast: a `u64` millisecond
-        // count does not fit an `f64` mantissa exactly, and pedantic rightly
-        // objects. The tenths are derived by division instead.
-        let tenths = millis.saturating_mul(10) / SECOND;
-        format!("{}.{}s", tenths / 10, tenths % 10)
-    } else if millis < HOUR {
-        format!("{}m{:02}s", millis / MINUTE, (millis % MINUTE) / SECOND)
-    } else if millis < DAY {
-        format!("{}h{:02}m", millis / HOUR, (millis % HOUR) / MINUTE)
-    } else {
-        format!("{}d{:02}h", millis / DAY, (millis % DAY) / HOUR)
-    }
+    crate::cron::duration_label(millis)
 }
 
 /// How long ago a state began, in whole units.
@@ -794,29 +694,18 @@ pub(crate) fn duration_label(millis: u64) -> String {
 /// underflowing. A saturated zero is a visibly wrong duration; a wrapped
 /// `u64` would be an absurd one.
 fn elapsed_since(unix_ms: u64) -> String {
-    duration_label(crate::state::now_unix_ms().saturating_sub(unix_ms))
+    crate::cron::elapsed_since(unix_ms, crate::state::now_unix_ms())
 }
-
-/// What a due instant that has already passed reads as.
-///
-/// A word, not a saturated `0ms`. `next 0ms` states a confident duration for a
-/// schedule the daemon has not run yet, which is the fabricated-value class
-/// this pane exists to avoid; "due" is the relation that actually holds.
-const DUE: &str = "due";
 
 /// How long until a scheduled instant, in whole units.
 ///
 /// Unlike [`elapsed_since`], a past instant here is not clock skew that degrades
 /// to a small number — it is the ordinary reading of a schedule whose time has
-/// come, possibly by hours. It reads [`DUE`] rather than a countdown, so the row
+/// come, possibly by hours. It reads `due` rather than a countdown, so the row
 /// says the relation it means instead of a `0ms` that implies the job is about
 /// to start.
 fn countdown_to(unix_ms: u64) -> String {
-    let now = crate::state::now_unix_ms();
-    if unix_ms <= now {
-        return DUE.to_owned();
-    }
-    duration_label(unix_ms - now)
+    crate::cron::countdown_to(unix_ms, crate::state::now_unix_ms())
 }
 
 /// One plain `label  value` line, for the "nothing here" cases.
@@ -836,7 +725,7 @@ mod tests {
     use super::*;
     use gregg_protocol::{
         SchedulerEpochV2, SchedulerHistoryV2, SchedulerJobHistoryV2, SchedulerJobStateV2,
-        SchedulerJobV2, SchedulerOutcomeV2, SchedulerOutputV2,
+        SchedulerJobV2, SchedulerLoadGateV2, SchedulerOutcomeV2, SchedulerOutputV2,
     };
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
