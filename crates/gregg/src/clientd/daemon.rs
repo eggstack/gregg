@@ -1908,7 +1908,7 @@ pub(crate) mod test_support {
                 match attached.frames.next().await {
                     #[cfg(unix)]
                     Ok(FrontendFrame::ShuttingDown) => saw_shutdown = true,
-                    Ok(FrontendFrame::Snapshot(_)) | Ok(FrontendFrame::ControlAck { .. }) => {}
+                    Ok(FrontendFrame::Snapshot(_) | FrontendFrame::ControlAck { .. }) => {}
                     Err(crate::clientd::FrontError::Disconnected) => break,
                     other => panic!("unexpected shutdown result: {other:?}"),
                 }
