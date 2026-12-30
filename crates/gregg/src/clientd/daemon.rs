@@ -666,26 +666,34 @@ impl Engine {
             return false;
         }
         let mut changed = false;
-        // The fleet must carry the window the worker is actually driven with on
-        // *every* path that changes it, not only on the request path. A
-        // disconnect has no request of its own, so this is where a departing
-        // frontend's removal actually lands: without it the converged period
-        // moves while `fleet.eggpool.period` stays on the old one, and the
-        // reducer then rejects every result the worker fetches — the pane
-        // freezes and the worker burns a request per interval, all discarded.
-        if fleet.set_eggpool_period(desired.period) {
-            // A new window needs a fresh worker generation, or the worker
-            // returns the previous generation's result and the reducer rejects
-            // it as stale. Whether the pane is active comes from the converged
-            // reduction, never from one frontend's request.
+        // The fleet must carry both the window the worker is actually driven
+        // with and whether any frontend still holds the pane open on *every*
+        // path that changes them, not only on the request path. A disconnect
+        // has no request of its own, so this is where a departing frontend's
+        // removal actually lands: without the window the reducer rejects every
+        // result the worker fetches, and without the active transition the
+        // last disconnect left the pane `Refreshing` with nothing able to
+        // resolve it while an in-flight result for the old generation was
+        // still accepted.
+        let period_changed = fleet.set_eggpool_period(desired.period);
+        let active_changed = self
+            .converged
+            .is_some_and(|previous| previous.active != desired.active);
+        if period_changed || active_changed {
+            // A new window or a converge to inactive needs a fresh worker
+            // generation, or the worker returns the previous generation's
+            // result and the reducer accepts it as current. Whether the pane
+            // is active comes from the converged reduction, never from one
+            // frontend's request.
             fleet.begin_eggpool_request(desired.active);
             // Those mutations are what frontends read — the converged period,
             // the cleared summary and error, and the `Refreshing`/`Idle`
             // request state — so moving them is a publication in its own right.
             // A departing frontend has no request of its own, so this is the
-            // only path on which a disconnect's period change can reach the
-            // surviving pane; reporting "nothing changed" here left it showing
-            // statistics for a window the daemon had stopped fetching.
+            // only path on which a disconnect's period *or* active change can
+            // reach the surviving pane; reporting "nothing changed" here left
+            // it showing statistics the daemon had stopped fetching or a
+            // `Refreshing` state no worker would ever resolve.
             changed = true;
         }
         // Derive what to publish *after* the fleet updates, so the worker is
@@ -2472,6 +2480,157 @@ mod tests {
         assert!(
             !engine.reduce_intents(&mut fleet, &hub),
             "the next tick must have nothing to republish"
+        );
+    }
+
+    /// The last frontend leaving deactivates the worker generation.
+    ///
+    /// A disconnect removes its intent without any request of its own, so
+    /// `reduce_intents` is the only place the transition lands. When the
+    /// period did not also change, the old code only reacted to a window
+    /// change: the fleet stayed `Refreshing` with no worker result coming to
+    /// resolve it, and a result already in flight for the old generation was
+    /// still accepted after the pane had closed.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_last_frontend_disconnect_deactivates_and_rejects_stale_results() {
+        let dir = TempDir::new("last-frontend");
+        let store = write_empty_config(&dir);
+        let entry = crate::config::EggpoolEntry {
+            id: "pool".into(),
+            host: "127.0.0.1".into(),
+            // A closed port: the worker runs and fails fast, so this stays a
+            // test of the daemon's bookkeeping rather than of the network.
+            port: 1,
+            scheme: crate::config::EggpoolScheme::Http,
+            name: None,
+            api_key_env: None,
+        };
+        let mut config = store.load_existing().expect("loads");
+        config.eggpool = Some(entry.clone());
+        store.write(&config).expect("writes");
+        let (snapshots, _) = watch::channel(
+            encode_document(
+                &FleetState::from_config(&config),
+                1,
+                &CronIntents::default(),
+            )
+            .expect("encodes"),
+        );
+        let (requests, _request_rx) = mpsc::channel(1);
+        let hub = Arc::new(Hub {
+            snapshots,
+            requests,
+            intents: Arc::new(Mutex::new(EggpoolIntents::default())),
+            cron_intents: Arc::new(Mutex::new(CronIntents::default())),
+            cron_endpoints: Arc::new(Mutex::new(Vec::new())),
+            cron_reload: Arc::new(Notify::new()),
+            cron_timeout: Arc::new(AtomicU64::new(1000)),
+            daemon_id: "test".to_owned(),
+            shutdown: CancellationToken::new(),
+        });
+        let mut fleet = FleetState::from_config(&config);
+        let worker = eggpool::spawn_worker(
+            eggpool::EggpoolClient::new(Duration::from_secs(1)),
+            entry.clone(),
+            CancellationToken::new(),
+        );
+        let initial = fleet
+            .eggpool_desired_state(&EggpoolIntents::default())
+            .expect("the configured entry has a desired state");
+        let mut engine = Engine {
+            generation: 0,
+            converged: Some(initial),
+            eggpool_worker: Some(EggpoolWorkerHandle {
+                endpoint: entry,
+                timeout: Duration::from_secs(1),
+                control: worker.control,
+            }),
+            eggpool_client: eggpool::EggpoolClient::new(Duration::from_secs(1)),
+            cron_dirty: false,
+            cron_revision: 0,
+            store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
+        };
+
+        // One frontend opens the pane: activation starts a request.
+        hub.with_intents(|intents| intents.set(1, true, EggpoolPeriod::Hour));
+        assert!(
+            engine.reduce_intents(&mut fleet, &hub),
+            "opening the pane is a publication in its own right"
+        );
+        assert_eq!(
+            fleet.eggpool.as_ref().map(|state| state.worker_state),
+            Some(crate::state::EggpoolWorkerState::Refreshing),
+            "an active pane awaits a worker result"
+        );
+        let active_generation = fleet
+            .eggpool_request()
+            .map(|(_, generation)| generation)
+            .expect("the pane is configured");
+        assert_eq!(
+            active_generation, 1,
+            "one active transition consumes exactly one generation"
+        );
+
+        // The last frontend disconnects: the period is unchanged, so the old
+        // period-only check skipped the transition entirely.
+        hub.with_intents(|intents| intents.remove(1));
+        assert!(
+            engine.reduce_intents(&mut fleet, &hub),
+            "deactivation is a publication in its own right"
+        );
+        let posture = fleet.eggpool.as_ref().expect("still configured");
+        assert_eq!(
+            posture.worker_state,
+            crate::state::EggpoolWorkerState::Idle,
+            "no worker result can arrive to resolve a closed pane"
+        );
+        assert_eq!(
+            posture.period,
+            EggpoolPeriod::Hour,
+            "the disconnect did not change the window"
+        );
+        assert_eq!(
+            posture.request_generation,
+            active_generation + 1,
+            "deactivation bumps the generation so in-flight work is superseded"
+        );
+        let intents = hub.with_intents(|guard| guard.clone());
+        assert_eq!(
+            engine.converged,
+            fleet.eggpool_desired_state(&intents),
+            "the memo records the deactivated generation the worker was driven with"
+        );
+        assert!(
+            !engine.reduce_intents(&mut fleet, &hub),
+            "a settled deactivated pane must not republish on the next tick"
+        );
+
+        // A result the worker fetched before the disconnect still carries the
+        // old generation and must not be accepted into a closed pane.
+        let now = std::time::Instant::now();
+        let stale = eggpool::EggpoolResult {
+            generation: active_generation,
+            period: EggpoolPeriod::Hour,
+            started_at: now,
+            completed_at: now,
+            summary: eggpool::EggpoolFetchOutcome::Timeout,
+            health: eggpool::EggpoolHealthFetchOutcome::Unsupported,
+        };
+        assert!(
+            !fleet.apply_eggpool_result_changed(&stale),
+            "a pre-deactivation result is rejected as superseded"
+        );
+        let posture = fleet.eggpool.as_ref().expect("still configured");
+        assert_eq!(
+            posture.worker_state,
+            crate::state::EggpoolWorkerState::Idle,
+            "the stale result leaves the closed pane idle"
+        );
+        assert!(
+            posture.last_attempt_at.is_none(),
+            "the stale result never lands in the closed pane"
         );
     }
 

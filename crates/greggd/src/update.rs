@@ -137,24 +137,59 @@ fn decide_unix_update_lifecycle(
 /// `Stopped`/`StopPending` replace without an automatic restart
 /// (`StopPending` still waits for stopped before replacement). Missing or
 /// unparseable executable identity fails closed.
+/// Exact-executable ownership of one Windows SCM registration.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsScmOwnership {
+    /// No `greggd` registration exists.
+    NotInstalled,
+    /// Registered image is the exact invoked executable.
+    Owned,
+    /// Registered image is a different executable.
+    Foreign,
+    /// Registered but its image path cannot be parsed.
+    Unknown,
+}
+
+/// Pure ownership classification for a Windows SCM registration.
+///
+/// `NotInstalled` wins over a missing image path: absence is positive
+/// evidence, while a present registration without a parseable image is
+/// `Unknown` and must fail closed.
+#[cfg(any(target_os = "windows", test))]
+fn windows_scm_ownership(registration: &ServiceRegistration, exe: &Path) -> WindowsScmOwnership {
+    if registration.state == ServiceState::NotInstalled {
+        return WindowsScmOwnership::NotInstalled;
+    }
+    match registration.executable_path.as_deref() {
+        Some(target) if gregg_update::uninstall::paths_equivalent(target, exe) => {
+            WindowsScmOwnership::Owned
+        }
+        Some(_) => WindowsScmOwnership::Foreign,
+        None => WindowsScmOwnership::Unknown,
+    }
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn decide_windows_update_lifecycle(
     registration: &ServiceRegistration,
     exe: &Path,
 ) -> Result<UpdateLifecycle, String> {
-    if registration.state == ServiceState::NotInstalled {
-        return Ok(UpdateLifecycle::Stopped);
-    }
-    let Some(target) = registration.executable_path.as_deref() else {
-        return Err("Windows SCM executable ownership is unknown; refusing update".to_string());
-    };
-    if !gregg_update::uninstall::paths_equivalent(target, exe) {
-        return Ok(UpdateLifecycle::ForeignPreserved);
-    }
-    match registration.state {
-        ServiceState::Running | ServiceState::StartPending => Ok(UpdateLifecycle::ManagedRunning),
-        ServiceState::Stopped | ServiceState::StopPending => Ok(UpdateLifecycle::ManagedStopped),
-        ServiceState::NotInstalled => Ok(UpdateLifecycle::Stopped),
+    match windows_scm_ownership(registration, exe) {
+        WindowsScmOwnership::NotInstalled => Ok(UpdateLifecycle::Stopped),
+        WindowsScmOwnership::Unknown => {
+            Err("Windows SCM executable ownership is unknown; refusing update".to_string())
+        }
+        WindowsScmOwnership::Foreign => Ok(UpdateLifecycle::ForeignPreserved),
+        WindowsScmOwnership::Owned => match registration.state {
+            ServiceState::Running | ServiceState::StartPending => {
+                Ok(UpdateLifecycle::ManagedRunning)
+            }
+            ServiceState::Stopped | ServiceState::StopPending => {
+                Ok(UpdateLifecycle::ManagedStopped)
+            }
+            ServiceState::NotInstalled => Ok(UpdateLifecycle::Stopped),
+        },
     }
 }
 
@@ -163,13 +198,97 @@ fn decide_windows_update_lifecycle(
 /// candidate preparation.
 #[cfg(any(target_os = "windows", test))]
 fn is_owned_windows_registration(registration: &ServiceRegistration, exe: &Path) -> bool {
-    if registration.state == ServiceState::NotInstalled {
-        return false;
+    windows_scm_ownership(registration, exe) == WindowsScmOwnership::Owned
+}
+
+/// SCM action required by the Windows quiesce gate.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowsQuiesceAction {
+    /// Perform zero SCM mutation.
+    None,
+    /// Stop (or wait for) the owned service, then re-query before replacing.
+    Stop,
+}
+
+/// Pure Windows quiesce transition from the lifecycle observed after candidate
+/// preparation plus a fresh SCM registration.
+///
+/// Returns the SCM action and the lifecycle that `run_update` must carry into
+/// replacement and restart:
+/// - a previously owned registration that changed to foreign/unknown refuses
+///   before any mutation;
+/// - a registration that was never owned (`ForeignPreserved`/`Stopped`) does
+///   zero SCM mutation and keeps its disposition;
+/// - owned `Running`/`StartPending` stops and stays `ManagedRunning`;
+/// - owned `StopPending` waits for stopped and becomes `ManagedStopped`;
+/// - owned `Stopped` does zero mutation and becomes `ManagedStopped`.
+#[cfg(any(target_os = "windows", test))]
+fn decide_windows_quiesce(
+    prepared: UpdateLifecycle,
+    registration: &ServiceRegistration,
+    exe: &Path,
+) -> Result<(WindowsQuiesceAction, UpdateLifecycle), String> {
+    let ownership = windows_scm_ownership(registration, exe);
+    let prepared_owned = matches!(
+        prepared,
+        UpdateLifecycle::ManagedRunning | UpdateLifecycle::ManagedStopped
+    );
+    match ownership {
+        WindowsScmOwnership::NotInstalled => {
+            Ok((WindowsQuiesceAction::None, UpdateLifecycle::Stopped))
+        }
+        WindowsScmOwnership::Foreign if prepared_owned => Err(
+            "Windows SCM registration changed from owned to foreign during update; refusing update before mutation"
+                .to_string(),
+        ),
+        WindowsScmOwnership::Unknown if prepared_owned => Err(
+            "Windows SCM executable ownership became unknown during update; refusing update before mutation"
+                .to_string(),
+        ),
+        WindowsScmOwnership::Foreign | WindowsScmOwnership::Unknown => {
+            Ok((WindowsQuiesceAction::None, prepared))
+        }
+        WindowsScmOwnership::Owned => match registration.state {
+            ServiceState::Running | ServiceState::StartPending => {
+                Ok((WindowsQuiesceAction::Stop, UpdateLifecycle::ManagedRunning))
+            }
+            ServiceState::StopPending => {
+                Ok((WindowsQuiesceAction::Stop, UpdateLifecycle::ManagedStopped))
+            }
+            ServiceState::Stopped => {
+                Ok((WindowsQuiesceAction::None, UpdateLifecycle::ManagedStopped))
+            }
+            ServiceState::NotInstalled => {
+                Ok((WindowsQuiesceAction::None, UpdateLifecycle::Stopped))
+            }
+        },
     }
-    registration
-        .executable_path
-        .as_deref()
-        .is_some_and(|target| gregg_update::uninstall::paths_equivalent(target, exe))
+}
+
+/// Pure post-stop ownership verification for the Windows quiesce gate.
+///
+/// The service must still be owned (or have disappeared) after the stop; an
+/// owned-to-foreign/unknown transition while stopping refuses replacement.
+/// A disappeared registration proceeds unmanaged (`Stopped`).
+#[cfg(any(target_os = "windows", test))]
+fn verify_windows_post_stop_ownership(
+    expected: UpdateLifecycle,
+    registration: &ServiceRegistration,
+    exe: &Path,
+) -> Result<UpdateLifecycle, String> {
+    match windows_scm_ownership(registration, exe) {
+        WindowsScmOwnership::NotInstalled => Ok(UpdateLifecycle::Stopped),
+        WindowsScmOwnership::Owned => Ok(expected),
+        WindowsScmOwnership::Foreign => Err(
+            "Windows SCM registration changed from owned to foreign while stopping the service; refusing update before replacement"
+                .to_string(),
+        ),
+        WindowsScmOwnership::Unknown => Err(
+            "Windows SCM executable ownership became unknown while stopping the service; refusing update before replacement"
+                .to_string(),
+        ),
+    }
 }
 
 /// Outcome of a successful `greggd update` invocation.
@@ -317,17 +436,14 @@ fn rerun_restart_command(exe: &Path, config_path: &Path, explicit: bool) -> Stri
     }
     #[cfg(windows)]
     {
+        let exe = gregg_update::windows_shell_quote(exe);
         if explicit {
             format!(
-                "run from an Administrator terminal/PowerShell: \"{}\" restart --config \"{}\"",
-                exe.display(),
-                config_path.display()
+                "run from an Administrator terminal/PowerShell: {exe} restart --config {}",
+                gregg_update::windows_shell_quote(config_path)
             )
         } else {
-            format!(
-                "run from an Administrator terminal/PowerShell: \"{}\" restart",
-                exe.display()
-            )
+            format!("run from an Administrator terminal/PowerShell: {exe} restart")
         }
     }
 }
@@ -339,7 +455,8 @@ fn rerun_restart_command(exe: &Path, config_path: &Path, explicit: bool) -> Stri
 /// Prints progress to stderr and returns an outcome or error.
 pub fn run_update(config_path: &Path, explicit: bool) -> Result<UpdateOutcome, UpdateError> {
     // Fail fast on permission before any network I/O.
-    let (_exe_path, original_exe) = gregg_update::preflight_exe_writable(PROGRAM)?;
+    let config_hint = explicit.then_some(config_path);
+    let (_exe_path, original_exe) = gregg_update::preflight_exe_writable(PROGRAM, config_hint)?;
 
     let spec = update_spec();
     let plan = gregg_update::resolve_plan(&spec)?;
@@ -370,7 +487,7 @@ pub fn run_update(config_path: &Path, explicit: bool) -> Result<UpdateOutcome, U
     let lifecycle = {
         let post = crate::service::platform_service_manager()
             .query_registration()
-            .map_err(|error| windows_ownership_error(&error))?;
+            .map_err(|error| windows_ownership_error(&original_exe, config_hint, &error))?;
         let lifecycle =
             decide_windows_update_lifecycle(&post, &original_exe).map_err(UpdateError::Io)?;
         // An owned-to-foreign/unknown transition across the (potentially
@@ -396,8 +513,8 @@ pub fn run_update(config_path: &Path, explicit: bool) -> Result<UpdateOutcome, U
     };
 
     #[cfg(target_os = "windows")]
-    quiesce_windows_service_if_needed(&original_exe, lifecycle)?;
-    gregg_update::stage::replace_current_exe(staged.path(), PROGRAM)?;
+    let lifecycle = quiesce_windows_service_if_needed(&original_exe, lifecycle, config_hint)?;
+    gregg_update::stage::replace_current_exe(staged.path(), PROGRAM, config_hint)?;
     eprintln!(
         "Replaced {PROGRAM} binary {current} -> {latest} via {}",
         if from_cargo { "Cargo" } else { "GitHub binary" }
@@ -498,73 +615,89 @@ fn observe_unix_lifecycle(
 #[cfg(target_os = "windows")]
 fn quiesce_windows_service_if_needed(
     exe: &Path,
-    lifecycle: UpdateLifecycle,
-) -> Result<(), UpdateError> {
+    prepared: UpdateLifecycle,
+    config: Option<&Path>,
+) -> Result<UpdateLifecycle, UpdateError> {
     // Revalidate ownership immediately before any service mutation: only an
-    // exact-owned running service may be stopped. The registration is
-    // re-queried here rather than reused from the post-preparation read, so
-    // an owned-to-foreign/unknown transition during the replacement window
-    // cannot make this stop a foreign service. Foreign, unmanaged, and
-    // stopped dispositions perform zero SCM mutation.
+    // exact-owned service may be stopped. The registration is re-queried
+    // here rather than reused from the post-preparation read, so an
+    // owned-to-foreign/unknown transition during the candidate window cannot
+    // make this stop a foreign service. Foreign, unknown, and not-installed
+    // dispositions perform zero SCM mutation.
     let registration = crate::service::platform_service_manager()
         .query_registration()
-        .map_err(|error| windows_ownership_error(&error))?;
-    let owned = registration
-        .executable_path
-        .as_deref()
-        .is_some_and(|target| gregg_update::uninstall::paths_equivalent(target, exe));
-    match (lifecycle, registration.state, owned) {
-        (
-            UpdateLifecycle::ManagedRunning,
-            ServiceState::Running | ServiceState::StartPending,
-            true,
-        ) => {
-            eprintln!("Stopping owned Windows service after candidate verification...");
-            crate::service::platform_service_manager()
-                .stop()
-                .map_err(|error| {
-                    let message = error.to_string();
-                    if message.to_ascii_lowercase().contains("access denied")
-                        || message.to_ascii_lowercase().contains("permission")
-                    {
-                        UpdateError::PermissionDenied {
-                            message: format!("failed to stop service: {message}"),
-                            elevated: "run as Administrator: greggd update".to_string(),
-                        }
-                    } else {
-                        UpdateError::RestartFailed(format!(
-                            "failed to stop Windows service before replacement: {message}"
-                        ))
-                    }
-                })?;
-            Ok(())
+        .map_err(|error| windows_ownership_error(exe, config, &error))?;
+    let (action, lifecycle) =
+        decide_windows_quiesce(prepared, &registration, exe).map_err(UpdateError::Io)?;
+    if action == WindowsQuiesceAction::None {
+        return Ok(lifecycle);
+    }
+
+    if lifecycle == UpdateLifecycle::ManagedRunning {
+        eprintln!("Stopping owned Windows service after candidate verification...");
+        crate::service::platform_service_manager()
+            .stop()
+            .map_err(|error| {
+                windows_stop_error(
+                    exe,
+                    config,
+                    &error,
+                    "failed to stop service",
+                    "failed to stop Windows service before replacement",
+                )
+            })?;
+    } else {
+        // The service was already transitioning down (or stopped after
+        // preparation); wait for stopped before replacement and do not
+        // restart merely because it was pending.
+        eprintln!("Waiting for owned Windows service to reach stopped...");
+        crate::service::platform_service_manager()
+            .stop()
+            .map_err(|error| {
+                windows_stop_error(
+                    exe,
+                    config,
+                    &error,
+                    "failed to wait for service stop",
+                    "failed to wait for Windows service stop before replacement",
+                )
+            })?;
+    }
+
+    // Re-query after the stop so an owned-to-foreign/unknown transition
+    // during the stop window cannot replace or restart a foreign service.
+    let post = crate::service::platform_service_manager()
+        .query_registration()
+        .map_err(|error| windows_ownership_error(exe, config, &error))?;
+    verify_windows_post_stop_ownership(lifecycle, &post, exe).map_err(UpdateError::Io)
+}
+
+/// Platform-correct elevated rerun hint for a Windows update permission
+/// failure, delegating quoting and platform wording to the shared helper.
+#[cfg(any(target_os = "windows", test))]
+fn windows_update_hint(exe: &Path, config: Option<&Path>) -> String {
+    gregg_update::elevated_rerun_command(exe, "update", config)
+}
+
+/// Map a Windows SCM stop failure onto the update error taxonomy, naming the
+/// exact elevated rerun through the shared quoting helper.
+#[cfg(target_os = "windows")]
+fn windows_stop_error(
+    exe: &Path,
+    config: Option<&Path>,
+    error: &crate::service::ServiceError,
+    context: &str,
+    fallback_context: &str,
+) -> UpdateError {
+    let message = error.to_string();
+    let lowercase = message.to_ascii_lowercase();
+    if lowercase.contains("access denied") || lowercase.contains("permission") {
+        UpdateError::PermissionDenied {
+            message: format!("{context}: {message}"),
+            elevated: windows_update_hint(exe, config),
         }
-        (UpdateLifecycle::ManagedStopped, ServiceState::StopPending, true) => {
-            // The service was already transitioning down; wait for stopped
-            // before replacement and do not restart merely because it was
-            // pending.
-            eprintln!("Waiting for owned Windows service to reach stopped...");
-            crate::service::platform_service_manager()
-                .stop()
-                .map_err(|error| {
-                    let message = error.to_string();
-                    if message.to_ascii_lowercase().contains("access denied")
-                        || message.to_ascii_lowercase().contains("permission")
-                    {
-                        UpdateError::PermissionDenied {
-                            message: format!("failed to wait for service stop: {message}"),
-                            elevated: "run as Administrator: greggd update".to_string(),
-                        }
-                    } else {
-                        UpdateError::RestartFailed(format!(
-                            "failed to wait for Windows service stop before replacement: {message}"
-                        ))
-                    }
-                })?;
-            Ok(())
-        }
-        // Owned stopped, unmanaged, and foreign paths: zero SCM mutation.
-        _ => Ok(()),
+    } else {
+        UpdateError::RestartFailed(format!("{fallback_context}: {message}"))
     }
 }
 
@@ -573,14 +706,17 @@ fn quiesce_windows_service_if_needed(
 /// A query that cannot answer must never be treated as "not owned": refusing
 /// is the fail-closed answer for both permission and unknown conditions.
 #[cfg(target_os = "windows")]
-fn windows_ownership_error(error: &crate::service::ServiceError) -> UpdateError {
+fn windows_ownership_error(
+    exe: &Path,
+    config: Option<&Path>,
+    error: &crate::service::ServiceError,
+) -> UpdateError {
     let message = error.to_string();
-    if message.to_ascii_lowercase().contains("access denied")
-        || message.to_ascii_lowercase().contains("permission")
-    {
+    let lowercase = message.to_ascii_lowercase();
+    if lowercase.contains("access denied") || lowercase.contains("permission") {
         UpdateError::PermissionDenied {
             message: format!("failed to query Windows service ownership: {message}"),
-            elevated: "run as Administrator: greggd update".to_string(),
+            elevated: windows_update_hint(exe, config),
         }
     } else {
         UpdateError::Io(format!(
@@ -1113,5 +1249,224 @@ mod tests {
                 "{lifecycle} must restart"
             );
         }
+    }
+
+    // ── Windows quiesce ownership transitions (pure, run everywhere) ──
+
+    fn win_reg(state: ServiceState, image: Option<&str>) -> ServiceRegistration {
+        ServiceRegistration {
+            state,
+            executable_path: image.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn windows_ownership_classifies_not_installed_owned_foreign_unknown() {
+        let exe = Path::new("C:\\Gregg\\greggd.exe");
+        assert_eq!(
+            windows_scm_ownership(&win_reg(ServiceState::NotInstalled, None), exe),
+            WindowsScmOwnership::NotInstalled
+        );
+        assert_eq!(
+            windows_scm_ownership(
+                &win_reg(ServiceState::Running, Some("C:\\Gregg\\greggd.exe")),
+                exe
+            ),
+            WindowsScmOwnership::Owned
+        );
+        assert_eq!(
+            windows_scm_ownership(
+                &win_reg(ServiceState::Running, Some("C:\\Other\\greggd.exe")),
+                exe
+            ),
+            WindowsScmOwnership::Foreign
+        );
+        assert_eq!(
+            windows_scm_ownership(&win_reg(ServiceState::Stopped, None), exe),
+            WindowsScmOwnership::Unknown
+        );
+    }
+
+    #[test]
+    fn windows_quiesce_owned_running_stops_and_keeps_restart_intent() {
+        let exe = Path::new("C:\\Gregg\\greggd.exe");
+        for state in [ServiceState::Running, ServiceState::StartPending] {
+            assert_eq!(
+                decide_windows_quiesce(
+                    UpdateLifecycle::ManagedRunning,
+                    &win_reg(state, Some("C:\\Gregg\\greggd.exe")),
+                    exe
+                ),
+                Ok((WindowsQuiesceAction::Stop, UpdateLifecycle::ManagedRunning))
+            );
+        }
+    }
+
+    #[test]
+    fn windows_quiesce_stopped_to_running_stops_and_restarts() {
+        let exe = Path::new("C:\\Gregg\\greggd.exe");
+        assert_eq!(
+            decide_windows_quiesce(
+                UpdateLifecycle::ManagedStopped,
+                &win_reg(ServiceState::Running, Some("C:\\Gregg\\greggd.exe")),
+                exe
+            ),
+            Ok((WindowsQuiesceAction::Stop, UpdateLifecycle::ManagedRunning))
+        );
+    }
+
+    #[test]
+    fn windows_quiesce_running_to_stopped_does_not_resurrect() {
+        let exe = Path::new("C:\\Gregg\\greggd.exe");
+        assert_eq!(
+            decide_windows_quiesce(
+                UpdateLifecycle::ManagedRunning,
+                &win_reg(ServiceState::Stopped, Some("C:\\Gregg\\greggd.exe")),
+                exe
+            ),
+            Ok((WindowsQuiesceAction::None, UpdateLifecycle::ManagedStopped))
+        );
+    }
+
+    #[test]
+    fn windows_quiesce_stop_pending_waits_and_stays_stopped() {
+        let exe = Path::new("C:\\Gregg\\greggd.exe");
+        assert_eq!(
+            decide_windows_quiesce(
+                UpdateLifecycle::ManagedStopped,
+                &win_reg(ServiceState::StopPending, Some("C:\\Gregg\\greggd.exe")),
+                exe
+            ),
+            Ok((WindowsQuiesceAction::Stop, UpdateLifecycle::ManagedStopped))
+        );
+        assert_eq!(
+            decide_windows_quiesce(
+                UpdateLifecycle::ManagedRunning,
+                &win_reg(ServiceState::StopPending, Some("C:\\Gregg\\greggd.exe")),
+                exe
+            ),
+            Ok((WindowsQuiesceAction::Stop, UpdateLifecycle::ManagedStopped)),
+            "a service already stopping during preparation must not be resurrected"
+        );
+    }
+
+    #[test]
+    fn windows_quiesce_not_installed_proceeds_stopped() {
+        let exe = Path::new("C:\\Gregg\\greggd.exe");
+        for prepared in [
+            UpdateLifecycle::ManagedRunning,
+            UpdateLifecycle::ManagedStopped,
+            UpdateLifecycle::Stopped,
+            UpdateLifecycle::ForeignPreserved,
+        ] {
+            assert_eq!(
+                decide_windows_quiesce(prepared, &win_reg(ServiceState::NotInstalled, None), exe),
+                Ok((WindowsQuiesceAction::None, UpdateLifecycle::Stopped))
+            );
+        }
+    }
+
+    #[test]
+    fn windows_quiesce_owned_to_foreign_or_unknown_refuses_before_mutation() {
+        let exe = Path::new("C:\\Gregg\\greggd.exe");
+        for prepared in [
+            UpdateLifecycle::ManagedRunning,
+            UpdateLifecycle::ManagedStopped,
+        ] {
+            assert!(decide_windows_quiesce(
+                prepared,
+                &win_reg(ServiceState::Running, Some("C:\\Other\\greggd.exe")),
+                exe
+            )
+            .is_err());
+            assert!(
+                decide_windows_quiesce(prepared, &win_reg(ServiceState::Running, None), exe)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn windows_quiesce_unowned_foreign_or_unknown_does_zero_mutation() {
+        let exe = Path::new("C:\\Gregg\\greggd.exe");
+        for prepared in [UpdateLifecycle::Stopped, UpdateLifecycle::ForeignPreserved] {
+            for registration in [
+                win_reg(ServiceState::Running, Some("C:\\Other\\greggd.exe")),
+                win_reg(ServiceState::Running, None),
+            ] {
+                assert_eq!(
+                    decide_windows_quiesce(prepared, &registration, exe),
+                    Ok((WindowsQuiesceAction::None, prepared))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_post_stop_ownership_verifies_replacement_is_safe() {
+        let exe = Path::new("C:\\Gregg\\greggd.exe");
+        let owned = win_reg(ServiceState::Stopped, Some("C:\\Gregg\\greggd.exe"));
+        assert_eq!(
+            verify_windows_post_stop_ownership(UpdateLifecycle::ManagedRunning, &owned, exe),
+            Ok(UpdateLifecycle::ManagedRunning)
+        );
+        assert_eq!(
+            verify_windows_post_stop_ownership(
+                UpdateLifecycle::ManagedStopped,
+                &win_reg(ServiceState::NotInstalled, None),
+                exe
+            ),
+            Ok(UpdateLifecycle::Stopped)
+        );
+        assert!(verify_windows_post_stop_ownership(
+            UpdateLifecycle::ManagedRunning,
+            &win_reg(ServiceState::Stopped, Some("C:\\Other\\greggd.exe")),
+            exe
+        )
+        .is_err());
+        assert!(verify_windows_post_stop_ownership(
+            UpdateLifecycle::ManagedStopped,
+            &win_reg(ServiceState::Stopped, None),
+            exe
+        )
+        .is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn windows_update_permission_hint_quotes_exe_and_selected_config() {
+        let exe = Path::new("/opt/My Tools/it's greggd");
+        let cfg = Path::new("/opt/My Tools/it's greggd.toml");
+        assert_eq!(
+            windows_update_hint(exe, Some(cfg)),
+            "sudo '/opt/My Tools/it'\\''s greggd' --config '/opt/My Tools/it'\\''s greggd.toml' update"
+        );
+        assert_eq!(
+            windows_update_hint(exe, None),
+            "sudo '/opt/My Tools/it'\\''s greggd' update"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_update_permission_hint_names_administrator_and_quotes_paths() {
+        let exe = Path::new(r"C:\Program Files\greggd.exe");
+        let cfg = Path::new(r"C:\Program Data\greggd.toml");
+        let hint = windows_update_hint(exe, Some(cfg));
+        assert!(hint.contains("Administrator"), "{hint}");
+        assert!(hint.contains(r#""C:\Program Files\greggd.exe""#), "{hint}");
+        assert!(
+            hint.contains(r#"--config "C:\Program Data\greggd.toml""#),
+            "{hint}"
+        );
+        assert!(hint.ends_with(" update"), "{hint}");
+        assert!(
+            !hint.contains("sudo"),
+            "Windows hints never emit sudo: {hint}"
+        );
+        assert_eq!(
+            windows_update_hint(exe, None),
+            r#"run from an Administrator terminal/PowerShell: "C:\Program Files\greggd.exe" update"#
+        );
     }
 }

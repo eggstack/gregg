@@ -591,10 +591,11 @@ fn wait_for_shutdown_signal(
 /// wins the race, so it can never clean up after itself on that path.
 ///
 /// If neither candidate path could be bound with restrictive `0600`
-/// permissions, the function returns [`ControlSetupError::NoSecureControl`]
-/// so the foreground entry point can surface a clear diagnostic instead
-/// of silently starting a daemon that advertises `greggd stop` but cannot
-/// be controlled by it.
+/// permissions -- including when a candidate is rejected for leaving no
+/// room for `sun_path`'s trailing NUL -- the function returns
+/// [`ControlSetupError::NoSecureControl`] so the foreground entry point can
+/// surface a clear diagnostic instead of silently starting a daemon that
+/// advertises `greggd stop` but cannot be controlled by it.
 #[cfg(unix)]
 fn shutdown_with_control(
     config_path: &std::path::Path,

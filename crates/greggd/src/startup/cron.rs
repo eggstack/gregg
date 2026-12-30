@@ -150,17 +150,21 @@ fn parsed_block_matches_selected(
     block_config: Option<&PathBuf>,
     exe: &Path,
     config: &Path,
-    explicit: bool,
 ) -> bool {
     if !gregg_update::uninstall::paths_equivalent(block_exe, exe) {
         return false;
     }
-    match (block_config, explicit) {
-        (Some(block_config), true) => {
-            gregg_update::uninstall::paths_equivalent(block_config, config)
-        }
-        (None, false) => true,
-        _ => false,
+    // A managed block may omit `--config` (the implicit default form) or
+    // name the default path explicitly. Both select the same config, and a
+    // custom config must match the block's explicit path. Compare resolved
+    // paths with the same equivalence rule used to classify manager configs
+    // so ownership never depends on whether `--config` was printed.
+    match block_config {
+        Some(block_config) => gregg_update::uninstall::paths_equivalent(block_config, config),
+        None => gregg_update::uninstall::paths_equivalent(
+            &crate::config::Config::default_path(),
+            config,
+        ),
     }
 }
 
@@ -265,15 +269,17 @@ fn strip_cron_schedule(line: &str) -> Result<&str, ()> {
 /// Config-aware ownership over every managed block.
 ///
 /// `Owned` when any well-formed block invokes `exe` *and* its config identity
-/// matches the selected config (`explicit` selects whether `--config
-/// <config>` or an implicit block is expected); otherwise `Unknown` when any
-/// block is malformed; otherwise `Foreign` when any well-formed block belongs
-/// to something else; `Absent` when there is no marker.
+/// matches the selected config; otherwise `Unknown` when any block is
+/// malformed; otherwise `Foreign` when any well-formed block belongs to
+/// something else; `Absent` when there is no marker. A block without
+/// `--config` selects the default config path, and an explicit default path
+/// is equivalent to it; `explicit` is retained for call-site compatibility
+/// and no longer selects the expected block form.
 pub fn cron_block_ownership_for_config(
     crontab: &str,
     exe: &Path,
     config: &Path,
-    explicit: bool,
+    _explicit: bool,
 ) -> ArtifactOwnership {
     let lines: Vec<&str> = crontab.lines().collect();
     let blocks = scan_cron_blocks(&lines);
@@ -286,13 +292,7 @@ pub fn cron_block_ownership_for_config(
         match parse_cron_block(&lines[block.marker + 1..block.end]) {
             None => any_unknown = true,
             Some((block_exe, block_config)) => {
-                if parsed_block_matches_selected(
-                    &block_exe,
-                    block_config.as_ref(),
-                    exe,
-                    config,
-                    explicit,
-                ) {
+                if parsed_block_matches_selected(&block_exe, block_config.as_ref(), exe, config) {
                     return ArtifactOwnership::Owned;
                 }
                 any_foreign = true;
@@ -388,11 +388,11 @@ pub fn remove_managed_cron_block(crontab: &str) -> String {
 ///
 /// A block whose lines disagree with each other or that cannot be parsed is
 /// not provably owned by anything and is preserved.
-fn block_is_owned_by(exe: &Path, config: &Path, explicit: bool, block: &[&str]) -> bool {
+fn block_is_owned_by(exe: &Path, config: &Path, _explicit: bool, block: &[&str]) -> bool {
     let Some((block_exe, block_config)) = parse_cron_block(block) else {
         return false;
     };
-    parsed_block_matches_selected(&block_exe, block_config.as_ref(), exe, config, explicit)
+    parsed_block_matches_selected(&block_exe, block_config.as_ref(), exe, config)
 }
 
 /// Remove blocks selected by `should_remove`, preserving every other line and
@@ -1127,6 +1127,54 @@ mod tests {
         assert_eq!(
             remove_managed_cron_block_for_config(&short, exe, first, true),
             short
+        );
+    }
+
+    #[test]
+    fn implicit_default_block_and_explicit_default_path_are_equivalent_ownership() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let default = crate::config::Config::default_path();
+        let implicit = cron_block(exe, &default, false).unwrap();
+        let explicit_default = cron_block(exe, &default, true).unwrap();
+        assert!(!implicit.contains("--config"), "{implicit}");
+        assert!(explicit_default.contains("--config"), "{explicit_default}");
+
+        // Implicit block + explicit default selection.
+        assert_eq!(
+            cron_block_ownership_for_config(&implicit, exe, &default, true),
+            ArtifactOwnership::Owned
+        );
+        // Explicit default block + implicit default selection.
+        assert_eq!(
+            cron_block_ownership_for_config(&explicit_default, exe, &default, false),
+            ArtifactOwnership::Owned
+        );
+        // Both forms are removable from either selection form.
+        assert!(cron_uninstall_changed_for_config(&implicit, exe, &default, true).is_some());
+        assert!(
+            cron_uninstall_changed_for_config(&explicit_default, exe, &default, false).is_some()
+        );
+        assert!(
+            remove_managed_cron_block_for_config(&implicit, exe, &default, true).is_empty(),
+            "the implicit default block is provably owned and removed"
+        );
+        assert!(
+            remove_managed_cron_block_for_config(&explicit_default, exe, &default, false)
+                .is_empty(),
+            "the explicit default block is provably owned and removed"
+        );
+
+        // A block omitting --config selects the default config, never a
+        // custom one; a custom explicit block does not match the default.
+        let custom = Path::new("/tmp/operator/custom.toml");
+        assert_eq!(
+            cron_block_ownership_for_config(&implicit, exe, custom, true),
+            ArtifactOwnership::Foreign
+        );
+        let custom_block = cron_block(exe, custom, true).unwrap();
+        assert_eq!(
+            cron_block_ownership_for_config(&custom_block, exe, &default, true),
+            ArtifactOwnership::Foreign
         );
     }
 

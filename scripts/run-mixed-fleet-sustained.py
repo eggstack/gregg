@@ -77,6 +77,38 @@ def _number(value: Any, name: str, *, integer: bool = False) -> int | float:
     return value
 
 
+def parse_summary_text(raw: str) -> dict[str, Any]:
+    """Parse sustained-summary.json text and enforce that it is an object."""
+    try:
+        summary = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise SustainedEvidenceError(f"cannot parse sustained summary: {error}") from error
+    if not isinstance(summary, dict):
+        raise SustainedEvidenceError("summary must be a JSON object")
+    return summary
+
+
+def validate_exit_code(exit_code: int) -> None:
+    """Reject a nonzero workload exit before accepting summary evidence."""
+    if exit_code != 0:
+        raise SustainedEvidenceError(
+            f"workload process exited with nonzero code {exit_code}; "
+            "a valid-looking summary does not satisfy evidence requirements"
+        )
+
+
+def wait_for_process_exit(proc: subprocess.Popen[str], cleanup_deadline_secs: float) -> int:
+    """Wait for the workload to exit, kill it after the cleanup deadline, and return its code."""
+    try:
+        return proc.wait(timeout=cleanup_deadline_secs)
+    except subprocess.TimeoutExpired as error:
+        proc.kill()
+        proc.wait(timeout=5.0)
+        raise SustainedEvidenceError(
+            f"workload did not exit within {cleanup_deadline_secs:g}s cleanup deadline"
+        ) from error
+
+
 def validate_sustained_summary(
     summary: object,
     *,
@@ -221,8 +253,58 @@ def validate_resource_samples(
     return samples
 
 
+def parse_proc_status(status_text: str) -> dict[str, Any]:
+    """Parse /proc/<pid>/status text into resource sample fields.
+
+    A zombie (State: Z) has no live memory mappings; treating it as alive
+    would emit zero RSS/virtual samples that fail resource validation.
+    """
+    rss_kb = 0
+    vsize_kb = 0
+    threads = 0
+    state = ""
+    saw_rss = False
+    saw_vsize = False
+    for line in status_text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    rss_kb = int(parts[1])
+                    saw_rss = True
+                except ValueError:
+                    pass
+        elif line.startswith("VmSize:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    vsize_kb = int(parts[1])
+                    saw_vsize = True
+                except ValueError:
+                    pass
+        elif line.startswith("Threads:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    threads = int(parts[1])
+                except ValueError:
+                    pass
+        elif line.startswith("State:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                state = parts[1]
+
+    alive = state != "Z" and saw_rss and saw_vsize and threads > 0
+    return {
+        "rss_bytes": rss_kb * 1024,
+        "virtual_bytes": vsize_kb * 1024,
+        "thread_count": threads,
+        "process_alive": alive,
+    }
+
+
 def sample_proc_status(pid: int) -> dict[str, Any] | None:
-    """Read /proc/<pid>/status and /proc/<pid>/stat for resource info.
+    """Read /proc/<pid>/status for resource info.
 
     Returns a dict with rss_bytes, virtual_bytes, thread_count,
     process_alive, or None if the process is gone.
@@ -237,48 +319,20 @@ def sample_proc_status(pid: int) -> dict[str, Any] | None:
     except (OSError, PermissionError):
         return None
 
-    rss_kb = 0
-    vsize_kb = 0
-    threads = 0
-    for line in status_text.splitlines():
-        if line.startswith("VmRSS:"):
-            parts = line.split()
-            if len(parts) >= 2:
-                try:
-                    rss_kb = int(parts[1])
-                except ValueError:
-                    pass
-        elif line.startswith("VmSize:"):
-            parts = line.split()
-            if len(parts) >= 2:
-                try:
-                    vsize_kb = int(parts[1])
-                except ValueError:
-                    pass
-        elif line.startswith("Threads:"):
-            parts = line.split()
-            if len(parts) >= 2:
-                try:
-                    threads = int(parts[1])
-                except ValueError:
-                    pass
+    info = parse_proc_status(status_text)
+    if not info["process_alive"]:
+        return info
 
     # Check if process is alive via kill(pid, 0).
-    alive = True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        alive = False
+        info["process_alive"] = False
     except PermissionError:
         # Process exists but we don't have permission — still alive.
         pass
 
-    return {
-        "rss_bytes": rss_kb * 1024,
-        "virtual_bytes": vsize_kb * 1024,
-        "thread_count": threads,
-        "process_alive": alive,
-    }
+    return info
 
 
 def find_test_binary(profile: str) -> Path:
@@ -401,7 +455,7 @@ def run_sustained(
         if info is not None:
             # Discard samples taken while the process is already exiting;
             # VmRSS can drop to zero during teardown.
-            if not info["process_alive"]:
+            if not info["process_alive"] or proc.poll() is not None:
                 break
             sample = {
                 "sample_index": sample_index,
@@ -425,29 +479,23 @@ def run_sustained(
     # Step 6: Wait for exit with bounded cleanup deadline.
     cleanup_deadline = 10.0
     try:
-        proc.wait(timeout=cleanup_deadline)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5.0)
-        print(
-            f"FATAL: workload did not exit within {cleanup_deadline}s cleanup deadline",
-            file=sys.stderr,
-        )
+        exit_code = wait_for_process_exit(proc, cleanup_deadline)
+    except SustainedEvidenceError as error:
+        stdout_file.close()
+        stderr_file.close()
+        print(f"FATAL: {error}", file=sys.stderr)
         sys.exit(1)
     workload_completed_ns = monotonic_ns()
     stdout_file.close()
     stderr_file.close()
 
-    exit_code = proc.returncode
     print(f"Workload exited with code {exit_code}")
 
     # Step 7: Reject nonzero exit before accepting any summary evidence.
-    if exit_code != 0:
-        print(
-            f"FATAL: workload process exited with nonzero code {exit_code}; "
-            "a valid-looking summary does not satisfy evidence requirements",
-            file=sys.stderr,
-        )
+    try:
+        validate_exit_code(exit_code)
+    except SustainedEvidenceError as error:
+        print(f"FATAL: {error}", file=sys.stderr)
         sys.exit(1)
 
     # Step 8: Validate the workload summary.
@@ -456,10 +504,9 @@ def run_sustained(
         sys.exit(1)
 
     try:
-        with summary_path.open(encoding="utf-8") as f:
-            summary = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
-        print(f"FATAL: cannot parse sustained summary: {e}", file=sys.stderr)
+        summary = parse_summary_text(summary_path.read_text(encoding="utf-8"))
+    except (SustainedEvidenceError, OSError) as error:
+        print(f"FATAL: {error}", file=sys.stderr)
         sys.exit(1)
 
     requested_secs = float(duration_secs)

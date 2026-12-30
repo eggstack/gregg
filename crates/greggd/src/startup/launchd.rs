@@ -1,8 +1,8 @@
 //! launchd plist content, installation, and restart.
 
 use super::install::{
-    elevated_command, ensure_config_preserved, is_privileged, manager_error_is_permission,
-    repair_system_config_permissions, write_atomic_text, InstallError,
+    config_flag_required, elevated_command, ensure_config_preserved, is_privileged,
+    manager_error_is_permission, repair_system_config_permissions, write_atomic_text, InstallError,
 };
 #[cfg(test)]
 use super::method::standard_launchd_config;
@@ -253,7 +253,7 @@ fn decode_xml_entity(after: &str) -> Option<(char, usize)> {
 /// `config_path` is the configuration the installed job must load; it is
 /// rendered into `ProgramArguments` so `restart`/`update`/`uninstall`
 /// ownership checks see the same config the operator selected.
-pub fn install_launchd(exe: &Path, config_path: &Path) -> Result<(), InstallError> {
+pub fn install_launchd(exe: &Path, config_path: &Path, explicit: bool) -> Result<(), InstallError> {
     // Verify macOS
     if std::env::consts::OS != "macos" && std::env::consts::OS != "darwin" {
         return Err(InstallError::LaunchdNotDetected {
@@ -269,7 +269,7 @@ pub fn install_launchd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
     // rather than register a service nobody owns.
     super::install::ensure_standard_binary(exe, &bin_path)?;
     if !is_privileged() {
-        let cmd = elevated_command(exe, StartupMethodArg::Launchd);
+        let cmd = elevated_command(exe, StartupMethodArg::Launchd, config_path, explicit);
         return Err(InstallError::Permission {
             message: format!("permission denied: rerun as root: {cmd}"),
         });
@@ -302,7 +302,7 @@ pub fn install_launchd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
                 message: format!(
                     "permission denied writing {}: rerun as root: {}",
                     plist_path.display(),
-                    elevated_command(exe, StartupMethodArg::Launchd)
+                    elevated_command(exe, StartupMethodArg::Launchd, config_path, explicit)
                 ),
             }
         } else {
@@ -360,7 +360,7 @@ pub fn install_launchd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
             return Err(InstallError::Permission {
                 message: format!(
                     "launchctl bootstrap failed: {detail}; rerun as root: {}",
-                    elevated_command(exe, StartupMethodArg::Launchd)
+                    elevated_command(exe, StartupMethodArg::Launchd, config_path, explicit)
                 ),
             });
         }
@@ -386,7 +386,7 @@ pub fn install_launchd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
                 return Err(InstallError::Permission {
                     message: format!(
                         "launchctl kickstart failed: {detail}; rerun as root: {}",
-                        elevated_command(exe, StartupMethodArg::Launchd)
+                        elevated_command(exe, StartupMethodArg::Launchd, config_path, explicit)
                     ),
                 });
             }
@@ -401,9 +401,18 @@ pub fn install_launchd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
     println!("logs: log show --predicate 'process == \"greggd\"' --last 5m");
     Ok(())
 }
-pub(crate) fn restart_launchd(exe: &Path) -> Result<(), InstallError> {
+pub(crate) fn restart_launchd(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+) -> Result<(), InstallError> {
     let label = launchd_label();
     let args = ["kickstart", "-k", &format!("system/{label}")];
+    let restart_command = gregg_update::elevated_rerun_command(
+        exe,
+        "restart",
+        config_flag_required(config_path, explicit).then_some(config_path),
+    );
     match run_bounded_command("launchctl", &args, MANAGER_COMMAND_TIMEOUT) {
         Ok(output) if output.status.success() => {
             println!("greggd restarted via launchd (kickstart -k system/{label})");
@@ -411,10 +420,7 @@ pub(crate) fn restart_launchd(exe: &Path) -> Result<(), InstallError> {
         }
         Ok(output) if manager_error_is_permission(&String::from_utf8_lossy(&output.stderr)) => {
             Err(InstallError::Permission {
-                message: format!(
-                    "permission denied: rerun as root: sudo launchctl kickstart -k system/{label} (exe: {})",
-                    exe.display()
-                ),
+                message: format!("permission denied: rerun as root: {restart_command}"),
             })
         }
         Ok(output) => Err(InstallError::Io {
@@ -426,10 +432,7 @@ pub(crate) fn restart_launchd(exe: &Path) -> Result<(), InstallError> {
             )),
         }),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(InstallError::Permission {
-            message: format!(
-                "permission denied: rerun as root: sudo launchctl kickstart -k system/{label} (exe: {})",
-                exe.display()
-            ),
+            message: format!("permission denied: rerun as root: {restart_command}"),
         }),
         Err(e) => Err(InstallError::Io {
             path: PathBuf::from(format!("launchctl kickstart -k system/{label}")),
@@ -473,14 +476,24 @@ pub fn launchd_uninstall_steps(plist_exists: bool, loaded: bool) -> Vec<LaunchdU
 /// Missing/unloaded state is idempotent success. Daemon configuration
 /// and logs are preserved here; `--purge` removal of those files is
 /// owned by the uninstall command, not this primitive.
-fn launchd_uninstall_hint(exe: &Path) -> String {
-    format!(
-        "sudo {} uninstall",
-        gregg_update::stage::unix_shell_quote(exe)
+fn launchd_uninstall_hint(exe: &Path, config_path: &Path, explicit: bool, purge: bool) -> String {
+    gregg_update::elevated_rerun_command(
+        exe,
+        if purge {
+            "uninstall --purge"
+        } else {
+            "uninstall"
+        },
+        config_flag_required(config_path, explicit).then_some(config_path),
     )
 }
 
-pub fn uninstall_launchd(exe: &Path) -> Result<(), InstallError> {
+pub fn uninstall_launchd(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+    purge: bool,
+) -> Result<(), InstallError> {
     let plist_path = standard_launchd_plist_path();
     let plist_exists = plist_path.exists();
     let (ownership, loaded, _) = launchd_artifact_ownership(exe);
@@ -508,7 +521,7 @@ pub fn uninstall_launchd(exe: &Path) -> Result<(), InstallError> {
                         return Err(InstallError::Permission {
                             message: format!(
                                 "launchctl bootout failed: {detail}; rerun as root: {}",
-                                launchd_uninstall_hint(exe)
+                                launchd_uninstall_hint(exe, config_path, explicit, purge)
                             ),
                         });
                     }
@@ -527,7 +540,7 @@ pub fn uninstall_launchd(exe: &Path) -> Result<(), InstallError> {
                         message: format!(
                             "permission denied removing {}: rerun as root: {}",
                             plist_path.display(),
-                            launchd_uninstall_hint(exe)
+                            launchd_uninstall_hint(exe, config_path, explicit, purge)
                         ),
                     });
                 }
@@ -584,8 +597,26 @@ mod tests {
     #[test]
     fn uninstall_hint_quotes_the_executable() {
         assert_eq!(
-            launchd_uninstall_hint(Path::new("/opt/My Tools/it's greggd")),
+            launchd_uninstall_hint(
+                Path::new("/opt/My Tools/it's greggd"),
+                &crate::config::Config::default_path(),
+                false,
+                false
+            ),
             "sudo '/opt/My Tools/it'\\''s greggd' uninstall"
+        );
+    }
+
+    #[test]
+    fn uninstall_hint_preserves_selected_config_and_purge() {
+        assert_eq!(
+            launchd_uninstall_hint(
+                Path::new("/opt/My Tools/it's greggd"),
+                Path::new("/opt/My Tools/custom config.toml"),
+                true,
+                true
+            ),
+            "sudo '/opt/My Tools/it'\\''s greggd' --config '/opt/My Tools/custom config.toml' uninstall --purge"
         );
     }
 

@@ -198,17 +198,23 @@ A completed manager call settles its readers with a fixed 250 ms timeout and
 treats an unsettled pipe as clipped (fail-closed), so an inherited writer cannot
 hang the operator command.
 
-**Update** identifies, prepares, verifies, captures the invoked executable
-before replacement, then stops/replaces/relaunches by that exact path under the
-launch lock (held across the whole stop -> replace -> relaunch window), and
-reports a failed relaunch as partial success — including a relaunch that
-started but never became ready, since readiness is the result of a restart. **Uninstall** plans first (the plan names the startup entry and the
+**Update** prepares and verifies the candidate first, then, under the launch
+lock, probes the daemon's status (a probe error is reported, never read as
+"not running"), stops it if running, replaces the executable, and relaunches by
+that exact path (lock held across the whole stop -> replace -> relaunch window).
+A daemon stopped during preparation stays stopped; a failed relaunch is reported
+as partial success — including a relaunch that started but never became ready,
+since readiness is the result of a restart. **Uninstall** plans first (the plan names the startup entry and the
 running daemon), checks write permissions before quiescing or removing any
 startup entry, stops only an identified owned daemon, removes only a provably
 owned entry, and blocks executable deletion when it cannot confidently stop a
 running daemon.
 
 ### Event loop
+
+On Unix, TUI shutdown selects Ctrl-C and SIGTERM (falling back to Ctrl-C alone
+if signal registration fails) so a supervisor stop restores the terminal; Windows
+keeps Ctrl-C only.
 
 The main event loop uses `tokio::select!` biased to process:
 1. **User input events** from crossterm → translate to actions → apply to presentation state, forward daemon-bound requests (input before frames so a flood of documents cannot starve `Quit`). Key `Release` events are ignored (only Press/Repeat actuate), and the event stream is created before entering raw terminal mode so an init failure cannot strand the terminal.
@@ -277,7 +283,9 @@ Config → Endpoint list → PollScheduler → PollBatch channel → FleetState 
   (reported with upgrade guidance, and left running).
 
 Endpoint normalization rejects an IPv6 `%25` zone separator with no zone
-name, and invalid hosts are excluded from duplicate-address indexing so one
+name, rejects any host containing `:` that is not a valid IPv6 literal after
+zone handling (`web:01`) in `gregg add`, `gregg eggpool add`, and stored-config
+validation, and excludes invalid hosts from duplicate-address indexing so one
 malformed entry does not produce a misleading duplicate diagnostic.
 
 **Poller** (`poller.rs`):
@@ -290,7 +298,7 @@ malformed entry does not produce a misleading duplicate diagnostic.
   `resolved_addresses` — `poller::request_target` constructs a zone-free URL
   plus an interface-scoped address and maps resolution failure to `DnsFailure`
   (metrics) or a cron transport error; EggPool has no zone-ID support
-- 64 KiB decoded-body cap owned by eggfetch; typed `NetworkFailureKind` drives DNS/refused/connect mapping
+- 256 KiB decoded-body cap owned by eggfetch (`MAX_RESPONSE_BYTES`); typed `NetworkFailureKind` drives DNS/refused/connect mapping
 - Body-stage typed timeouts map to `Timeout`; ordinary post-header body failures stay `NetworkError`
 - `PollOutcome`: 2 success (`Online`/`OnlineV2`), 10 failure/cancellation
 
@@ -343,7 +351,7 @@ struct AppState {
 ```
 
 **Display order:** Online systems first (stable order), then offline/pending.
-**Viewport:** Computes visible range for mixed-height entries; selected system always visible.
+**Viewport:** Computes visible range for mixed-height entries; selected system always visible. The too-small minimum height is computed from the actual viewport top entry (`viewport_top_id`), not `display_order()[0]`, so a shorter top entry that fits does not raise a false too-small diagnostic.
 **One-time placement:** `AppState::adopt_snapshot` snaps `selected_id` and
 `viewport_top_id` to `display_order()[0]` on the first document carrying
 `poll_initialized == true` — the first *polled* reachability, not the first
@@ -564,7 +572,9 @@ name = "Web Server 01"
 Cross-process locking: `flock(2)` (Unix) / `LockFileEx` (Windows) on `<config>.lock`.
 Only contention is retried: the Unix path inspects `errno` and accepts
 `EWOULDBLOCK`/`EAGAIN`, surfacing `EBADF`/`EINVAL`/`ENOLCK`/`ENOTSUP` as
-`ConfigError::Io` instead of a 5-second `LockTimeout`; the Windows path reads
+`ConfigError::Io` instead of a 5-second `LockTimeout`; stale temp cleanup
+skips `.gregg-edit-*` transaction temps unconditionally (a crashed edit may
+leave its temp behind); the Windows path reads
 `GetLastError` and retries only `ERROR_LOCK_VIOLATION` (`0x21`) and
 `ERROR_IO_INCOMPLETE` (`0x3E4`), surfacing every other code as `ConfigError::Io`
 with the raw OS error. Every persistence path (`mutate`, `mutate_with_result`,
@@ -622,7 +632,9 @@ The worker is daemon-owned. Each frontend publishes its **whole**
 reduces every attached frontend's intent: `active` is true if any frontend has
 the pane open, `period` is the shortest window any of them asked for. Both are
 order-independent, so two windows cannot race the worker into two activations,
-and the last pane leaving always converges it to inactive. Intents are keyed by
+and the last pane leaving always converges it to inactive and mints a fresh
+worker generation (detected on the converge path even when the period did not
+change), so an in-flight result from the previous generation is rejected. Intents are keyed by
 the accept loop's stable subscriber id and retired on disconnect, so a frontend
 that refreshes often cannot leave a stale active entry behind. `j`/`k` records a
 *request* in `AppState::eggpool_period_request`; the pane only ever shows a
@@ -693,7 +705,9 @@ Ten rules govern this plane and are easy to break:
    request budget by the number of open windows. A reload that changes
    `[cron] cache_history` reconciles already-held records
    (`CronCache::set_per_job` truncates oldest and recounts); `display_history`
-   is reconciled in the same pass.
+   is reconciled in the same pass. `CronCacheShallowerThanDisplay` is reported
+   only when both depths are individually within range, so `cache_history = 0`
+   reports only the range violation.
 2. **Key scheduler state on `(epoch, sequence)`, never `sequence`.** A restarted
    `greggd` reissues sequences from zero and resets `history_revision` to a small
    value, so a sequence-only identity drops the new epoch's records as duplicates

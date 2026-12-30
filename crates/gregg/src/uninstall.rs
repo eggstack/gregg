@@ -321,20 +321,42 @@ fn owned_startup_artifact_parent(artifact: &Path) -> Option<&Path> {
 /// Preflight every practical permission requirement before any teardown
 /// mutation: the executable location, the `--purge` config directory, and the
 /// parent of an owned file-backed startup artifact.
+fn selected_config_for_hint(config_path: &Path) -> Option<&Path> {
+    if gregg_update::uninstall::paths_equivalent(
+        config_path,
+        &crate::config::Config::default_path(),
+    ) {
+        None
+    } else {
+        Some(config_path)
+    }
+}
+
 fn preflight(plan: &UninstallPlan) -> Result<(), UninstallError> {
     let operation = if plan.purge {
         "uninstall --purge"
     } else {
         "uninstall"
     };
-    gregg_update::preflight_uninstall_writable(&plan.exe_path, &plan.exe_path, plan.purge)?;
+    let config_hint = selected_config_for_hint(&plan.config_path);
+    gregg_update::preflight_uninstall_writable(
+        &plan.exe_path,
+        &plan.exe_path,
+        config_hint,
+        plan.purge,
+    )?;
     if plan.purge && plan.config_exists {
         if let Some(parent) = plan
             .config_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            gregg_update::check_directory_writable_for(parent, &plan.exe_path, operation)?;
+            gregg_update::check_directory_writable_for(
+                parent,
+                &plan.exe_path,
+                config_hint,
+                operation,
+            )?;
         }
     }
     for entry in &plan.clientd_startup {
@@ -343,7 +365,12 @@ fn preflight(plan: &UninstallPlan) -> Result<(), UninstallError> {
             crate::clientd::startup::UninstallAction::RemoveOwned
         ) {
             if let Some(parent) = owned_startup_artifact_parent(&entry.step.artifact) {
-                gregg_update::check_directory_writable_for(parent, &plan.exe_path, operation)?;
+                gregg_update::check_directory_writable_for(
+                    parent,
+                    &plan.exe_path,
+                    config_hint,
+                    operation,
+                )?;
             }
         }
     }
@@ -389,20 +416,35 @@ pub fn execute_plan(plan: &UninstallPlan, dry_run: bool) -> Result<(), Uninstall
         gregg_update::uninstall::cargo_uninstall(ownership)
             .map_err(|e| UninstallError::CargoFailed(e.to_string()))?;
         if plan.purge {
-            purge_config(&plan.config_path)?;
+            purge_config(
+                &plan.config_path,
+                selected_config_for_hint(&plan.config_path),
+            )?;
         }
     } else {
         if plan.purge {
-            purge_config(&plan.config_path)?;
+            purge_config(
+                &plan.config_path,
+                selected_config_for_hint(&plan.config_path),
+            )?;
         }
-        gregg_update::self_delete_current_exe(plan.purge)?;
+        gregg_update::self_delete_current_exe(
+            plan.purge,
+            selected_config_for_hint(&plan.config_path),
+        )?;
     }
     #[cfg(not(unix))]
     {
         if plan.purge {
-            purge_config(&plan.config_path)?;
+            purge_config(
+                &plan.config_path,
+                selected_config_for_hint(&plan.config_path),
+            )?;
         }
-        gregg_update::self_delete_current_exe(plan.purge)?;
+        gregg_update::self_delete_current_exe(
+            plan.purge,
+            selected_config_for_hint(&plan.config_path),
+        )?;
     }
     Ok(())
 }
@@ -491,16 +533,17 @@ fn remove_clientd_startup(plan: &UninstallPlan) -> Result<(), UninstallError> {
 /// Removes only the exact file; the parent directory is removed only
 /// when [`purge_empty_dir_for`] identifies a known standard Gregg
 /// directory that is empty after the file is gone. Never recurses.
-fn purge_config(config_path: &Path) -> Result<(), UninstallError> {
+fn purge_config(config_path: &Path, config_hint: Option<&Path>) -> Result<(), UninstallError> {
     match std::fs::remove_file(config_path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             return Err(UninstallError::Permission {
                 message: format!("permission denied removing {}", config_path.display()),
-                elevated: gregg_update::elevated_rerun_hint(
+                elevated: gregg_update::elevated_rerun_command(
                     Path::new(&current_exe_hint()),
                     "uninstall --purge",
+                    config_hint,
                 ),
             });
         }
@@ -644,7 +687,7 @@ mod tests {
 
         // A custom --config path is never a standard dir, so no dir removal.
         assert_eq!(purge_empty_dir_for(&config), None);
-        purge_config(&config).unwrap();
+        purge_config(&config, None).unwrap();
         assert!(!config.exists());
         assert!(
             custom_parent.exists(),
@@ -658,7 +701,7 @@ mod tests {
     fn purge_missing_config_is_a_noop() {
         let dir = tmp_case("purge_missing");
         let config = dir.join("absent.toml");
-        purge_config(&config).unwrap();
+        purge_config(&config, None).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -782,6 +825,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn permission_hints_select_the_config_only_when_it_is_not_the_default() {
+        let custom = std::env::temp_dir().join("gregg-uninstall-custom.toml");
+        assert_eq!(
+            selected_config_for_hint(&custom),
+            Some(custom.as_path()),
+            "a custom config must be named in permission hints"
+        );
+        let default = crate::config::Config::default_path();
+        assert_eq!(
+            selected_config_for_hint(&default),
+            None,
+            "the default config placement needs no --config flag"
+        );
+
+        let exe = Path::new("/opt/gregg/bin/gregg");
+        let custom_hint = gregg_update::elevated_rerun_command(
+            exe,
+            "uninstall --purge",
+            selected_config_for_hint(&custom),
+        );
+        assert!(custom_hint.contains("--config"), "{custom_hint}");
+        assert!(
+            custom_hint.contains("gregg-uninstall-custom.toml"),
+            "{custom_hint}"
+        );
+        assert!(custom_hint.contains("uninstall --purge"), "{custom_hint}");
+
+        let default_hint = gregg_update::elevated_rerun_command(
+            exe,
+            "uninstall --purge",
+            selected_config_for_hint(&default),
+        );
+        assert!(
+            !default_hint.contains("--config"),
+            "the default hint must stay short: {default_hint}"
+        );
+        assert!(default_hint.contains("uninstall --purge"), "{default_hint}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_read_only_purge_config_parent_fails_preflight() {
@@ -818,6 +901,45 @@ mod tests {
                 matches!(error, UninstallError::Permission { .. }),
                 "unexpected preflight error: {error}"
             );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_custom_config_purge_preflight_hint_names_the_config_and_purge() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_case("preflight_hint_config");
+        let bin = dir.join("bin");
+        let config_dir = dir.join("config");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+        let exe = bin.join("gregg");
+        fs::write(&exe, b"fake").unwrap();
+        let config = config_dir.join("custom.toml");
+        fs::write(
+            &config,
+            b"config_version = 1
+",
+        )
+        .unwrap();
+        let plan = plan_for(
+            &exe,
+            &config,
+            true,
+            true,
+            PathBuf::from("(user crontab)"),
+            crate::clientd::startup::UninstallAction::AlreadyAbsent,
+        );
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = preflight(&plan);
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        // Root can still write into a 0555 directory; assert the hint shape
+        // only when the probe actually observed a denial.
+        if let Err(UninstallError::Permission { elevated, .. }) = result {
+            assert!(elevated.contains("--config"), "{elevated}");
+            assert!(elevated.contains("custom.toml"), "{elevated}");
+            assert!(elevated.contains("uninstall --purge"), "{elevated}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1284,11 +1406,13 @@ mod lifecycle_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn the_update_order_is_prepare_before_quiesce() {
         // The transaction's safety property is an ordering, so it is asserted
-        // from the source rather than from a comment: the executable path and
-        // daemon status are captured before replacement, the candidate is
-        // prepared and verified before the daemon is stopped, the daemon is
+        // from the source rather than from a comment: the executable path is
+        // captured before replacement, the candidate is prepared and verified
+        // before the daemon is inspected or stopped, the daemon's running
+        // state is read under the launch lock at quiesce time, the daemon is
         // stopped before the executable is replaced, and the protected
         // relaunch happens after replacement with the captured executable
         // path.
@@ -1303,15 +1427,15 @@ mod lifecycle_tests {
         let capture = lifecycle
             .find("std::env::current_exe()")
             .expect("captures the executable path before replacement");
-        let probe = lifecycle
-            .find("daemon::status(&identity)")
-            .expect("probes the daemon");
         let prepare = lifecycle
-            .find("prepare_update()")
+            .find("prepare_update(config_hint)")
             .expect("prepares the candidate");
         let quiesce = lifecycle
             .find("quiesce_for_update(store)")
-            .expect("stops the daemon only after preparation");
+            .expect("quiesces the daemon only after preparation");
+        let stopped = lifecycle
+            .find("transaction.stopped_running()")
+            .expect("records whether a daemon was running at quiesce time");
         let replace = lifecycle
             .find("install_prepared(")
             .expect("replaces the executable");
@@ -1323,12 +1447,16 @@ mod lifecycle_tests {
             "the exact executable must be captured before replacement"
         );
         assert!(
-            probe < replace,
-            "the daemon must be identified before anything is replaced"
+            !lifecycle.contains("daemon::status("),
+            "daemon status must be read under the launch lock in quiesce_for_update, not by an unlocked pre-probe here"
         );
         assert!(
             prepare < quiesce,
             "the candidate must be prepared and verified before the daemon is stopped"
+        );
+        assert!(
+            quiesce < stopped && stopped < replace,
+            "the running/stopped decision must be taken at quiesce time before replacement"
         );
         assert!(
             quiesce < replace,
@@ -1338,9 +1466,13 @@ mod lifecycle_tests {
             replace < relaunch,
             "the relaunch must follow the executable replacement"
         );
+        assert!(
+            lifecycle.contains("if was_running"),
+            "the relaunch must be gated on whether a daemon was actually running"
+        );
 
         let prepare_body = source
-            .split("fn prepare_update()")
+            .split("fn prepare_update(")
             .nth(1)
             .expect("prepare helper present")
             .split("fn install_prepared(")
@@ -1350,8 +1482,8 @@ mod lifecycle_tests {
             .find("gregg_update::resolve_plan(")
             .expect("resolves the update plan");
         let preflight = prepare_body
-            .find("gregg_update::preflight_exe_writable(")
-            .expect("preflights executable writability before downloading");
+            .find("gregg_update::preflight_exe_writable(PROGRAM, config_hint)")
+            .expect("preflights executable writability before downloading with the config hint");
         let candidate = prepare_body
             .find("gregg_update::prepare_candidate(")
             .expect("stages and verifies the candidate");
@@ -1368,8 +1500,10 @@ mod lifecycle_tests {
             .next()
             .expect("install helper ends before runtime helper");
         assert!(
-            install_body.contains("gregg_update::stage::replace_current_exe("),
-            "install_prepared must be the replacement point"
+            install_body.contains("gregg_update::stage::replace_current_exe(")
+                && install_body
+                    .contains("replace_current_exe(staged.path(), PROGRAM, config_hint)"),
+            "install_prepared must be the replacement point and pass the config hint"
         );
         assert!(
             !source.contains("run_simple_update"),
@@ -1388,6 +1522,14 @@ mod lifecycle_tests {
             .split("impl UpdateQuiesce")
             .next()
             .expect("quiesce helper ends before its impl");
+        assert!(
+            quiesce_body.contains("daemon::status(&identity).await?"),
+            "quiesce_for_update must read daemon status under the launch lock"
+        );
+        assert!(
+            quiesce_body.contains("stopped_running"),
+            "quiesce_for_update must report whether it actually stopped a daemon"
+        );
         assert!(
             quiesce_body.contains("daemon::stop(&identity, version)"),
             "quiesce_for_update must stop the identified daemon under the launch lock"

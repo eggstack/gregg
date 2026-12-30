@@ -594,6 +594,16 @@ pub(crate) fn normalize_host(host: &str) -> Result<String, EndpointError> {
         return Ok(ip.to_string());
     }
 
+    // A colon in a non-IPv6 host cannot be bracketed into a URL authority:
+    // `web:01` would render as `http://web:01:11310`, which parses `web` as
+    // the host and `01:11310` as the port. Reject it at the boundary instead
+    // of persisting a host that builds an invalid request URL.
+    if trimmed.contains(':') {
+        return Err(EndpointError::MalformedBrackets {
+            input: trimmed.to_string(),
+        });
+    }
+
     // DNS name: preserve case as configured. Matching is case-insensitive
     // (RFC 1035) in [`Endpoint::matches_host`], [`Config::validate`], and
     // the `cmd_add`/`cmd_remove` duplicate checks — see those sites for
@@ -1318,5 +1328,25 @@ mod tests {
         // "server:local" — this will be parsed as host:port with non-numeric port.
         let result = EndpointSpec::parse("server:local");
         assert!(matches!(result, Err(EndpointError::PortNotANumber { .. })));
+    }
+
+    #[test]
+    fn non_ipv6_colon_hosts_are_rejected() {
+        // `web:01:11310` used to store host `web:01`, which built
+        // `http://web:01:11310` — a request to host `web`, port `01:11310`.
+        assert!(matches!(
+            EndpointSpec::parse("web:01:11310"),
+            Err(EndpointError::MalformedBrackets { .. })
+        ));
+        assert!(EndpointSpec::parse_add_input("web:01:11310").is_err());
+        assert!(normalize_host("web:01").is_err());
+
+        // Valid IPv6 and zoned IPv6 hosts still contain colons and stay valid.
+        assert_eq!(EndpointSpec::parse("::1").unwrap().host, "::1");
+        assert_eq!(
+            EndpointSpec::parse("[fe80::1%eth0]:443").unwrap().host,
+            "fe80::1%25eth0"
+        );
+        assert_eq!(normalize_host("fe80::1%eth0").unwrap(), "fe80::1%25eth0");
     }
 }

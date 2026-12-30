@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::UpdateError;
-use crate::stage::{check_write_permission_for, current_exe_path, elevated_rerun_hint};
+use crate::stage::{check_write_permission_for, current_exe_path, elevated_rerun_command};
 
 /// Re-exported resolution so both binaries remove the exact invoked
 /// executable rather than an assumed install prefix.
@@ -51,6 +51,7 @@ fn absolute_lexical(path: &Path) -> PathBuf {
 pub fn preflight_uninstall_writable(
     exe_path: &Path,
     original_exe: &Path,
+    config: Option<&Path>,
     purge: bool,
 ) -> Result<(), UpdateError> {
     let operation = if purge {
@@ -58,7 +59,7 @@ pub fn preflight_uninstall_writable(
     } else {
         "uninstall"
     };
-    check_write_permission_for(exe_path, original_exe, operation)
+    check_write_permission_for(exe_path, original_exe, config, operation)
 }
 
 /// Delete the currently running executable using the already-present
@@ -67,7 +68,7 @@ pub fn preflight_uninstall_writable(
 ///
 /// The caller must exit promptly afterwards so the Windows deferred
 /// delete can complete. Never removes a directory, only the executable.
-pub fn self_delete_current_exe(purge: bool) -> Result<(), UpdateError> {
+pub fn self_delete_current_exe(purge: bool, config: Option<&Path>) -> Result<(), UpdateError> {
     let exe = current_exe_path()?;
     self_replace::self_delete_at(&exe).map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
@@ -78,7 +79,7 @@ pub fn self_delete_current_exe(purge: bool) -> Result<(), UpdateError> {
             };
             UpdateError::PermissionDenied {
                 message: format!("permission denied deleting executable: {e}"),
-                elevated: elevated_rerun_hint(&exe, operation),
+                elevated: elevated_rerun_command(&exe, operation, config),
             }
         } else {
             UpdateError::Replacement(format!("self-delete failed: {e}"))
@@ -428,7 +429,7 @@ mod tests {
             let exe = dir_path.join("greggd");
             std::fs::write(&exe, b"x").unwrap();
             std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let err = preflight_uninstall_writable(&exe, &exe, false).unwrap_err();
+            let err = preflight_uninstall_writable(&exe, &exe, None, false).unwrap_err();
             // Root can still write; only assert when denial actually occurs.
             if let UpdateError::PermissionDenied { elevated, .. } = err {
                 assert!(elevated.contains("uninstall"));

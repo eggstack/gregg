@@ -4,9 +4,8 @@ use super::cron::ShellQuoteError;
 use super::cron::{cron_block, install_cron, CRON_MANAGED_MARKER};
 use super::launchd::{install_launchd, restart_launchd};
 use super::method::{
-    launchd_label, resolve_startup_method, standard_launchd_binary, standard_launchd_config,
-    standard_launchd_plist_path, standard_systemd_binary, standard_systemd_config,
-    standard_systemd_unit_path, StartupMethod, StartupMethodArg,
+    launchd_label, resolve_startup_method, standard_launchd_binary, standard_launchd_plist_path,
+    standard_systemd_binary, standard_systemd_unit_path, StartupMethod, StartupMethodArg,
 };
 #[cfg(unix)]
 use super::process::DIRECT_RESTART_TIMEOUT;
@@ -32,14 +31,16 @@ static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Render human-readable startup instructions for the given method.
 ///
 /// `exe` and `config` are the current executable and resolved config path.
-/// `explicit` controls whether `--config` is shown in cron lines.
+/// `explicit` selects whether `--config` is shown; a config that differs from
+/// the default path is always shown with `--config` so a copied command
+/// targets the selected file instead of the standard location.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::uninlined_format_args)]
 pub fn render_instructions(
     method: StartupMethod,
     exe: &Path,
     config: &Path,
-    _explicit: bool,
+    explicit: bool,
 ) -> String {
     // The executable and the config are real data, not controlled literals,
     // so they are quoted exactly like `elevated_command` below. These lines
@@ -47,38 +48,49 @@ pub fn render_instructions(
     // a space, `$`, or a quote must re-parse as one argument, not several.
     let exe_str = gregg_update::stage::unix_shell_quote(exe);
     let cfg_str = gregg_update::stage::unix_shell_quote(config);
+    let cfg = config.display().to_string();
+    let with_config = config_flag_required(config, explicit);
     match method {
         StartupMethod::Systemd => {
             let unit = standard_systemd_unit_path().display().to_string();
             let binary = standard_systemd_binary().display().to_string();
-            let cfg = standard_systemd_config().display().to_string();
+            let install_lines = if with_config {
+                format!(
+                    "{}\n",
+                    elevated_command(exe, StartupMethodArg::Systemd, config, true)
+                )
+            } else {
+                format!(
+                    "{}\n# or explicitly:\n{}\n",
+                    elevated_command(exe, StartupMethodArg::Systemd, config, false),
+                    elevated_command(exe, StartupMethodArg::Systemd, config, true)
+                )
+            };
             format!(
                 "Systemd startup (Linux)\n\
                 \n\
                 Standard paths:\n\
-                  binary: {binary}\n\
-                  config: {cfg}\n\
-                  unit:   {unit}\n\
+                binary: {binary}\n\
+                config: {cfg}\n\
+                unit:   {unit}\n\
                 \n\
                 Install (requires root):\n\
-                  sudo {exe_str} startup install --method systemd\n\
-                  # or explicitly:\n\
-                  sudo {exe_str} startup install --method systemd --config {cfg_str}\n\
+                {install_lines}\
                 \n\
                 The installer will:\n\
-                  - verify {binary} exists\n\
-                  - ensure the greggd system user/group exists\n\
-                  - create {cfg} if absent (preserve existing)\n\
-                  - write {unit} atomically\n\
-                  - run: systemctl daemon-reload\n\
-                  - run: systemctl enable greggd\n\
-                  - start or restart the service\n\
+                - verify {binary} exists\n\
+                - ensure the greggd system user/group exists\n\
+                - create {cfg} if absent (preserve existing)\n\
+                - write {unit} atomically\n\
+                - run: systemctl daemon-reload\n\
+                - run: systemctl enable greggd\n\
+                - start or restart the service\n\
                 \n\
                 Manual/status commands:\n\
-                  systemctl status greggd\n\
-                  systemctl restart greggd\n\
-                  systemctl stop greggd\n\
-                  journalctl -u greggd -f\n\
+                systemctl status greggd\n\
+                systemctl restart greggd\n\
+                systemctl stop greggd\n\
+                journalctl -u greggd -f\n\
                 \n\
                 Config location: {cfg}\n"
             )
@@ -86,25 +98,25 @@ pub fn render_instructions(
         StartupMethod::Launchd => {
             let plist = standard_launchd_plist_path().display().to_string();
             let binary = standard_launchd_binary().display().to_string();
-            let cfg = standard_launchd_config().display().to_string();
             let label = launchd_label();
+            let install_line = elevated_command(exe, StartupMethodArg::Launchd, config, explicit);
             format!(
                 "Launchd startup (macOS)\n\
                 \n\
                 Standard paths:\n\
-                  binary: {binary}\n\
-                  config: {cfg}\n\
-                  plist:  {plist}\n\
-                  label:  {label}\n\
+                binary: {binary}\n\
+                config: {cfg}\n\
+                plist:  {plist}\n\
+                label:  {label}\n\
                 \n\
                 Install (requires root):\n\
-                  sudo {exe_str} startup install --method launchd\n\
+                {install_line}\n\
                 \n\
                 Manual/status commands:\n\
-                  sudo launchctl bootstrap system {plist}\n\
-                  sudo launchctl kickstart -k system/{label}\n\
-                  sudo launchctl bootout system/{label}\n\
-                  log show --predicate 'process == \"greggd\"' --last 5m\n\
+                sudo launchctl bootstrap system {plist}\n\
+                sudo launchctl kickstart -k system/{label}\n\
+                sudo launchctl bootout system/{label}\n\
+                log show --predicate 'process == \"greggd\"' --last 5m\n\
                 \n\
                 Config location: {cfg}\n"
             )
@@ -113,6 +125,13 @@ pub fn render_instructions(
             // Instructions always show the explicit --config form so the
             // operator can copy-paste a deterministic entry.
             let block = cron_block(exe, config, true).unwrap_or_else(|e| format!("# error: {e}\n"));
+            let install_lines = if with_config {
+                format!("{exe_str} startup install --method cron --config {cfg_str}\n")
+            } else {
+                format!(
+                    "{exe_str} startup install --method cron\n# with explicit config:\n{exe_str} startup install --method cron --config {cfg_str}\n"
+                )
+            };
             format!(
                 "Cron startup (Unix, non-systemd)\n\
                 \n\
@@ -124,18 +143,16 @@ pub fn render_instructions(
                 Canonical cron entries for this host:\n\
                 {block}\n\
                 Install (user-local, no root required):\n\
-                  {exe_str} startup install --method cron\n\
-                  # with explicit config:\n\
-                  {exe_str} startup install --method cron --config {cfg_str}\n\
+                {install_lines}\
                 \n\
                 Manual installation:\n\
-                  crontab -l > /tmp/crontab.tmp  # or create empty if no crontab\n\
-                  # append the two lines above (including the marker comment)\n\
-                  crontab /tmp/crontab.tmp\n\
-                  crontab -l   # verify\n\
+                crontab -l > /tmp/crontab.tmp  # or create empty if no crontab\n\
+                # append the two lines above (including the marker comment)\n\
+                crontab /tmp/crontab.tmp\n\
+                crontab -l   # verify\n\
                 \n\
                 The managed block is identified by:\n\
-                  {marker}\n\
+                {marker}\n\
                 Rerunning `startup install --method cron` is idempotent and preserves\n\
                 unrelated crontab entries.\n\
                 \n\
@@ -145,6 +162,12 @@ pub fn render_instructions(
             )
         }
         StartupMethod::WindowsScm => {
+            let scm_config =
+                if gregg_update::uninstall::paths_equivalent(config, &Config::default_path()) {
+                    "%ProgramData%\\gregg\\greggd.toml".to_string()
+                } else {
+                    cfg
+                };
             format!(
                 "Windows Service (SCM)\n\
                 \n\
@@ -161,8 +184,8 @@ pub fn render_instructions(
                   display:     Gregg Metrics Daemon\n\
                   start type:  Automatic\n\
                   account:     NT AUTHORITY\\LocalService\n\
-                  config:      %ProgramData%\\gregg\\greggd.toml\n\
-                  image:       \"%ProgramFiles%\\Gregg\\greggd.exe\" service --config \"%ProgramData%\\gregg\\greggd.toml\"\n\
+                  config:      {scm_config}\n\
+                  image:       \"%ProgramFiles%\\Gregg\\greggd.exe\" service --config \"{scm_config}\"\n\
                 \n\
                 Lifecycle commands:\n\
                   greggd start\n\
@@ -171,24 +194,33 @@ pub fn render_instructions(
                   Get-Service greggd\n\
                   sc.exe query greggd\n\
                 \n\
-                Existing config at %ProgramData%\\gregg\\greggd.toml is preserved.\n\
+                Existing config at {scm_config} is preserved.\n\
                 `greggd startup install` on Windows reports service state; SCM\n\
                 registration remains owned by the PowerShell installer.\n",
                 version = env!("CARGO_PKG_VERSION"),
             )
         }
         StartupMethod::Direct => {
+            let config_suffix = if with_config {
+                format!(" --config {cfg_str}")
+            } else {
+                String::new()
+            };
+            let systemd_install =
+                elevated_command(exe, StartupMethodArg::Systemd, config, explicit);
+            let launchd_install =
+                elevated_command(exe, StartupMethodArg::Launchd, config, explicit);
             format!(
                 "Direct (unmanaged)\n\
                 \n\
                 No system service manager detected. Run the daemon directly:\n\
-                  {exe_str} run --config {cfg_str}\n\
+                {exe_str} run --config {cfg_str}\n\
                 \n\
                 For automatic startup, install via cron:\n\
-                  {exe_str} startup install --method cron\n\
+                {exe_str} startup install --method cron{config_suffix}\n\
                 Or use a system service if available:\n\
-                  sudo {exe_str} startup install --method systemd   # Linux\n\
-                  sudo {exe_str} startup install --method launchd   # macOS\n"
+                {systemd_install}   # Linux\n\
+                {launchd_install}   # macOS\n"
             )
         }
     }
@@ -383,15 +415,35 @@ pub(crate) fn ensure_standard_binary(exe: &Path, expected: &Path) -> Result<(), 
     })
 }
 
-pub(crate) fn elevated_command(exe: &Path, method: StartupMethodArg) -> String {
-    // The executable is real data, not a controlled literal, so it is quoted:
-    // a path with a space, `$`, or a quote in it must re-parse as one argument
-    // when the operator copies this exact command. `method` is this crate's
-    // own vocabulary and carries no metacharacter.
+/// Whether a printed copy-paste command must carry `--config`: the operator
+/// selected the flag explicitly, or the resolved config differs from the
+/// standard placement so a command without it would target another file.
+pub(crate) fn config_flag_required(config: &Path, explicit: bool) -> bool {
+    explicit || !gregg_update::uninstall::paths_equivalent(config, &Config::default_path())
+}
+
+pub(crate) fn elevated_command(
+    exe: &Path,
+    method: StartupMethodArg,
+    config: &Path,
+    explicit: bool,
+) -> String {
+    // The executable and config are real data, not controlled literals, so
+    // they are quoted: a path with a space, `$`, or a quote in it must
+    // re-parse as one argument when the operator copies this exact command.
+    // `method` is this crate's own vocabulary and carries no metacharacter.
     let exe_str = gregg_update::stage::unix_shell_quote(exe);
+    let config_flag = if config_flag_required(config, explicit) {
+        format!(
+            " --config {}",
+            gregg_update::stage::unix_shell_quote(config)
+        )
+    } else {
+        String::new()
+    };
     match method {
-        StartupMethodArg::Auto => format!("sudo {exe_str} startup install"),
-        other => format!("sudo {exe_str} startup install --method {other}"),
+        StartupMethodArg::Auto => format!("sudo {exe_str} startup install{config_flag}"),
+        other => format!("sudo {exe_str} startup install --method {other}{config_flag}"),
     }
 }
 pub(crate) fn ensure_config_preserved(config_path: &Path) -> io::Result<()> {
@@ -459,6 +511,7 @@ pub(crate) fn manager_error_is_permission(message: &str) -> bool {
         || message.contains("access denied")
         || message.contains("not authorized")
         || message.contains("authentication")
+        || message.contains("operation not permitted")
 }
 // ── Unified install dispatch ──────────────────────────────────────────────
 pub fn install_startup(
@@ -470,8 +523,8 @@ pub fn install_startup(
     let method = resolve_startup_method(method_arg);
     // Explicit method overrides auto; if auto selected systemd but privilege missing, do not fallback to cron.
     match method {
-        StartupMethod::Systemd => install_systemd(exe, config_path),
-        StartupMethod::Launchd => install_launchd(exe, config_path),
+        StartupMethod::Systemd => install_systemd(exe, config_path, explicit_config),
+        StartupMethod::Launchd => install_launchd(exe, config_path, explicit_config),
         StartupMethod::Cron | StartupMethod::Direct => {
             install_cron(exe, config_path, explicit_config)
         }
@@ -702,8 +755,8 @@ fn execute_restart(
     explicit: bool,
 ) -> Result<(), InstallError> {
     match route {
-        RestartRoute::Systemd => restart_systemd(exe),
-        RestartRoute::Launchd => restart_launchd(exe),
+        RestartRoute::Systemd => restart_systemd(exe, config_path, explicit),
+        RestartRoute::Launchd => restart_launchd(exe, config_path, explicit),
         RestartRoute::WindowsScm => {
             #[cfg(target_os = "windows")]
             {
@@ -713,7 +766,14 @@ fn execute_restart(
                         let msg = e.to_string().to_lowercase();
                         if msg.contains("access denied") || msg.contains("permission") {
                             InstallError::Permission {
-                                message: format!("permission denied restarting service: {e}; rerun as Administrator"),
+                                message: format!(
+                                    "permission denied restarting service: {e}; rerun: {}",
+                                    gregg_update::elevated_rerun_command(
+                                        exe,
+                                        "restart",
+                                        explicit.then_some(config_path),
+                                    )
+                                ),
                             }
                         } else {
                             InstallError::Other(format!("service restart failed: {e}"))
@@ -823,7 +883,8 @@ pub fn start_daemon(exe: &Path) -> Result<(), InstallError> {
                     if message.contains("access denied") || message.contains("permission") {
                         InstallError::Permission {
                             message: format!(
-                                "permission denied starting service: {error}; rerun as Administrator"
+                                "permission denied starting service: {error}; rerun: {}",
+                                gregg_update::elevated_rerun_command(exe, "start", None)
                             ),
                         }
                     } else {
@@ -854,22 +915,48 @@ mod tests {
         assert_eq!(
             elevated_command(
                 Path::new("/usr/local/bin/greggd"),
-                StartupMethodArg::Systemd
+                StartupMethodArg::Systemd,
+                &Config::default_path(),
+                false
             ),
             "sudo '/usr/local/bin/greggd' startup install --method systemd",
             "quoting is unconditional, so a plain path is quoted too"
         );
         assert_eq!(
-            elevated_command(Path::new("/opt/My Tools/greggd"), StartupMethodArg::Auto),
+            elevated_command(
+                Path::new("/opt/My Tools/greggd"),
+                StartupMethodArg::Auto,
+                &Config::default_path(),
+                false
+            ),
             "sudo '/opt/My Tools/greggd' startup install"
         );
         assert_eq!(
-            elevated_command(Path::new("/opt/$HOME/greggd"), StartupMethodArg::Launchd),
+            elevated_command(
+                Path::new("/opt/$HOME/greggd"),
+                StartupMethodArg::Launchd,
+                &Config::default_path(),
+                false
+            ),
             "sudo '/opt/$HOME/greggd' startup install --method launchd"
         );
         assert_eq!(
-            elevated_command(Path::new("/opt/it's greggd"), StartupMethodArg::Systemd),
+            elevated_command(
+                Path::new("/opt/it's greggd"),
+                StartupMethodArg::Systemd,
+                &Config::default_path(),
+                false
+            ),
             "sudo '/opt/it'\\''s greggd' startup install --method systemd"
+        );
+        assert_eq!(
+            elevated_command(
+                Path::new("/opt/My Tools/greggd"),
+                StartupMethodArg::Systemd,
+                Path::new("/opt/My Tools/custom config.toml"),
+                true
+            ),
+            "sudo '/opt/My Tools/greggd' startup install --method systemd --config '/opt/My Tools/custom config.toml'"
         );
     }
 
@@ -897,8 +984,10 @@ mod tests {
 
         let launchd = rendered(StartupMethod::Launchd);
         assert!(
-            launchd.contains(&format!("sudo '{exe}' startup install --method launchd")),
-            "launchd install line is unquoted: {launchd}"
+            launchd.contains(&format!(
+                "sudo '{exe}' startup install --method launchd --config '{cfg}'"
+            )),
+            "launchd install line is unquoted or omits the selected config: {launchd}"
         );
 
         let cron = rendered(StartupMethod::Cron);
@@ -965,6 +1054,63 @@ mod tests {
         );
         assert!(s3.contains("com.eggstack.greggd"));
         assert!(s3.contains("/Library/LaunchDaemons/com.eggstack.greggd.plist"));
+    }
+
+    #[test]
+    fn instructions_use_the_selected_config_path() {
+        let exe = "/usr/local/bin/greggd";
+        let exe_path = Path::new(exe);
+        let default_cfg = Config::default_path();
+        let default_display = default_cfg.display().to_string();
+
+        let systemd_default =
+            render_instructions(StartupMethod::Systemd, exe_path, &default_cfg, false);
+        assert!(systemd_default.contains(&format!(
+            "sudo '{exe}' startup install --method systemd\n# or explicitly:"
+        )));
+        assert!(systemd_default.contains(&format!("config: {default_display}")));
+
+        let launchd_default =
+            render_instructions(StartupMethod::Launchd, exe_path, &default_cfg, false);
+        assert!(
+            launchd_default.contains(&format!("sudo '{exe}' startup install --method launchd\n"))
+        );
+        assert!(!launchd_default.contains("--config"));
+
+        let cron_default = render_instructions(StartupMethod::Cron, exe_path, &default_cfg, false);
+        assert!(cron_default.contains(&format!("'{exe}' startup install --method cron\n")));
+        assert!(cron_default.contains("# with explicit config:"));
+
+        let scm_default =
+            render_instructions(StartupMethod::WindowsScm, exe_path, &default_cfg, false);
+        assert!(scm_default.contains("%ProgramData%\\gregg\\greggd.toml"));
+
+        let custom = Path::new("/srv/gregg/selected config.toml");
+        let custom_display = custom.display().to_string();
+        let custom_systemd = render_instructions(StartupMethod::Systemd, exe_path, custom, true);
+        assert!(custom_systemd.contains(&format!("config: {custom_display}")));
+        assert!(custom_systemd.contains(&format!(
+            "sudo '{exe}' startup install --method systemd --config '{custom_display}'"
+        )));
+        assert!(!custom_systemd.contains(&default_display));
+
+        let custom_launchd = render_instructions(StartupMethod::Launchd, exe_path, custom, true);
+        assert!(custom_launchd.contains(&format!("config: {custom_display}")));
+        assert!(custom_launchd.contains(&format!(
+            "sudo '{exe}' startup install --method launchd --config '{custom_display}'"
+        )));
+
+        let custom_cron = render_instructions(StartupMethod::Cron, exe_path, custom, true);
+        assert!(custom_cron.contains(&format!(
+            "'{exe}' startup install --method cron --config '{custom_display}'"
+        )));
+
+        let custom_direct = render_instructions(StartupMethod::Direct, exe_path, custom, true);
+        assert!(custom_direct.contains(&format!("--config '{custom_display}'")));
+
+        let scm_custom = render_instructions(StartupMethod::WindowsScm, exe_path, custom, true);
+        assert!(scm_custom.contains("selected config.toml"));
+        assert!(!scm_custom.contains("%ProgramData%\\gregg\\greggd.toml"));
     }
     #[cfg(unix)]
     #[test]
@@ -1130,6 +1276,8 @@ mod tests {
             "Interactive authentication required"
         ));
         assert!(manager_error_is_permission("Access denied"));
+        assert!(manager_error_is_permission("Operation not permitted"));
+        assert!(manager_error_is_permission("operation not permitted"));
         assert!(!manager_error_is_permission("unit failed"));
     }
     #[test]

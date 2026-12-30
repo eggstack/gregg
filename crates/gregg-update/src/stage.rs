@@ -35,26 +35,79 @@ pub fn unix_shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
+/// Quote a path for a Windows command line using the `CommandLineToArgvW`
+/// rules: surround in double quotes and escape backslashes that precede a
+/// quote and trailing backslashes before the closing quote.
+#[must_use]
+pub fn windows_shell_quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..=backslashes {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    // Trailing backslashes precede the closing quote, so CommandLineToArgvW
+    // requires them doubled.
+    for _ in 0..backslashes {
+        out.push('\\');
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 /// Render the exact command an operator should rerun with the privilege level
-/// required by the host platform. The updater never performs elevation itself.
+/// required by the host platform, naming the selected config when one differs
+/// from the default placement. The updater never performs elevation itself.
 ///
 /// `operation` is deliberately left unquoted: every call site passes a
 /// controlled literal from this crate's own vocabulary (`update`, `uninstall`,
 /// `uninstall --purge`) — verbs and flags, never a path or other input — so it
-/// carries no metacharacter. The executable is real data and is quoted.
+/// carries no metacharacter. The executable and config are real data and are
+/// quoted for the platform shell.
 #[must_use]
-pub fn elevated_rerun_hint(exe: &Path, operation: &str) -> String {
+pub fn elevated_rerun_command(exe: &Path, operation: &str, config: Option<&Path>) -> String {
     #[cfg(windows)]
     {
+        let exe = windows_shell_quote(exe);
+        let config = config.map(|path| format!(" --config {}", windows_shell_quote(path)));
         format!(
-            "run from an Administrator terminal/PowerShell: \"{}\" {operation}",
-            exe.display()
+            "run from an Administrator terminal/PowerShell: {exe}{} {operation}",
+            config.unwrap_or_default()
         )
     }
     #[cfg(not(windows))]
     {
-        format!("sudo {} {operation}", unix_shell_quote(exe))
+        let exe = unix_shell_quote(exe);
+        let config = config.map(|path| format!(" --config {}", unix_shell_quote(path)));
+        format!("sudo {exe}{} {operation}", config.unwrap_or_default())
     }
+}
+
+/// Render the exact elevated rerun hint for the default configuration.
+///
+/// Kept as the config-free convenience wrapper over
+/// [`elevated_rerun_command`]; callers with a selected config pass it through
+/// the config-aware form so the hint stays copy-paste rerunnable.
+#[must_use]
+pub fn elevated_rerun_hint(exe: &Path, operation: &str) -> String {
+    elevated_rerun_command(exe, operation, None)
 }
 
 /// Create an exclusive owner-private temp dir for update staging.
@@ -191,6 +244,7 @@ pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
 pub fn check_directory_writable_for(
     dir: &Path,
     original_exe: &Path,
+    config: Option<&Path>,
     operation: &str,
 ) -> Result<(), UpdateError> {
     // Retry on `AlreadyExists`: mix timestamp, per-process sequence, and
@@ -218,7 +272,7 @@ pub fn check_directory_writable_for(
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 return Err(UpdateError::PermissionDenied {
                     message: format!("permission denied writing to {}", dir.display()),
-                    elevated: elevated_rerun_hint(original_exe, operation),
+                    elevated: elevated_rerun_command(original_exe, operation, config),
                 });
             }
             Err(e) => {
@@ -238,6 +292,7 @@ pub fn check_directory_writable_for(
 pub fn check_write_permission_for(
     exe_path: &Path,
     original_exe: &Path,
+    config: Option<&Path>,
     operation: &str,
 ) -> Result<(), UpdateError> {
     let parent = exe_path.parent().ok_or_else(|| {
@@ -246,7 +301,7 @@ pub fn check_write_permission_for(
             exe_path.display()
         ))
     })?;
-    check_directory_writable_for(parent, original_exe, operation)
+    check_directory_writable_for(parent, original_exe, config, operation)
 }
 
 /// Probe whether the install location is writable, with the elevated
@@ -255,7 +310,7 @@ pub fn check_write_permission_for(
 /// Thin wrapper over [`check_write_permission_for`] preserving the
 /// established update-contract hint.
 pub fn check_write_permission(exe_path: &Path, original_exe: &Path) -> Result<(), UpdateError> {
-    check_write_permission_for(exe_path, original_exe, "update")
+    check_write_permission_for(exe_path, original_exe, None, "update")
 }
 
 /// Replace the current executable with a verified candidate.
@@ -263,14 +318,19 @@ pub fn check_write_permission(exe_path: &Path, original_exe: &Path) -> Result<()
 /// On Unix this is a same-filesystem atomic rename where practical and
 /// preserves symlink targets; on Windows it handles the running-image
 /// semantics. Never overwrites a symlink file itself.
-pub fn replace_current_exe(candidate: &Path, program: &str) -> Result<(), UpdateError> {
+pub fn replace_current_exe(
+    candidate: &Path,
+    program: &str,
+    config: Option<&Path>,
+) -> Result<(), UpdateError> {
     self_replace::self_replace(candidate).map_err(|e| {
         if e.kind() == io::ErrorKind::PermissionDenied {
             UpdateError::PermissionDenied {
                 message: format!("permission denied replacing executable: {e}"),
-                elevated: elevated_rerun_hint(
+                elevated: elevated_rerun_command(
                     &std::env::current_exe().unwrap_or_else(|_| PathBuf::from(program)),
                     "update",
+                    config,
                 ),
             }
         } else {
@@ -328,6 +388,7 @@ mod tests {
         check_directory_writable_for(
             dir.path(),
             Path::new("/usr/local/bin/gregg"),
+            None,
             "uninstall --purge",
         )
         .expect("a fresh private directory is writable");
@@ -339,9 +400,13 @@ mod tests {
 
         let blocker = dir.path().join("not-a-dir");
         fs::write(&blocker, b"x").unwrap();
-        let error =
-            check_directory_writable_for(&blocker, Path::new("/usr/local/bin/gregg"), "uninstall")
-                .expect_err("a regular file is not a writable directory");
+        let error = check_directory_writable_for(
+            &blocker,
+            Path::new("/usr/local/bin/gregg"),
+            None,
+            "uninstall",
+        )
+        .expect_err("a regular file is not a writable directory");
         assert!(
             matches!(error, UpdateError::Io(_)),
             "unexpected probe error: {error}"
@@ -359,6 +424,7 @@ mod tests {
         let result = check_directory_writable_for(
             &dir,
             Path::new("/usr/local/bin/gregg"),
+            None,
             "uninstall --purge",
         );
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -429,6 +495,40 @@ mod tests {
         let hostile = elevated_rerun_hint(Path::new("/tmp/a;rm -rf ~/'x"), "uninstall");
         #[cfg(not(windows))]
         assert_eq!(hostile, "sudo '/tmp/a;rm -rf ~/'\\''x' uninstall");
+    }
+
+    #[test]
+    fn elevated_hint_carries_selected_config() {
+        let hint = elevated_rerun_command(
+            Path::new("/opt/My Tools/gregg"),
+            "uninstall --purge",
+            Some(Path::new("/home/u/custom config/gregg.toml")),
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            hint,
+            "sudo '/opt/My Tools/gregg' --config '/home/u/custom config/gregg.toml' uninstall --purge"
+        );
+        #[cfg(windows)]
+        {
+            assert!(hint.contains("Administrator"));
+            assert!(!hint.contains("sudo"));
+            assert!(hint.contains("\"--config\"") || hint.contains("--config \""));
+            assert!(hint.contains("uninstall --purge"));
+        }
+    }
+
+    #[test]
+    fn windows_quoting_escapes_quotes_and_trailing_backslashes() {
+        assert_eq!(
+            windows_shell_quote(Path::new("C:\\Program Files\\gregg.exe")),
+            "\"C:\\Program Files\\gregg.exe\""
+        );
+        assert_eq!(windows_shell_quote(Path::new("C:\\a\\")), "\"C:\\a\\\\\"");
+        assert_eq!(
+            windows_shell_quote(Path::new("C:\\say \"hi\".exe")),
+            "\"C:\\say \\\"hi\\\".exe\""
+        );
     }
 
     #[test]

@@ -438,28 +438,30 @@ const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> 
 const FILE_DEVICE_DISK: u32 = 0x0007;
 /// `METHOD_BUFFERED` from `winioctl.h`.
 const METHOD_BUFFERED: u32 = 0x0000;
-/// `FILE_READ_ACCESS` from `winnt.h`.
+/// `FILE_ANY_ACCESS` from `winnt.h`.
+const FILE_ANY_ACCESS: u32 = 0;
+/// `FILE_READ_ACCESS` from `winnt.h`; retained for cross-check IOCTL tests.
+#[cfg(test)]
 const FILE_READ_ACCESS: u32 = 0x0001;
 
 /// `IOCTL_DISK_PERFORMANCE` — the `DISK_PERFORMANCE` counter query this
 /// collector's output structure is shaped for.
 ///
-/// It is `CTL_CODE(FILE_DEVICE_DISK, 0x20, METHOD_BUFFERED, FILE_READ_ACCESS)`.
-/// The near-miss `0x0007_0020` decodes as `FILE_DEVICE_DISK`, function `0x08`,
-/// `METHOD_BUFFERED`, `FILE_ANY_ACCESS` — that is
-/// `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`, a different request with a different
-/// output structure, so it can never populate these counters.
+/// It is `CTL_CODE(FILE_DEVICE_DISK, 0x08, METHOD_BUFFERED, FILE_ANY_ACCESS)`
+/// (`0x0007_0020`). `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` is function `0x28` and
+/// composes to `0x0007_00A0`, a different request with a different output
+/// structure, so the two cannot populate each other's buffers.
 const IOCTL_DISK_PERFORMANCE: u32 =
-    ctl_code(FILE_DEVICE_DISK, 0x20, METHOD_BUFFERED, FILE_READ_ACCESS);
+    ctl_code(FILE_DEVICE_DISK, 0x08, METHOD_BUFFERED, FILE_ANY_ACCESS);
 
-/// Access granted to a physical-drive handle.
+/// Access requested for a physical-drive handle.
 ///
-/// The I/O manager compares the IOCTL's `RequiresFileAccess` against the
-/// access already granted to the handle *before* the driver sees the request,
-/// so a zero-access handle is refused with `ERROR_ACCESS_DENIED` and
-/// `CreateFileW` returns `INVALID_HANDLE_VALUE`. It must therefore carry at
-/// least the `FILE_READ_ACCESS` that `IOCTL_DISK_PERFORMANCE` declares.
-const DISK_HANDLE_ACCESS: u32 = FILE_READ_ACCESS;
+/// The I/O manager compares the IOCTL's `RequiresFileAccess` (encoded in its
+/// access bits) against the access granted to the handle *before* the driver
+/// sees the request. `IOCTL_DISK_PERFORMANCE` declares `FILE_ANY_ACCESS`, so a
+/// query handle opened with zero desired access (`FILE_ANY_ACCESS`) satisfies
+/// that check without requesting read or write access to the device.
+const DISK_HANDLE_ACCESS: u32 = FILE_ANY_ACCESS;
 
 // ---------------------------------------------------------------------------
 // Network interface types (`IF_TYPE` from `ipifcons.h`; stable ABI)
@@ -912,9 +914,9 @@ fn validate_drive_string_count(required: u32) -> Result<usize, CollectError> {
 mod tests {
     use super::{
         ctl_code, is_aggregate_member_type, mhz_to_hz, page_size_bytes,
-        validate_drive_string_count, DISK_HANDLE_ACCESS, FILE_DEVICE_DISK, FILE_READ_ACCESS,
-        IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IOCTL_DISK_PERFORMANCE,
-        METHOD_BUFFERED,
+        validate_drive_string_count, DISK_HANDLE_ACCESS, FILE_ANY_ACCESS, FILE_DEVICE_DISK,
+        FILE_READ_ACCESS, IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+        IOCTL_DISK_PERFORMANCE, METHOD_BUFFERED,
     };
     use crate::error::CollectErrorKind;
 
@@ -941,47 +943,49 @@ mod tests {
         assert_eq!(error.kind, CollectErrorKind::SourceUnavailable);
     }
 
-    /// Pin the literal and its `CTL_CODE` composition to the published `IOCTL_DISK_PERFORMANCE` value.
+    /// Pin the literal and its `CTL_CODE` composition to the published
+    /// `IOCTL_DISK_PERFORMANCE` value.
     #[test]
     fn disk_performance_ioctl_matches_ctl_code_composition() {
-        assert_eq!(IOCTL_DISK_PERFORMANCE, 0x0007_4080);
+        assert_eq!(IOCTL_DISK_PERFORMANCE, 0x0007_0020);
         assert_eq!(
             IOCTL_DISK_PERFORMANCE,
-            ctl_code(FILE_DEVICE_DISK, 0x20, METHOD_BUFFERED, FILE_READ_ACCESS)
+            ctl_code(FILE_DEVICE_DISK, 0x08, METHOD_BUFFERED, FILE_ANY_ACCESS)
         );
         // Device type, function, method and access decode back out of the
         // published literal exactly as `CTL_CODE` laid them down.
         assert_eq!(IOCTL_DISK_PERFORMANCE >> 16, FILE_DEVICE_DISK);
-        assert_eq!((IOCTL_DISK_PERFORMANCE >> 14) & 0x3, FILE_READ_ACCESS);
-        assert_eq!((IOCTL_DISK_PERFORMANCE >> 2) & 0xFFF, 0x20);
+        assert_eq!((IOCTL_DISK_PERFORMANCE >> 14) & 0x3, FILE_ANY_ACCESS);
+        assert_eq!((IOCTL_DISK_PERFORMANCE >> 2) & 0xFFF, 0x08);
         assert_eq!(IOCTL_DISK_PERFORMANCE & 0x3, METHOD_BUFFERED);
     }
 
-    /// `0x0007_0020` is `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`, not the performance-counter request.
+    /// `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` is `0x0007_00A0`, distinct from the
+    /// performance-counter request.
     #[test]
     fn geometry_ex_literal_is_not_the_performance_ioctl() {
-        const FILE_ANY_ACCESS: u32 = 0;
-        let geometry_ex = ctl_code(FILE_DEVICE_DISK, 0x08, METHOD_BUFFERED, FILE_ANY_ACCESS);
-        assert_eq!(geometry_ex, 0x0007_0020);
-        assert_ne!(geometry_ex, IOCTL_DISK_PERFORMANCE);
+        const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00A0;
+        assert_eq!(
+            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            ctl_code(FILE_DEVICE_DISK, 0x28, METHOD_BUFFERED, FILE_ANY_ACCESS)
+        );
+        assert_ne!(IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_PERFORMANCE);
         // The cross-checked `IOCTL_DISK_GET_LENGTH_INFO` value composes
-        // through the same formula and must differ from both.
+        // through the same formula with FILE_READ_ACCESS and must differ from
+        // both.
         assert_eq!(
             ctl_code(FILE_DEVICE_DISK, 0x17, METHOD_BUFFERED, FILE_READ_ACCESS),
             0x0007_405C
         );
     }
 
-    /// The I/O manager checks `RequiresFileAccess` before dispatch; the handle therefore needs `FILE_READ_ACCESS`.
+    /// The handle's desired access matches the IOCTL's `FILE_ANY_ACCESS`
+    /// requirement.
     #[test]
     fn disk_handle_access_satisfies_the_ioctl_requirement() {
-        assert_eq!(DISK_HANDLE_ACCESS, FILE_READ_ACCESS);
-        assert_eq!(FILE_READ_ACCESS, 1);
+        assert_eq!(DISK_HANDLE_ACCESS, FILE_ANY_ACCESS);
+        assert_eq!(FILE_ANY_ACCESS, 0);
         assert_eq!((IOCTL_DISK_PERFORMANCE >> 14) & 0x3, DISK_HANDLE_ACCESS);
-        assert_ne!(
-            DISK_HANDLE_ACCESS, 0,
-            "a zero-access handle fails with ERROR_ACCESS_DENIED"
-        );
     }
 
     /// Tunnel, PPP and loopback rows leave the aggregate; physical links stay.
