@@ -494,9 +494,8 @@ impl Engine {
                     stop = Control::Stop;
                 }
                 () = hub.shutdown.cancelled() => {
-                    // A frontend asked the daemon to stop. Its acknowledgement
-                    // is already queued on its own connection, so exiting here
-                    // cannot lose it.
+                    // A frontend asked the daemon to stop. Its connection
+                    // may deliver the queued acknowledgement or end cleanly.
                     stop = Control::Stop;
                 }
 
@@ -1160,6 +1159,18 @@ async fn serve(mut connection: Connection, hub: Arc<Hub>, subscriber: u64) {
     hub.with_cron_intents(|intents| intents.remove(subscriber));
 }
 
+/// End the verified frontend session without waiting on a stalled peer.
+fn finish_frontend_shutdown(connection: &mut Connection, handshake_done: bool) {
+    // Unix writes are nonblocking. Windows byte-mode pipe writes are not:
+    // drop the connection instead of allowing a stopped daemon to hang.
+    #[cfg(unix)]
+    if handshake_done {
+        let _ = connection.write_frame(&FrontendFrame::ShuttingDown);
+    }
+    #[cfg(not(unix))]
+    let _ = (connection, handshake_done);
+}
+
 async fn serve_inner(
     connection: &mut Connection,
     hub: &Arc<Hub>,
@@ -1171,6 +1182,10 @@ async fn serve_inner(
     let mut read_buffer = vec![0_u8; READ_BUFFER_BYTES];
 
     loop {
+        if hub.shutdown.is_cancelled() {
+            finish_frontend_shutdown(connection, handshake_done);
+            return Ok(());
+        }
         if !handshake_done {
             if let Some(request) = connection.try_read_request()? {
                 match request {
@@ -1220,28 +1235,35 @@ async fn serve_inner(
             // `try_send`, never `send`: a full channel means the engine is
             // wedged, and blocking here would let one frontend hold the
             // accept loop hostage.
-            if hub
-                .requests
-                .try_send(Inbound {
-                    subscriber,
-                    request,
-                    acks: ack_tx.clone(),
-                })
-                .is_err()
-            {
-                return Err(TransportError::Protocol(
-                    "the client daemon is not accepting requests".to_owned(),
-                ));
+            match hub.requests.try_send(Inbound {
+                subscriber,
+                request,
+                acks: ack_tx.clone(),
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) if hub.shutdown.is_cancelled() => {
+                    finish_frontend_shutdown(connection, handshake_done);
+                    return Ok(());
+                }
+                Err(_) => {
+                    return Err(TransportError::Protocol(
+                        "the client daemon is not accepting requests".to_owned(),
+                    ));
+                }
             }
         }
 
         let mut write_state = false;
         tokio::select! {
+            () = hub.shutdown.cancelled() => {
+                finish_frontend_shutdown(connection, handshake_done);
+                return Ok(());
+            }
             changed = snapshots.changed() => {
                 if changed.is_err() {
                     // The daemon is gone. Report the reason rather than
                     // looking like a network failure.
-                    let _ = connection.write_frame(&FrontendFrame::ShuttingDown);
+                    finish_frontend_shutdown(connection, handshake_done);
                     return Ok(());
                 }
                 // Do not publish before the handshake has been answered. The
@@ -1658,7 +1680,7 @@ async fn request_shutdown(
         .map_err(|error| AttachError::Refused(error.to_string()))?;
     // A state document the handshake left buffered is not an answer, and
     // neither is a protocol violation or a timeout: only the acknowledgement
-    // or a clean disconnect is. Anything else used to be reported as a
+    // or a verified shutdown/clean disconnect is. Anything else used to be reported as a
     // successful stop, which is the unsound signal the endpoint check below
     // exists to backstop. The skip is bounded so a daemon that keeps
     // publishing cannot keep this read alive forever.
@@ -1686,8 +1708,10 @@ async fn request_shutdown(
                     })))
                 };
             }
-            // The daemon closes after honouring a stop, so a clean disconnect
-            // immediately after the request is a success, not a failure.
+            // Only an identified attachment can reach here. A typed shutdown
+            // or clean disconnect is followed by the same endpoint-gone check
+            // as an explicit acknowledgement.
+            Ok(FrontendFrame::ShuttingDown) => break Ok(()),
             Err(error) if error.is_disconnect() => break Ok(()),
             Err(error) => break Err(AttachError::Refused(error.to_string())),
             Ok(other) => {
@@ -1863,6 +1887,40 @@ pub(crate) mod test_support {
                 .expect("the daemon task must not panic")
                 .expect("a clean stop must not be an error");
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn stopped_daemon_closes_an_already_verified_frontend() {
+        let dir = TempDir::new("attached-shutdown");
+        let running = Running::start(&dir, write_empty_config(&dir));
+        running.ready().await;
+        let mut attached = attach(&running.identity, env!("CARGO_PKG_VERSION"))
+            .await
+            .expect("verified attachment");
+        let _ = next_snapshot_within(&mut attached.frames, DOCUMENT_BUDGET).await;
+
+        running.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            #[cfg(unix)]
+            let mut saw_shutdown = false;
+            loop {
+                match attached.frames.next().await {
+                    #[cfg(unix)]
+                    Ok(FrontendFrame::ShuttingDown) => saw_shutdown = true,
+                    Ok(FrontendFrame::Snapshot(_)) | Ok(FrontendFrame::ControlAck { .. }) => {}
+                    Err(crate::clientd::FrontError::Disconnected) => break,
+                    other => panic!("unexpected shutdown result: {other:?}"),
+                }
+            }
+            #[cfg(unix)]
+            assert!(
+                saw_shutdown,
+                "an unbackpressured verified Unix session receives typed shutdown"
+            );
+        })
+        .await
+        .expect("stopped daemon releases its attached frontend");
     }
 
     /// How long a single expected document may take to arrive.

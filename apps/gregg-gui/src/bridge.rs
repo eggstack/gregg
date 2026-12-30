@@ -396,6 +396,21 @@ fn attach_failure_is_retryable(error: &gregg::clientd::EnsureError) -> bool {
     )
 }
 
+fn frame_failure_is_retryable(error: &gregg::clientd::FrontError) -> bool {
+    use gregg::clientd::{FrontError, TransportError};
+    match error {
+        FrontError::Disconnected | FrontError::Transport(TransportError::Disconnected) => true,
+        FrontError::Transport(TransportError::Io(error)) => matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    }
+}
+
 /// None is terminal; Some indicates a transient session end, recording whether a valid document was received.
 async fn pump_attachment(
     store: &ConfigStore,
@@ -449,11 +464,12 @@ async fn pump_attachment(
     loop {
         tokio::select! {
             frame = frames.next() => {
-                let Ok(frame) = frame else {
-                    publisher.publish(BridgeMessage::Failed {
-                        reason: "the client daemon closed the connection".to_owned(),
-                    });
-                    return Some(received_snapshot);
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        publisher.publish(BridgeMessage::Failed { reason: error.to_string() });
+                        return frame_failure_is_retryable(&error).then_some(received_snapshot);
+                    }
                 };
                 match frame {
                     FrontendFrame::Snapshot(snapshot) => {
@@ -620,6 +636,22 @@ pub fn frontend_executable() -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_typed_frame_disconnects_are_retryable() {
+        use gregg::clientd::{FrontError, TransportError};
+        assert!(frame_failure_is_retryable(&FrontError::Disconnected));
+        assert!(frame_failure_is_retryable(&FrontError::Transport(
+            TransportError::Disconnected
+        )));
+        assert!(!frame_failure_is_retryable(&FrontError::Transport(
+            TransportError::Protocol("invalid".into())
+        )));
+        assert!(!frame_failure_is_retryable(&FrontError::Malformed(
+            "invalid".into()
+        )));
+        assert!(!frame_failure_is_retryable(&FrontError::Timeout));
+    }
+
     #[test]
     fn ownership_or_version_refusal_is_terminal_but_missing_helper_can_recover() {
         use gregg::clientd::EnsureError;
