@@ -805,8 +805,12 @@ async fn run_with_host(args: &Args) -> Result<(), String> {
             return Err(format!(
                 "the tray never carried the live fleet state: the tooltip was {:?} \
                  (expected it to contain {:?}) and the menu labels were {:?} \
-                 (expected one to mention {:?})",
-                candidate.tooltip_title, args.expect_status, candidate.labels, QUIT_ENTRY
+                 (expected one to mention {:?}); GUI output:\n{}",
+                candidate.tooltip_title,
+                args.expect_status,
+                candidate.labels,
+                QUIT_ENTRY,
+                transcript_text(&transcript)
             ));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
