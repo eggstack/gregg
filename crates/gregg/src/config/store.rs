@@ -75,16 +75,21 @@ pub(crate) fn set_secure_permissions(file: &fs::File) -> io::Result<()> {
 ///
 /// Only files older than `STALE_TEMP_AGE` are removed: a concurrent writer's
 /// in-flight temp matches the same `.gregg-*.toml.tmp` pattern and must not
-/// be unlinked mid-write. Best-effort: all errors are swallowed (with a
-/// warning on Windows) so cleanup never fails a user load/write.
+/// be unlinked mid-write. Editor transaction temps (`.gregg-edit-*.toml.tmp`)
+/// are excluded entirely: `edit_transaction` holds one across the whole
+/// editor session, which can outlast the age gate, and readers clean up
+/// without taking the config lock, so age alone cannot prove the editor is
+/// gone. Best-effort: all errors are swallowed (with a warning on Windows) so
+/// cleanup never fails a user load/write.
 pub(crate) fn cleanup_stale_temps(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| name.starts_with(".gregg-") && name.ends_with(".toml.tmp"))
-            && entry.file_type()?.is_file()
+        if name.to_str().is_some_and(|name| {
+            name.starts_with(".gregg-")
+                && !name.starts_with(".gregg-edit-")
+                && name.ends_with(".toml.tmp")
+        }) && entry.file_type()?.is_file()
         {
             // Age gate: skip recent files that may belong to a concurrent
             // writer. Missing mtime or clock skew fails closed (skip).
@@ -771,6 +776,45 @@ mod tests {
 
         let loaded = Config::load(&path).unwrap();
         assert_eq!(config, loaded);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_temps_preserves_edit_transaction_files() {
+        let dir = tmp_dir("cleanup_edit_temp");
+        let config_path = dir.join("config.toml");
+        Config::default().write_atomic(&config_path).unwrap();
+
+        let atomic_temp = dir.join(".gregg-1234-atomic.toml.tmp");
+        let edit_temp = dir.join(".gregg-edit-1234-active.toml.tmp");
+        let recent_temp = dir.join(".gregg-5678-recent.toml.tmp");
+        for path in [&atomic_temp, &edit_temp, &recent_temp] {
+            fs::write(path, b"temp").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        let old_times = std::fs::FileTimes::new().set_modified(old);
+        for path in [&atomic_temp, &edit_temp] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(old_times)
+                .unwrap();
+        }
+
+        let store = ConfigStore::new(config_path);
+        store.load_existing().expect("loads the valid config");
+
+        assert!(
+            edit_temp.exists(),
+            "an editor transaction temp must survive stale-temp cleanup at any age"
+        );
+        assert!(
+            !atomic_temp.exists(),
+            "an aged atomic-write temp is still cleaned up"
+        );
+        assert!(recent_temp.exists(), "a recent temp is not aged out");
 
         let _ = fs::remove_dir_all(&dir);
     }

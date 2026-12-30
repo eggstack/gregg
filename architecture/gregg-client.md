@@ -20,7 +20,7 @@ renders a Ratatui-based terminal UI.
 
 | Module | File | Purpose |
 |--------|------|---------|
-| `main` | `src/main.rs` | Entry point and the TUI event loop (3 `select!` biased arms in source order: shutdown, input events, daemon frames — input before frames so a flood of state documents cannot starve `Quit`). Reads no config file and opens no network connection; `update` is synchronous, before Tokio |
+| `main` | `src/main.rs` | Entry point and the TUI event loop (4 `select!` biased arms in source order: shutdown, input events, daemon frames, highlight-deadline timer — input before frames so a flood of state documents cannot starve `Quit`). Reads no config file and opens no network connection; `update` is synchronous, before Tokio |
 | `clientd/identity` | `src/clientd/identity.rs` | Per-config FNV-1a identity of the normalized config path; endpoint candidate paths (config-adjacent primary, temp-dir fallback) |
 | `clientd/protocol` | `src/clientd/protocol.rs` | Local IPC wire contract: `PROTOCOL_VERSION`, 8-hex length prefix, `FrontendFrame` / `DaemonRequest`, encode/decode caps. Deliberately **not** in `gregg-protocol` — same binary, same host, version handshake instead of forward compatibility |
 | `clientd/ipc` | `src/clientd/ipc.rs` | Endpoint transport. Unix: `0600` socket, non-blocking discipline, stale reclamation (must be a socket **and** unconnectable). Windows: named pipe `\\.\pipe\gregg-client-<id>` with an owner-only SDDL and `PIPE_REJECT_REMOTE_CLIENTS`; liveness is a `WaitNamedPipeW` probe, never a file check |
@@ -39,7 +39,7 @@ renders a Ratatui-based terminal UI.
 | `config/validation` | `src/config/validation.rs` | `ConfigViolation` kinds and field checks |
 | `config/lock` | `src/config/lock.rs` | Cross-process advisory file locking (`FileLockGuard`) |
 | `state` | `src/state.rs` | AppState reducer, viewport logic; per-system `offline_reason` provenance set from accepted failures, cleared by accepted successes |
-| `action` | `src/action.rs` | Action enum (15 variants including `Resize` and Plan 087's `ClearSelectionHighlight`) |
+| `action` | `src/action.rs` | Action enum (18 variants including `Resize`, Plan 087's `ClearSelectionHighlight`, and the cron-view actions `ToggleCron`/`CronJobNext`/`CronJobPrevious`) |
 | `sanitize` | `src/sanitize.rs` | Pure terminal-control sanitizer; remote text is inert before it reaches a cell |
 | `cron` | `src/cron.rs` | Local cron retention: `(epoch, sequence)` dedup, per-job depth, global record ceiling, union intent reduction |
 | `qualification` | `src/qualification.rs` | Derives the Plan-161/167 memory and payload bounds from the real constants and asserts them |
@@ -197,7 +197,9 @@ Frontend B ─┴─────────────────────
   `active` is true if any frontend has the pane open, `period` is the shortest
   window any of them asked for. Both are order-independent, so two windows
   cannot race the worker into two activations, and the last pane leaving always
-  converges the worker to inactive. Intents are keyed by the accept loop's
+  converges the worker to inactive and mints a fresh worker generation (just
+  like a window change), so an in-flight result from the previous generation is
+  rejected as stale. Intents are keyed by the accept loop's
   stable subscriber id, so a frontend that refreshes often cannot leave a stale
   active entry behind.
 - **No fallback.** A frontend that cannot reach a compatible daemon reports the
@@ -439,15 +441,18 @@ gregg
   bounded runner's stdin variant, on its own thread, and a body that did not
   land in full is an error rather than a silent success: a manager that exits
   successfully without reading its input has installed nothing.
-- **Update is prepare-then-quiesce.** The daemon is identified first, the
-  candidate is fully prepared and verified, the invoked executable path is
-  captured before replacement, and only then is the daemon stopped, the
-  executable replaced, and the daemon relaunched *by that exact new path* under
-  the launch lock. The lock is held across the stop -> replace -> relaunch
-  window so no concurrent launcher can start the old image in between; a failed
-  replacement releases the lock with the daemon stopped. A failed relaunch is
-  reported as partial success with the retry command — including a relaunch that
-  started but never became ready, because readiness is the result of a restart.
+- **Update is prepare-then-quiesce.** The candidate is fully prepared and
+  verified first, then, under the launch lock, the daemon's status is probed: a
+  probe error is reported (never read as "not running"), a daemon started
+  during preparation is stopped and relaunched, and a daemon stopped during
+  preparation stays stopped. The invoked executable path is captured before
+  replacement; the executable is replaced and the daemon relaunched *by that
+  exact new path* while the lock is still held across the stop -> replace ->
+  relaunch window, so no concurrent launcher can start the old image in
+  between. A failed replacement releases the lock with the daemon stopped. A
+  failed relaunch is reported as partial success with the retry command —
+  including a relaunch that started but never became ready, because readiness is
+  the result of a restart.
 - **Uninstall is ownership-first.** `--dry-run` names the startup entry and the
   running daemon; execution checks write permissions before stopping the daemon
   or removing any startup entry, stops only an identified owned daemon, removes
@@ -635,7 +640,11 @@ drive and network detail lines are added centrally, so resize and scrolling do
 not rely on renderer-only offsets. Both view modes share
 `valid_drive_detail_count`, so a legal v2 payload with `drives: None` and
 `disk_io: Some(..)` reserves the same table-heading and `I/O TOTAL` rows in
-normal and condensed. Selected system is always visible.
+normal and condensed. Selected system is always visible. **Too-small threshold:**
+the minimum height is computed from the viewport's actual top entry (resolved
+from `viewport_top_id` the same way `layout::compute_viewport` derives it), not
+`display_order()[0]`, so a shorter top entry that fits does not raise a false
+too-small diagnostic.
 
 **First-batch snap:** `AppState::apply_batch` snaps `selected_id` and
 `viewport_top_id` to `display_order()[0]` only when `last_applied_generation
@@ -707,6 +716,9 @@ reappear when the operator comes back.
 - `input.rs` — dedicated thread reading crossterm events, bounded channel; only Press/Repeat actuations become actions
 - The event stream is initialized before raw mode is entered
 - Restore on normal quit, error, signal, and panic paths
+- On Unix the TUI shutdown selects both Ctrl-C and SIGTERM (falling back to
+  Ctrl-C alone if signal registration fails), so a supervisor stop restores the
+  terminal through the same path; Windows keeps Ctrl-C only
 
 ### Key bindings (Vim-style)
 
@@ -945,7 +957,9 @@ every other failure as `ConfigError::Io` with the raw OS error.
 Every persistence path — `mutate`, `mutate_with_result`, `edit_transaction`,
 and the public `ConfigStore::write` — takes the same in-process mutex and
 cross-process file lock, so no API can bypass the documented protocol and
-lose a concurrent update.
+lose a concurrent update. Stale temp cleanup skips `.gregg-edit-*` transaction
+temp files unconditionally, so a slow active `gregg edit` cannot have its temp
+deleted underneath it (a crashed edit may leave its temp behind).
 
 Config mutations are synchronous because they use bounded OS-lock polling and
 filesystem I/O. The CLI performs them before creating its Tokio runtime;
@@ -960,6 +974,9 @@ instead of surfacing later as a `NetworkError` or an unrenderable
 
 - `host` rejects a scheme, path, query, fragment (`host#frag`), credentials
   (`user@host`), IPv6 brackets, whitespace, and control bytes.
+- a host containing `:` is rejected unless it is a valid IPv6 literal after
+  zone handling (`web:01` cannot produce an invalid bracketed URL); the same
+  normalization guards stored config validation and `gregg eggpool add`.
 - `name` rejects surrounding whitespace, control bytes, and `@ : /`, matching
   `endpoint::validate_name` (reported as `ConfigViolation::InvalidName`).
 - `gregg eggpool add` accepts IPv6 zone IDs (`fe80::1%eth0`,
@@ -1132,14 +1149,17 @@ frontend that asked for a longer window than the convergence sees its request
 recorded and the converged window displayed — the pane only ever shows a period
 the daemon actually fetched.
 
-Convergence has to reach the fleet on **every** path that changes the window,
-not only on the request path. A disconnect removes an intent and has no request
-of its own, so if the fleet learned about a departing window from requests alone
-it would keep the old period while the worker switched: every later result is
-rejected, the surviving panes freeze on their pre-disconnect summary, and the
-worker burns a request per interval with all of them discarded. A converged
-window that changes also mints a fresh worker generation, or the worker returns
-the previous generation's result and the reducer rejects that as stale too.
+Convergence has to reach the fleet on **every** path that changes the window or
+active state, not only on the request path. A disconnect removes an intent and
+has no request of its own, so if the fleet learned about a departing window or
+active state from requests alone it would keep the old period while the worker
+switched: every later result is rejected, the surviving panes freeze on their
+pre-disconnect summary, and the worker burns a request per interval with all of
+them discarded — or, with the period unchanged, the pane stays `Refreshing`
+with nothing able to resolve it while an obsolete result is still accepted. A
+converged window or active-state change also mints a fresh worker generation,
+or the worker returns the previous generation's result and the reducer rejects
+that as stale too.
 
 **Summary fields:** accounted tokens, cache read ratio, output tok/s, avg TTFT
 
@@ -1341,6 +1361,9 @@ local bound. A reload that lowers `[cron] cache_history` takes effect on records
 already held: `FleetState::reconcile_systems` calls `CronCache::set_per_job`,
 which truncates oldest records first, recounts the global total, and reports
 whether the depth changed; `display_history` is reconciled in the same pass.
+`CronCacheShallowerThanDisplay` is reported only when both values are
+individually within range, so `cache_history = 0` reports only its range
+violation.
 
 ### Two-tier local publication
 

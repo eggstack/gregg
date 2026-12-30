@@ -51,9 +51,11 @@ cargo test -p gregg --all-targets --all-features -- <test_name>
 ```
 
 For Systems endpoint-reload changes, include the production-path bounded
-command-pressure and sequential replacement tests in `cargo test -p gregg
---all-targets --all-features --bin gregg` (they live in `crates/gregg/src/main.rs`; the offline-retry scheduler
-invariants live in `crates/gregg/src/scheduler.rs`).
+replacement tests in `cargo test -p gregg --all-targets --all-features --lib`
+(`replacement_command_polls_only_the_replacement_endpoint` and
+`replace_rebuilds_exactly_replacement_targets` live in
+`crates/gregg/src/scheduler.rs`; the offline-retry scheduler invariants live
+there too).
 A successful reload must await the existing bounded scheduler
 sender; do not make the channel unbounded or discard replacement-send errors.
 

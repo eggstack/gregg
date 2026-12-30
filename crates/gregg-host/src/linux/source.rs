@@ -32,6 +32,14 @@ pub trait FileSource: Send + Sync + std::fmt::Debug {
     /// Read the entire contents of the named file.
     fn read_to_string(&self, path: &Path) -> Result<String, CollectError>;
 
+    /// Read the entire contents of the named file as raw bytes.
+    ///
+    /// Defaults to the UTF-8 text path so existing sources stay compatible;
+    /// byte-oriented parsers override it to tolerate non-UTF-8 records.
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, CollectError> {
+        self.read_to_string(path).map(String::into_bytes)
+    }
+
     /// Enumerate immediate children of a native directory.
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, CollectError>;
 
@@ -550,9 +558,12 @@ impl ProcSource {
         Ok(records)
     }
 
-    /// Read Linux mount records from `/proc/self/mountinfo`.
-    pub fn read_mountinfo(&self) -> Result<String, CollectError> {
-        self.read_path(Path::new("/proc/self/mountinfo"))
+    /// Read Linux mount records from `/proc/self/mountinfo` as raw bytes.
+    ///
+    /// Bytes are kept raw so one non-UTF-8 record can be skipped per line
+    /// instead of failing the whole drive collection.
+    pub fn read_mountinfo(&self) -> Result<Vec<u8>, CollectError> {
+        self.inner.read_bytes(Path::new("/proc/self/mountinfo"))
     }
 
     /// Read native capacity for one mount point.
@@ -701,6 +712,10 @@ impl FileSource for HostSource {
         }
     }
 
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, CollectError> {
+        fs::read(path).map_err(|err| map_io_error(path, err))
+    }
+
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, CollectError> {
         fs::read_dir(path)
             .map_err(|err| map_io_error(path, err))?
@@ -819,6 +834,7 @@ impl CallCounts {
 #[derive(Debug, Clone, Default)]
 pub struct MemorySource {
     files: std::collections::HashMap<PathBuf, String>,
+    raw_files: std::collections::HashMap<PathBuf, Vec<u8>>,
     stats: std::collections::HashMap<PathBuf, RawStatvfs>,
     logical_cores: Option<usize>,
     #[cfg(test)]
@@ -836,6 +852,13 @@ impl MemorySource {
     #[must_use]
     pub fn with_file(mut self, path: impl Into<PathBuf>, content: impl Into<String>) -> Self {
         self.files.insert(path.into(), content.into());
+        self
+    }
+
+    /// Add or replace a raw-byte fixture entry.
+    #[must_use]
+    pub fn with_bytes(mut self, path: impl Into<PathBuf>, content: impl Into<Vec<u8>>) -> Self {
+        self.raw_files.insert(path.into(), content.into());
         self
     }
 
@@ -894,6 +917,24 @@ impl FileSource for MemorySource {
         }
         if let Some(content) = self.files.get(path) {
             Ok(content.clone())
+        } else {
+            let display = path.display().to_string();
+            Err(CollectError::new(
+                CollectErrorKind::SourceUnavailable,
+                format!("fixture missing: {display}"),
+            ))
+        }
+    }
+
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, CollectError> {
+        #[cfg(test)]
+        if let Ok(mut guard) = self.counts.lock() {
+            guard.record_read(path);
+        }
+        if let Some(content) = self.raw_files.get(path) {
+            Ok(content.clone())
+        } else if let Some(content) = self.files.get(path) {
+            Ok(content.as_bytes().to_vec())
         } else {
             let display = path.display().to_string();
             Err(CollectError::new(

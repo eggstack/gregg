@@ -156,9 +156,15 @@ fn normalize_host(host: &str) -> Result<String, EggpoolEndpointError> {
     // normalized through the standard library. The systems endpoint keeps
     // the original case and relies on case-insensitive comparison at match
     // sites instead — see `endpoint::normalize_host` for the rationale.
-    Ok(host
-        .parse::<IpAddr>()
-        .map_or_else(|_| host.to_ascii_lowercase(), |ip| ip.to_string()))
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    // A colon in a non-IPv6 host cannot be bracketed into an authority;
+    // reject it with the same rule as the systems endpoint.
+    if host.contains(':') {
+        return Err(EggpoolEndpointError::MalformedBrackets);
+    }
+    Ok(host.to_ascii_lowercase())
 }
 
 /// Mirror of `endpoint::is_ipv6_with_zone_id` for the `EggPool` parser
@@ -251,6 +257,14 @@ mod tests {
             assert!(EggpoolEndpointSpec::parse(input).is_err(), "{input}");
         }
         assert!(EggpoolEndpointSpec::parse("[::1]").is_err());
+    }
+
+    #[test]
+    fn non_ipv6_colon_hosts_are_rejected() {
+        assert!(normalize_host("web:01").is_err());
+        assert_eq!(normalize_host("web.local").unwrap(), "web.local");
+        assert_eq!(normalize_host("fe80::1%eth0").unwrap(), "fe80::1%25eth0");
+        assert_eq!(normalize_host("2001:DB8::1").unwrap(), "2001:db8::1");
     }
 
     #[test]

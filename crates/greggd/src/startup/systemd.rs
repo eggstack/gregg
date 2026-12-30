@@ -1,8 +1,9 @@
 //! systemd unit content, installation, and restart.
 
 use super::install::{
-    elevated_command, ensure_config_preserved, ensure_standard_binary, is_privileged,
-    manager_error_is_permission, repair_system_config_permissions, write_atomic_text, InstallError,
+    config_flag_required, elevated_command, ensure_config_preserved, ensure_standard_binary,
+    is_privileged, manager_error_is_permission, repair_system_config_permissions,
+    write_atomic_text, InstallError,
 };
 #[cfg(test)]
 use super::method::standard_systemd_config;
@@ -537,7 +538,60 @@ pub fn systemd_artifact_ownership(exe: &Path) -> (ArtifactOwnership, bool, Optio
     };
     (ownership, active, config)
 }
+/// Pure parser for `/etc/group`: whether the `greggd` group entry exists.
+fn etc_group_has_greggd(contents: &str) -> bool {
+    contents
+        .lines()
+        .any(|line| line.split(':').next() == Some("greggd"))
+}
+
+/// Whether the system `greggd` group exists.
+///
+/// Prefers a bounded `getent group greggd` so groups stored outside
+/// `/etc/group` are seen; if `getent` is unavailable or fails, falls back to
+/// reading `/etc/group` directly.
+fn greggd_group_exists() -> io::Result<bool> {
+    if let Ok(output) = run_bounded_command("getent", &["group", "greggd"], MANAGER_COMMAND_TIMEOUT)
+    {
+        if output.status.success() {
+            return Ok(true);
+        }
+        // `getent` exits 2 when the key does not exist.
+        if output.status.code() == Some(2) {
+            return Ok(false);
+        }
+    }
+    match fs::read_to_string("/etc/group") {
+        Ok(contents) => Ok(etc_group_has_greggd(&contents)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ensure the `greggd` system group exists before the unit's `Group=greggd`
+/// and `useradd --gid greggd` reference it.
+fn ensure_greggd_group() -> io::Result<()> {
+    if greggd_group_exists()? {
+        return Ok(());
+    }
+    let output = run_bounded_command("groupadd", &["--system", "greggd"], MANAGER_COMMAND_TIMEOUT)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // A concurrent install may have created the group between the check and
+    // `groupadd`; treat a now-present group as success.
+    if greggd_group_exists().unwrap_or(false) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "groupadd --system greggd failed with status {}",
+        output.status
+    )))
+}
+
 fn ensure_greggd_user() -> io::Result<()> {
+    // The unit runs as `User=greggd` / `Group=greggd`, so both must exist.
+    ensure_greggd_group()?;
     // Check if user exists via `id -u greggd`, bounded like every other
     // manager invocation so a hung NSS backend cannot stall install forever.
     let exists = matches!(
@@ -547,11 +601,13 @@ fn ensure_greggd_user() -> io::Result<()> {
     if exists {
         return Ok(());
     }
-    // Create system user
+    // Create system user in the greggd group.
     let output = run_bounded_command(
         "useradd",
         &[
             "--system",
+            "--gid",
+            "greggd",
             "--no-create-home",
             "--shell",
             "/usr/sbin/nologin",
@@ -605,7 +661,13 @@ fn run_systemctl(args: &[&str]) -> io::Result<()> {
         )))
     }
 }
-fn systemd_manager_error(exe: &Path, args: &[&str], error: io::Error) -> InstallError {
+fn systemd_manager_error(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+    args: &[&str],
+    error: io::Error,
+) -> InstallError {
     if error.kind() == io::ErrorKind::PermissionDenied
         || manager_error_is_permission(&error.to_string())
     {
@@ -613,7 +675,7 @@ fn systemd_manager_error(exe: &Path, args: &[&str], error: io::Error) -> Install
             message: format!(
                 "systemctl {} was denied; rerun as root: {}",
                 args.join(" "),
-                elevated_command(exe, StartupMethodArg::Systemd)
+                elevated_command(exe, StartupMethodArg::Systemd, config_path, explicit)
             ),
         }
     } else {
@@ -629,7 +691,7 @@ fn systemd_manager_error(exe: &Path, args: &[&str], error: io::Error) -> Install
 /// `config_path` is the configuration the installed unit must load; it is
 /// rendered into `ExecStart` so `restart`/`update`/`uninstall` ownership
 /// checks see the same config the operator selected.
-pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallError> {
+pub fn install_systemd(exe: &Path, config_path: &Path, explicit: bool) -> Result<(), InstallError> {
     // Verify systemd environment.
     if !is_systemd_environment() {
         return Err(InstallError::SystemdNotDetected {
@@ -649,14 +711,14 @@ pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
     ensure_standard_binary(exe, &bin_path)?;
     // Privilege check: if not root, print elevated command and return PermissionDenied.
     if !is_privileged() {
-        let cmd = elevated_command(exe, StartupMethodArg::Systemd);
+        let cmd = elevated_command(exe, StartupMethodArg::Systemd, config_path, explicit);
         return Err(InstallError::Permission {
             message: format!("permission denied: rerun as root: {cmd}"),
         });
     }
     // Device steps (idempotent)
     ensure_greggd_user().map_err(|e| InstallError::Io {
-        path: PathBuf::from("useradd greggd"),
+        path: PathBuf::from("greggd system user/group"),
         source: e,
     })?;
     // Ensure the selected config dir and config exist. Using `config_path`
@@ -686,7 +748,7 @@ pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
                 message: format!(
                     "permission denied writing {}: rerun as root: {}",
                     unit_path.display(),
-                    elevated_command(exe, StartupMethodArg::Systemd)
+                    elevated_command(exe, StartupMethodArg::Systemd, config_path, explicit)
                 ),
             }
         } else {
@@ -704,19 +766,23 @@ pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
     }
     // daemon-reload, enable, start/restart
     let daemon_reload = ["daemon-reload"];
-    run_systemctl(&daemon_reload).map_err(|e| systemd_manager_error(exe, &daemon_reload, e))?;
+    run_systemctl(&daemon_reload)
+        .map_err(|e| systemd_manager_error(exe, config_path, explicit, &daemon_reload, e))?;
     let enable = ["enable", "greggd"];
-    run_systemctl(&enable).map_err(|e| systemd_manager_error(exe, &enable, e))?;
+    run_systemctl(&enable)
+        .map_err(|e| systemd_manager_error(exe, config_path, explicit, &enable, e))?;
     // Decide start vs restart: if active, restart; else start.
     if systemd_is_active() {
         let restart = ["restart", "greggd"];
-        run_systemctl(&restart).map_err(|e| systemd_manager_error(exe, &restart, e))?;
+        run_systemctl(&restart)
+            .map_err(|e| systemd_manager_error(exe, config_path, explicit, &restart, e))?;
     } else {
         // Try start; if it fails because already running, try restart.
         if let Err(e) = run_systemctl(&["start", "greggd"]) {
             eprintln!("systemctl start failed ({e}), trying restart...");
             let restart = ["restart", "greggd"];
-            run_systemctl(&restart).map_err(|e2| systemd_manager_error(exe, &restart, e2))?;
+            run_systemctl(&restart)
+                .map_err(|e2| systemd_manager_error(exe, config_path, explicit, &restart, e2))?;
         }
     }
     println!("greggd systemd service installed: {}", unit_path.display());
@@ -725,39 +791,41 @@ pub fn install_systemd(exe: &Path, config_path: &Path) -> Result<(), InstallErro
     println!("logs:   journalctl -u greggd -f");
     Ok(())
 }
-pub(crate) fn restart_systemd(exe: &Path) -> Result<(), InstallError> {
+pub(crate) fn restart_systemd(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+) -> Result<(), InstallError> {
     if !systemd_unit_exists() {
-        return Err(InstallError::Other(
-            "systemd unit not installed: run `sudo greggd startup install --method systemd`".into(),
-        ));
+        return Err(InstallError::Other(format!(
+            "systemd unit not installed: run `{}`",
+            elevated_command(exe, StartupMethodArg::Systemd, config_path, explicit)
+        )));
     }
     match run_systemctl(&["restart", "greggd"]) {
         Ok(()) => {
             println!("greggd restarted via systemd");
             Ok(())
         }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(InstallError::Permission {
-            message: format!(
-                "permission denied: rerun as root: sudo systemctl restart greggd (original exe: {})",
-                exe.display()
-            ),
-        }),
-        Err(e) => {
-            let msg = e.to_string();
-            if manager_error_is_permission(&msg) {
-                Err(InstallError::Permission {
-                    message: format!(
-                        "permission denied: rerun as root: sudo systemctl restart greggd (exe: {})",
-                        exe.display()
-                    ),
-                })
-            } else {
-                Err(InstallError::Io {
-                    path: PathBuf::from("systemctl restart greggd"),
-                    source: e,
-                })
-            }
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                || manager_error_is_permission(&e.to_string()) =>
+        {
+            Err(InstallError::Permission {
+                message: format!(
+                    "permission denied: rerun as root: {}",
+                    gregg_update::elevated_rerun_command(
+                        exe,
+                        "restart",
+                        config_flag_required(config_path, explicit).then_some(config_path)
+                    )
+                ),
+            })
         }
+        Err(e) => Err(InstallError::Io {
+            path: PathBuf::from("systemctl restart greggd"),
+            source: e,
+        }),
     }
 }
 // ── systemd uninstall ──────────────────────────────────────────────────────
@@ -805,9 +873,14 @@ pub fn systemd_uninstall_steps(unit_exists: bool, active: bool) -> Vec<SystemdUn
 ///
 /// Missing/stopped/disabled state is idempotent success. Genuine manager
 /// failures and permission denials surface with the exact elevated
-/// `sudo <exe> uninstall` rerun hint. The `greggd` system account is
-/// intentionally left in place.
-pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
+/// rerun hint (quoting the executable, selected config, and `--purge`). The
+/// `greggd` system account is intentionally left in place.
+pub fn uninstall_systemd(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+    purge: bool,
+) -> Result<(), InstallError> {
     let unit_path = standard_systemd_unit_path();
     let (ownership, active, _) = systemd_artifact_ownership(exe);
     if !ownership.is_owned() {
@@ -822,11 +895,15 @@ pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
         match step {
             SystemdUninstallStep::Stop => {
                 let args = ["stop", "greggd"];
-                run_systemctl(&args).map_err(|e| systemd_manager_error_for(exe, &args, e))?;
+                run_systemctl(&args).map_err(|e| {
+                    systemd_manager_error_for(exe, config_path, explicit, purge, &args, e)
+                })?;
             }
             SystemdUninstallStep::Disable => {
                 let args = ["disable", "greggd"];
-                run_systemctl(&args).map_err(|e| systemd_manager_error_for(exe, &args, e))?;
+                run_systemctl(&args).map_err(|e| {
+                    systemd_manager_error_for(exe, config_path, explicit, purge, &args, e)
+                })?;
             }
             SystemdUninstallStep::RemoveUnit => {
                 match fs::remove_file(&unit_path) {
@@ -838,9 +915,9 @@ pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
                             // Quoted for the same reason as `elevated_command`:
                             // this is a command the operator copies verbatim.
                             message: format!(
-                                "permission denied removing {}: rerun as root: sudo {} uninstall",
+                                "permission denied removing {}: rerun as root: {}",
                                 unit_path.display(),
-                                gregg_update::stage::unix_shell_quote(exe)
+                                systemd_uninstall_hint(exe, config_path, explicit, purge)
                             ),
                         });
                     }
@@ -854,7 +931,9 @@ pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
             }
             SystemdUninstallStep::DaemonReload => {
                 let args = ["daemon-reload"];
-                run_systemctl(&args).map_err(|e| systemd_manager_error_for(exe, &args, e))?;
+                run_systemctl(&args).map_err(|e| {
+                    systemd_manager_error_for(exe, config_path, explicit, purge, &args, e)
+                })?;
             }
         }
     }
@@ -862,17 +941,36 @@ pub fn uninstall_systemd(exe: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
+fn systemd_uninstall_hint(exe: &Path, config_path: &Path, explicit: bool, purge: bool) -> String {
+    gregg_update::elevated_rerun_command(
+        exe,
+        if purge {
+            "uninstall --purge"
+        } else {
+            "uninstall"
+        },
+        config_flag_required(config_path, explicit).then_some(config_path),
+    )
+}
+
 /// `systemd_manager_error` variant whose elevated hint names `uninstall`
 /// instead of `startup install`.
-fn systemd_manager_error_for(exe: &Path, args: &[&str], error: io::Error) -> InstallError {
+fn systemd_manager_error_for(
+    exe: &Path,
+    config_path: &Path,
+    explicit: bool,
+    purge: bool,
+    args: &[&str],
+    error: io::Error,
+) -> InstallError {
     if error.kind() == io::ErrorKind::PermissionDenied
         || manager_error_is_permission(&error.to_string())
     {
         InstallError::Permission {
             message: format!(
-                "systemctl {} was denied; rerun as root: sudo {} uninstall",
+                "systemctl {} was denied; rerun as root: {}",
                 args.join(" "),
-                gregg_update::stage::unix_shell_quote(exe)
+                systemd_uninstall_hint(exe, config_path, explicit, purge)
             ),
         }
     } else {
@@ -964,6 +1062,9 @@ mod tests {
         let error = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
         let err = systemd_manager_error_for(
             Path::new("/opt/My Tools/it's greggd"),
+            &crate::config::Config::default_path(),
+            false,
+            false,
             &["stop", "greggd"],
             error,
         );
@@ -974,6 +1075,44 @@ mod tests {
             ),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn permission_hints_preserve_selected_config_and_purge() {
+        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let exe = Path::new("/opt/My Tools/it's greggd");
+        let cfg = Path::new("/opt/My Tools/custom config.toml");
+        let err = systemd_manager_error_for(exe, cfg, true, true, &["stop", "greggd"], denied());
+        match err {
+            InstallError::Permission { message } => assert_eq!(
+                message,
+                "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' --config '/opt/My Tools/custom config.toml' uninstall --purge"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let err = systemd_manager_error(exe, cfg, true, &["daemon-reload"], denied());
+        match err {
+            InstallError::Permission { message } => assert_eq!(
+                message,
+                "systemctl daemon-reload was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' startup install --method systemd --config '/opt/My Tools/custom config.toml'"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn etc_group_parser_matches_only_the_greggd_group_entry() {
+        assert!(etc_group_has_greggd("root:x:0:\ngreggd:x:999:\n"));
+        assert!(!etc_group_has_greggd("root:x:0:\ngreggdx:x:999:\n"));
+        assert!(!etc_group_has_greggd("root:x:0:\n"));
+        assert!(!etc_group_has_greggd(""));
+    }
+
+    #[test]
+    fn systemd_unit_runs_with_the_greggd_group() {
+        let content = systemd_unit_content(&standard_systemd_config());
+        assert!(content.contains("User=greggd"));
+        assert!(content.contains("Group=greggd"));
     }
 
     #[test]

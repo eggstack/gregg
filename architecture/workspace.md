@@ -76,7 +76,7 @@ defined in `collector/mod.rs` (re-exporting `gregg_host::DriveRefreshCache`). On
 The daemon uses EggServe 0.4's direct H1 runtime (`eggserve-server = "0.4"`)
 and canonical transport values from `eggserve-primitives = "0.2.2"`; it does
 not depend on EggServe core/static compatibility crates or direct Hyper. The
-server lives under `crates/greggd/src/server/` and serves five read-only
+server lives under `crates/greggd/src/server/` and serves seven read-only
 endpoints:
 
 - `/` and `/v1/status` — return the cached v1 `StatusSnapshot` as JSON on
@@ -90,6 +90,9 @@ endpoints:
   cross-platform status endpoint.
 - `/healthz` and `/v2/healthz` — return readiness/health as compact JSON
   indicating `Ready`, `Warming`, or `Failed`.
+- `/v2/scheduler` and `/v2/scheduler/history` — serve the daemon's separately
+  published, already-serialized scheduler summary and bounded in-memory
+  execution history (read-only; never merged into `/v2/status`).
 
 The server serves cached immutable snapshots and never triggers metric
 collection.
@@ -207,10 +210,11 @@ plus normalization (`normalized.rs` for the v1/v2 UI type; `event.rs` maps keys)
 - `action.rs` — `Action` enum for typed state transitions (selection navigation,
   page scrolling, transient view/drive expansion, resize, quit).
 
-The `run_tui` async function in `main.rs` wires the config store, HTTP client,
-scheduler, state reducer, terminal lifecycle, crossterm event stream, and
-Ratatui rendering. The TUI reads `AppState` projections and renders without
-performing network or filesystem I/O.
+The `run_tui` async function in `main.rs` ensures the per-config client daemon
+is running, then wires the terminal lifecycle, crossterm event stream, daemon
+frame reader, state reducer, and Ratatui rendering. The TUI reads `AppState`
+projections and renders without performing network or filesystem I/O; all
+remote polling and the EggPool worker belong to the client daemon.
 
 ### EggPool summary client
 
@@ -228,21 +232,25 @@ stored in an outcome, result, or debug value. Stable outcomes classify missing
 credentials, HTTP status, bounded-body, decoding, semantic, timeout, and
 network failures without retaining response bodies or error strings.
 
-`spawn_worker` is the only EggPool scheduler. It is created only for a
-configured entry, owns at most one in-flight request, fetches on activation or
-period/manual refresh, suppresses work while inactive, and ticks no faster than
-once per 60 seconds while active. Generation numbers and cancellation make
-superseded results safe for the reducer. Focused paused-time worker tests cover generation retention, request-relative cadence, bounded command delivery, inactive gating, and prompt cancellation. `main.rs` constructs this worker only
-for configured EggPool state, activates it when the pane is visible, routes
-pane/period/manual-refresh actions to it, applies optional results without
-affecting greggd polling, and cancels it during TUI shutdown. The Systems-pane
-`Ctrl-R` boundary reloads the already-resolved client config, reconciles stable
-system IDs, reliably delivers the replacement through the bounded scheduler
-command channel, and polls immediately. A full channel backpressures the
-explicit reload; a closed scheduler receiver returns through the TUI error
-boundary. Failed reloads retain the last-known-good state. There is no
-filesystem watcher or continuous hot-reload task; CLI configuration commands
-use the normal read-edit-write path.
+`spawn_worker` is the only EggPool scheduler, and the per-config client daemon
+owns it (`clientd/daemon.rs`). It is created only for a configured entry, owns
+at most one in-flight request, fetches on activation or period/manual refresh,
+suppresses work while inactive, and ticks no faster than once per 60 seconds
+while active. Generation numbers and cancellation make superseded results safe
+for the reducer. Focused paused-time worker tests cover generation retention,
+request-relative cadence, bounded command delivery, inactive gating, and prompt
+cancellation. The frontend publishes its whole `(active, period)` intent over
+the local IPC channel; the daemon reduces frontend intents order-independently
+(any-active, shortest period), activates the worker when the EggPool pane is
+visible, routes period/manual-refresh requests to it, applies optional results
+to the fleet document without affecting greggd polling, and converges the
+worker inactive when the last pane leaves. The Systems-pane `Ctrl-R` boundary
+is performed by the daemon, which reloads the already-resolved client config,
+reconciles stable system IDs, publishes the replacement, and polls immediately.
+A full channel backpressures the explicit reload; a closed scheduler receiver
+returns through the daemon/TUI error boundary. Failed reloads retain the
+last-known-good state. There is no filesystem watcher or continuous hot-reload
+task; CLI configuration commands use the normal read-edit-write path.
 
 ## Client TUI
 
@@ -568,6 +576,7 @@ The sustained workload driver (`crates/gregg/src/sustained_workload.rs`) is a
 `HttpClient`, and `AppState` reducer against deterministic fixture servers for a
 configured duration. It validates generation invariants, online/offline
 transitions, and bounded concurrency, then writes a machine-readable summary.
-The external runner (`scripts/run-mixed-fleet-sustained.py`) is an optional
-diagnostic for short mixed-fleet investigations; it is not part of ordinary CI
-or a release-closure evidence system.
+The external runner (`scripts/run-mixed-fleet-sustained.py`) is a diagnostic
+for short mixed-fleet investigations; the blocking CI `pytest` scripts job
+smoke-exercises it through `scripts/tests/test_sustained_runner.py`, but it is
+not a release-closure evidence system.

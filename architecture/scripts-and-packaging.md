@@ -76,7 +76,7 @@ Diagnostic tool for sustained mixed-fleet workloads (`scripts/tests/` holds
 - Builds the `gregg` test binary
 - Launches as child process, samples `/proc/<pid>/status`
 - Validates written summary JSON against strict contract
-- Optional, not part of CI
+- Diagnostic tool; the blocking CI `pytest` scripts job smoke-exercises it via `scripts/tests/test_sustained_runner.py`, but it is not a release-closure evidence gate
 
 ## Packaging
 
@@ -93,8 +93,8 @@ exits nonzero with a clear error when run under non-bash `sh`).
 
 | Script | Platform | Mode |
 |--------|----------|------|
-| `install.sh` | Linux, macOS | bootstrap: download prebuilt `gregg-<target>`/`greggd-<target>` + `.sha256`, verify, install to `/usr/local/bin` (root) or `$HOME/.local/bin` (user); Cargo fallback for `armv7l`/unknown |
-| `install.ps1` | Windows | bootstrap: `Invoke-WebRequest` + `Get-FileHash` + candidate `version` check, `ProgramFiles\Gregg` (admin) vs `LOCALAPPDATA\Gregg` (user), SCM registration preserved, Cargo fallback for ARM64/unknown |
+| `install.sh` | Linux, macOS | bootstrap: download prebuilt `gregg-<target>`/`greggd-<target>` + `.sha256`, verify, install to `/usr/local/bin` (root) or `$HOME/.local/bin` (user); Cargo fallback for source-only hosts (Linux ARMv7, Windows ARM64) and HTTP-404 asset absence |
+| `install.ps1` | Windows | bootstrap: `Invoke-WebRequest` + `Get-FileHash` + candidate `version` check, `ProgramFiles\Gregg` (admin) vs `LOCALAPPDATA\Gregg` (user), SCM registration preserved, Cargo fallback for source-only hosts (Windows ARM64) and HTTP-404 asset absence |
 
 **`install.sh` contract (Unix):**
 
@@ -104,7 +104,7 @@ exits nonzero with a clear error when run under non-bash `sh`).
 - constructs `https://github.com/eggstack/gregg/releases/latest/download/<asset>` or `.../download/vX.Y.Z/<asset>` for pinned; requires fixed `eggstack/gregg` prefix and `curl -fsSL`;
 - downloads into a fresh `mktemp -d` with `trap` cleanup, fetches `<asset>.sha256`, verifies via `sha256sum` (Linux) or `shasum -a 256` (macOS) before any `chmod +x` or execution, runs `<candidate> version` and requires the expected program name and exact version when pinned, never installs a partial download, never falls back to Cargo on checksum/version mismatch;
 - destination `/usr/local/bin` when `EUID=0` else `$HOME/.local/bin`; a non-root install whose destination is absent from the current `PATH` persists `$HOME/.local/bin` to the user profile for future shells (zsh `${ZDOTDIR:-$HOME}/.zshrc` honoring a safe absolute `ZDOTDIR`, bash `~/.bashrc` on Linux and login-aware   `~/.bash_profile` / `~/.bash_login` / `~/.profile` on macOS; idempotent append-only with a recognizable marker (only a recognizable active PATH integration or an intact Gregg-managed block suppresses a duplicate; comments, commented-out assignments, and unrelated `.local/bin` mentions do not), never evaluated or sourced, `--no-shell-profile` opts out, `both` integrates once, failures report separately without rolling back the install). System installs never mutate user or global shell startup files and only print bounded advice when `/usr/local/bin` is absent from `PATH`. Never silently invokes `sudo`. Uninstall never removes the generic `$HOME/.local/bin` PATH entry;
-- unsupported hosts and ARMv7 go to Cargo fallback: `cargo install --locked` with `--version "=X.Y.Z"` when pinned into a private staging root, verified exactly as a download, then only the executable is copied to the destination (staging removed; no Cargo metadata persists); the staging root is removed by an `EXIT` trap, so a `die` inside candidate verification cannot leak `/tmp/tmp.XXX/cargo-root`; a staged `greggd` candidate follows the same config and startup finalization as a prebuilt candidate, including SCM-safe stop/replace/register/restart on Windows;
+- source-only hosts (Linux ARMv7, Windows ARM64), unknown hosts, and a prebuilt asset absent with HTTP 404 go to Cargo fallback: `cargo install --locked` with `--version "=X.Y.Z"` when pinned into a private staging root, verified exactly as a download, then only the executable is copied to the destination (staging removed; no Cargo metadata persists); the staging root is removed by an `EXIT` trap, so a `die` inside candidate verification cannot leak `/tmp/tmp.XXX/cargo-root`; a staged `greggd` candidate follows the same config and startup finalization as a prebuilt candidate, including SCM-safe stop/replace/register/restart on Windows;
 - reruns classify the destination first (`absent`/`replace`/`foreign`) via the existing binary's `version` command: first install vs identified replacement is reported with versions, and a foreign executable is never overwritten (hard error, no `--force`); scope never crosses privilege boundaries;
 - after a verified `greggd` install, whether prebuilt or staged Cargo, delegates startup to `greggd startup install` (auto) so systemd/launchd/cron logic lives in the binary: privileged runs `daemon-reload`/`enable`/`start`/`restart` or `bootstrap`/`kickstart -k` or idempotent crontab; unprivileged on systemd/launchd prints exact `sudo <exe> startup install --method <...>` without silent cron fallback; on cron hosts installs user-local crontab without elevation.
 - **Plan 165: after a verified *user-local* `gregg` install**, delegates the client daemon's startup registration to `gregg daemon startup install` — a `systemctl --user` unit, a `~/Library/LaunchAgents` agent, a current-user Startup-folder entry, or a managed user crontab watchdog. It is deliberately **user-scoped**: the client daemon reads one user's config, so a system service or `LocalService` SCM entry for it would be a privilege inversion, and a root install therefore registers nothing (each user gets lazy activation plus their own `daemon startup install`). A registration failure is a warning plus the exact `daemon startup instructions` command, never a failed install, because bare `gregg` lazily starts the daemon either way.
@@ -129,19 +129,19 @@ Raw executables are published, not per-target tarballs/zip files; Windows `.exe`
 One shared internal crate owns the mechanism; both binaries are thin adapters:
 
 - `crates/gregg-update` owns version/target/asset/download/checksum/staging/replacement plus the shared `UpdateError` / `UpdateOutcome` / `UpdateSpec` / `UpdatePlan` / `prepare_candidate` / `run_simple_update` surface. It knows nothing about service managers, TUI, EggPool, or the wire protocol.
-- `crates/gregg/src/update.rs` binds the client identity, prepares via `prepare_candidate`, quiesces the identified config daemon through the launch lock, replaces the executable, and relaunches it, preserving exact outcome strings.
-- `crates/greggd/src/update.rs` binds the daemon identity, prepares via `prepare_candidate`, observes exact-executable `UpdateLifecycle` after full preparation and revalidates Windows SCM ownership immediately before quiescence, re-querying the registration inside the quiesce step so a transition across the replacement window cannot stop a foreign service (owned running/start-pending only may stop; owned stop-pending waits stopped without restart; foreign/unknown/not-installed do zero SCM mutation), replaces, then restarts only `ManagedRunning`/`DirectRunning` through exact-executable-aware `restart_daemon()` with `UpdatedButRestartFailed` partial-success (Plan 102 prepare-before-quiesce rule preserved).
+- `crates/gregg/src/update.rs` binds the client identity, prepares via `prepare_candidate`, then under the launch lock probes the identified config daemon (a status error is reported, never read as not running), stops it only if running, replaces the executable, and relaunches by the captured exact path only for a daemon that was running — a stopped daemon stays stopped — preserving exact outcome strings.
+- `crates/greggd/src/update.rs` binds the daemon identity, prepares via `prepare_candidate`, observes exact-executable `UpdateLifecycle` after full preparation and revalidates Windows SCM ownership immediately before quiescence, re-querying the registration both inside the quiesce step and again after any stop so an owned-to-foreign/unknown transition fails before replacement (owned running/start-pending only may stop; owned stop-pending waits stopped without restart; an owned service that stopped during preparation is not resurrected; foreign/unknown/not-installed do zero SCM mutation), replaces, then restarts only `ManagedRunning`/`DirectRunning` through exact-executable-aware `restart_daemon()` with `UpdatedButRestartFailed` partial-success (Plan 102 prepare-before-quiesce rule preserved).
 
 Both binaries share the same binary-first contract:
 
 - `env!("CARGO_PKG_VERSION")` is the local version; crates.io `max_stable_version` (via `curl -fsSL --max-time 15 -H "User-Agent: gregg/<version> ..." https://crates.io/api/v1/crates/<crate>`) is the authority; GitHub `latest` is never authoritative.
 - SemVer-safe `MAJOR.MINOR.PATCH` compare; equal version exits 0 without file mutation.
-- Host mapping `detect_target()` -> `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc[.exe]` (ARMv7/unknown -> Cargo fallback).
+- Host mapping `detect_target()` -> `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc[.exe]` (source-only hosts such as Linux ARMv7/Windows ARM64 and unknown hosts -> Cargo fallback; any exact asset URL returning HTTP 404 also falls back).
 - Exact URLs `https://github.com/eggstack/gregg/releases/download/vX.Y.Z/<program>-<target>[.exe]` and `.sha256`; only HTTP 404 permits `cargo install --locked --version "=X.Y.Z" --root <temp>` staged then verified; 5xx/transport/checksum/version mismatch are hard errors.
 - Bounded `curl -fsSL --max-time 90` download to an exclusive owner-private `tempfile::TempDir`, SHA-256 via `sha2` crate (not platform tools) before any `chmod +x` or execution, then `candidate version` must equal `"<program> X.Y.Z"` with exit 0.
 - Staged before touching current exe; `current_exe()` derived destination (never assumed prefix); symlink policy: if `current_exe()` is a symlink, replace the resolved target and preserve the symlink; Unix same-filesystem atomic rename via `self-replace` 1.5.0 (Rust 1.63, small `tempfile`/`windows-sys` footprint, preserves `0600` -> `0755` etc.), Windows running-image via `self-replace`.
 - Cargo fallback owns its child process and kills/reaps it when the bounded build deadline expires. It does not leave a compiler running in the background or copy a verified candidate to a predictable shared-temp pathname.
-- Permission probe before any `greggd` shutdown; on `PermissionDenied` prints a shared platform-correct rerun hint (`sudo <exe> update` on Unix, Administrator terminal/PowerShell guidance on Windows) and returns 4 without stopping daemon; no internal elevation.
+- Permission probe before any `greggd` shutdown; on `PermissionDenied` prints a shared platform-correct rerun hint from `elevated_rerun_command` (Unix `sudo` with quoted executable and any selected `--config`; Administrator terminal/PowerShell guidance with Windows-quoted paths on Windows) and returns 4 without stopping daemon; no internal elevation; uninstall hints preserve `--purge`.
 - `greggd` fully prepares and verifies the candidate before stopping a running Windows SCM service; stop failure is a hard pre-replacement error. It preserves config/registration and restarts only when running/managed, but manager mutation requires the registration's exact executable target; foreign/unknown ownership fails closed and Windows has no direct fallback for missing SCM. Stopped services remain stopped; successful replacement + failed restart is `UpdatedButRestartFailed` with installed version and exact retry command and nonzero exit. Direct/cron restart proves endpoint absence before spawning and waits for valid Gregg health readiness before success.
 - Installer and updater share the `eggstack/gregg` prefix, target suffixes, tag `vX.Y.Z`, and `.sha256` contract; `gregg-protocol` remains free of updater concerns; no background checks, TUI notifications, or package-manager integration.
 
@@ -188,6 +188,9 @@ daemon uninstall additionally tears down only startup integration whose
 parsed executable target matches it (systemd `ExecStart`, launchd
 `ProgramArguments`, managed cron command, or SCM image path). Foreign or
 ambiguous artifacts are preserved, and unknown SCM state blocks mutation.
+Daemon deletion permits removal only when the final endpoint probe is a
+connection refusal (timeout/read/protocol failure or a foreign peer blocks),
+and macOS `--purge` preflights the daemon log's parent directory.
 Configuration is preserved by default; `--purge` is destructive and removes
 only resolved component config/data files. `--dry-run` mutates nothing and
 shows Cargo plus owned lifecycle intent. There is no `uninstall --all`, no
@@ -238,7 +241,7 @@ survives. Config preserved by default.
 
 ### Release configuration
 
-- `Cargo.toml` release profile already uses fat LTO, one codegen unit, stripped symbols, and aborting panics; no UPX/packer.
+- `Cargo.toml` release profile already uses fat LTO, one codegen unit, stripped symbols, and deliberately retained panic unwinding (`panic = "abort"` is not set); no UPX/packer.
 - Linux GNU assets keep the ordinary `x86_64-unknown-linux-gnu`/`aarch64-unknown-linux-gnu` suffix without a `.2.17` qualifier; the `.2.17` is the `cargo zigbuild --target <target>.2.17` input qualifier for the glibc floor, not the public name.
 
 ## CI
@@ -294,7 +297,7 @@ release from prebuilt binaries.
 - Five members: `gregg-protocol`, `gregg-update`, `gregg-host`, `greggd`, `gregg`
 - One shared version from `[workspace.package]` (currently `1.0.15`),
    edition 2021, MSRV 1.89
-- Release profile: fat LTO, 1 codegen unit, stripped symbols, aborting panics
+- Release profile: fat LTO, 1 codegen unit, stripped symbols, deliberately retained panic unwinding (`panic` is not `abort`)
 
 **`deny.toml`** (cargo-deny):
 - Advisory checking, license auditing, dependency bans

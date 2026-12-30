@@ -22,7 +22,7 @@ service lifecycle. For platform metric collection itself, use the
 | Module | File | Purpose |
 |--------|------|---------|
 | `main` | `src/main.rs` | Binary boundary: logging init, diagnostics, exit-code classification |
-| `cli` | `src/cli.rs` | Clap CLI and per-command dispatch (`update`/`uninstall` coordinate lifecycle, synchronously); `ExitCode` taxonomy; authoritative bounded health fetch (`fetch_health_bytes`: per-read timeout plus a 5s total deadline) with detail (`probe_health`) and watchdog (`probe_greggd`) classifications; `dispatch()` is deprecated because it cannot distinguish an explicit `--config` from the implicit default, so the binary boundary uses `dispatch_with_config_intent` |
+| `cli` | `src/cli.rs` | Clap CLI and per-command dispatch (`update`/`uninstall` coordinate lifecycle, synchronously); `ExitCode` taxonomy; authoritative bounded health fetch (`fetch_health_bytes`: per-read timeout plus a 5s total deadline) with detail (`probe_health`) and watchdog (`probe_greggd`) classifications plus three-way endpoint-absence classification (`probe_endpoint_absence`: only a connection refusal proves absence); `dispatch()` is deprecated because it cannot distinguish an explicit `--config` from the implicit default, so the binary boundary uses `dispatch_with_config_intent` |
 | `run` | `src/run.rs` | Supervision loop; `RunOutcome`, public `run_with_shutdown()`, pub(crate) `run_with_shutdown_on_ready()` callback seam |
 | `config` | `src/config.rs` | TOML config, structured violations, atomic writes |
 | `control` | `src/control.rs` | Unix-only control socket for `greggd stop` (`STOP\n` → `OK\n`) |
@@ -31,7 +31,7 @@ service lifecycle. For platform metric collection itself, use the
 | `server` | `src/server/` | EggServe 0.4 direct H1 service; one coherent published generation per response, with shared immutable status bytes and explicit bounded runtime policy |
 | `startup/*` | `src/startup/*.rs` | Startup install/teardown/instructions/restart split by ownership (façade `src/startup.rs` re-exports `crate::startup::X`): method identity/paths/detection, bounded child execution, systemd unit/install/restart/uninstall, launchd plist/install/restart/uninstall, shell quoting + cron block/install/uninstall, `StartupState` detection, errors/atomic writes/privilege/install dispatch/instructions/restart coordination |
 | `status` | `src/status.rs` | Read-only `status` model: `StatusReport`, injected `gather_status`, stable `render_status`, `status_is_present` (valid endpoint = ready/warming/failed, same running definition as `croncheck`) |
-| `update` | `src/update.rs` | Exact-executable-aware lifecycle coordinator over the shared `gregg-update` mechanism (binds identity, prepares via `prepare_candidate`, observes `UpdateLifecycle` after preparation — Unix ownership + selected health, Windows `query_registration()` revalidated before quiescence with owned-to-foreign failing pre-replacement — quiesces only owned Windows running, replaces, restarts only `ManagedRunning`/`DirectRunning` via `restart_daemon()`, `UpdatedButRestartFailed`); transport/staging/replacement live in `gregg-update` |
+| `update` | `src/update.rs` | Exact-executable-aware lifecycle coordinator over the shared `gregg-update` mechanism (binds identity, prepares via `prepare_candidate`, observes `UpdateLifecycle` after preparation — Unix ownership + selected health, Windows `query_registration()` revalidated before quiescence and re-queried after stop, owned-to-foreign/unknown failing pre-replacement, owned stopped not resurrected — quiesces only owned Windows running/start-pending, stop-pending waits stopped without restart, foreign/unknown/not-installed do zero SCM mutation; replaces, restarts only `ManagedRunning`/`DirectRunning` via `restart_daemon()`, `UpdatedButRestartFailed`; permission hints use shared Administrator/PowerShell quoting with the selected config path); transport/staging/replacement live in `gregg-update` |
 | `uninstall` | `src/uninstall.rs` | Component-safe daemon uninstall: independent discovery, explicit `ArtifactOwnership` from exact systemd/launchd/cron/SCM executable targets, pure plan shared by `--dry-run`/execution, preflight before teardown, startup-owner teardown + SCM `unregister`, direct control-stop with uncertain-stop blocking, default config preservation with opt-in `--purge`; Unix Cargo-owned lifecycle completes before Cargo removal and post-success purge |
 | `service` | `src/service/` | Windows-only `ServiceManager` (`start`/`stop`/`restart`/`is_active`/`unregister` plus bounded state/registration query); the native query parses only an unambiguous absolute image from SCM `lpBinaryPathName` and fails closed on ambiguous commands; native dispatcher entry; fake `ScmAdapter` tests run on every platform |
 
@@ -51,8 +51,11 @@ service lifecycle. For platform metric collection itself, use the
   only its direct child during shutdown. Cron eligibility reads local civil
   time while retry/max-wait/child bounds stay monotonic; the sleep is capped
   at `min(semantic deadline, now + 60s)` so wall-clock jumps reconcile within
-  about a minute (forward jumps coalesce, backward jumps never launch early).
-  Never add an implicit shell, secret
+  about a minute (forward jumps coalesce and report `coalesced`, backward jumps
+  never launch early, and fall-back runs both repeated instances in order). A
+  blocked retry keeps its monotonic deadline but reprojects
+  `retry_at_unix_ms` from the current wall clock every tick. Never add an
+  implicit shell, secret
   environment map, missed-job replay, remote execution route, or sandbox
   weakening. Unix root requires the explicit `allow_privileged_jobs` opt-in;
   Windows rejects load-gated jobs. Configuration validation bounds each
@@ -107,8 +110,8 @@ service lifecycle. For platform metric collection itself, use the
   slot or delay the two-second shutdown bound. The frozen exit and its settle
   deadline live on the `RunningChild`, not in the completion future, so a
   rebuilt future never re-stamps or restarts them. Retain fixed-size tails only
-  (1024 raw bytes per stream, 512 JSON-escaped published bytes, independent
-  `truncated` flags). Attribute every terminal record through the index the
+  (1024 raw bytes per stream, 512 JSON-escaped published bytes keeping the
+  newest suffix, independent `truncated` flags). Attribute every terminal record through the index the
   child was launched with — never a job-name search, never an index-zero
   fallback. Never publish `argv` or `working_dir`; do state in documentation
   that the listener is unauthenticated so anyone who can reach it can read job
@@ -158,13 +161,13 @@ cache preparation falls back to request-time serialization without panic.
 | `croncheck` | Watchdog for non-systemd supervisors: bounded raw HTTP `/v2/healthz` probe on the configured **local** bind (wildcards normalized to loopback). The fetch has a per-read timeout *and* a 5s total deadline, so a slow-loris peer cannot hold it open. Valid Gregg Ready/Warming/Failed means running; refusal alone permits detached `<current_exe> run`; unrelated, malformed, silent, or ambiguous peers return nonzero without spawning |
 | `configprint` | Read-only print of the canonical bind `host:port`; wildcards resolve to the primary local IP. No probe, no bind, no config mutation, no service management |
 | `status` | Read-only local diagnostics: version, config path, canonical bind `host:port`, bounded `/v2/healthz` classification (`ready`/`warming`/`failed`/`unreachable`/`not-gregg`, same probe authority as `croncheck`), detected startup-manager state. Exit 0 only when a valid Gregg endpoint answered; never starts/stops/restarts/installs, never infers process ownership, never invokes `sudo` |
-| `startup install` | Install and enable automatic startup (`auto` default; `--method systemd|launchd|cron`). Systemd uses `/usr/local/bin/greggd` + the **selected `--config`** (default `/etc/gregg/greggd.toml`, rendered into `ExecStart`) + `greggd` user/group + `/etc/systemd/system/greggd.service` (atomic, `daemon-reload`/`enable`/`start`/`restart`); launchd uses `/Library/LaunchDaemons/com.eggstack.greggd.plist` with the selected `--config` rendered into `ProgramArguments`; cron uses idempotent `# greggd managed watchdog` block with `@reboot` + `* * * * *` `croncheck` (shell-quoted, preserves unrelated crontab). Auto picks Windows→SCM, macOS→launchd, Linux systemd→systemd else cron. Identified systemd/launchd never silently falls back to cron; prints exact `sudo <exe> startup install --method <...>` and returns `PermissionDenied` without internal `sudo`. Systemd/launchd/cron writers and ownership parsers round-trip spaces, quotes, `%`/`$`, C escapes/control bytes, XML predefined/numeric entities, and POSIX single-quoted words; cron ownership scans all managed blocks and compares executable/config by path equivalence, with config-aware ownership preferring Owned over Unknown/Foreign/Absent and exe-scoped uninstall removing only matching blocks |
-| `startup instructions` | Read-only: prints exact commands/paths for the detected or specified method without mutating state |
+| `startup install` | Install and enable automatic startup (`auto` default; `--method systemd|launchd|cron`). Systemd uses `/usr/local/bin/greggd` + the **selected `--config`** (default `/etc/gregg/greggd.toml`, rendered into `ExecStart`) + `greggd` user/group + `/etc/systemd/system/greggd.service` (atomic, `daemon-reload`/`enable`/`start`/`restart`; ensures the `greggd` group exists first via bounded `getent`/`/etc/group` and `groupadd --system`, then `useradd --gid greggd`); launchd uses `/Library/LaunchDaemons/com.eggstack.greggd.plist` with the selected `--config` rendered into `ProgramArguments`; cron uses idempotent `# greggd managed watchdog` block with `@reboot` + `* * * * *` `croncheck` (shell-quoted, preserves unrelated crontab). Auto picks Windows→SCM, macOS→launchd, Linux systemd→systemd else cron. Identified systemd/launchd never silently fall back to cron; prints an exact shared elevated hint quoting the executable and selected `--config` and returns `PermissionDenied` without internal `sudo` (`operation not permitted` counts as permission denied). Systemd/launchd/cron writers and ownership parsers round-trip spaces, quotes, `%`/`$`, C escapes/control bytes, XML predefined/numeric entities, and POSIX single-quoted words; cron ownership scans all managed blocks and compares executable/config by path equivalence (an implicit block selects the default config), with config-aware ownership preferring Owned over Unknown/Foreign/Absent and exe-scoped uninstall removing only matching blocks |
+| `startup instructions` | Read-only: prints exact commands/paths for the detected or specified method without mutating state, using the selected config path and quoting executable/config (with `--config` when explicit or non-default) in copy-paste commands |
 | `restart` | Exact-executable-aware manager restart: only owned systemd/launchd/SCM registrations receive manager mutation; foreign same-config or unknown Unix ownership fails closed, a foreign different-known-config registration permits only the selected config's direct path, and Windows has no direct fallback for missing/foreign/unknown SCM. Otherwise Unix uses control `stop` + definitive endpoint-absence check + detached `run`; success requires a bounded valid Gregg health response, not merely process creation. Permission failures print exact platform-correct elevated guidance and return `PermissionDenied` without competing fallback |
 | `host` / `port` | Atomic persisted mutation; applies on next start |
 | `version` | Compile-time version string |
 | `start` / `service` | Windows SCM only (`start` is lifecycle manager; `service` is the internal SCM entry point) |
-| `uninstall` | Removes only the exact invoked executable and startup artifacts whose parsed target matches it; foreign/ambiguous systemd, launchd, cron, and SCM artifacts are preserved, unknown SCM state blocks mutation, and config is purged only after successful Unix Cargo removal when `--purge` is requested |
+| `uninstall` | Removes only the exact invoked executable and startup artifacts whose parsed target matches it; foreign/ambiguous systemd, launchd, cron, and SCM artifacts are preserved, unknown SCM state blocks mutation, executable deletion proceeds only when the final endpoint probe is a connection refusal (timeout/read/protocol failure or foreign peer blocks), macOS `--purge` preflights the daemon log parent, permission hints quote the executable/config and preserve `--purge`, and config is purged only after successful Unix Cargo removal when `--purge` is requested |
 
 ## Unix control socket invariants
 
@@ -183,6 +186,9 @@ cache preparation falls back to request-time serialization without panic.
 - Stale socket cleanup unlinks only when metadata confirms a socket **and**
   the connect error is `ConnectionRefused` or `NotFound`.
   `PermissionDenied` and unexpected errors never authorize unlinking.
+- Both primary and fallback control paths must fit `sun_path` plus its trailing
+  NUL (`len < 108` on Linux, `len < 104` on macOS); an exact-boundary path is
+  rejected and `NoSecureControl` names the boundary.
 - Cleanup runs on every exit path, including signals and runtime errors. The
   `ControlSocketGuard` is owned by `run_with_control_path` for the daemon's
   whole lifetime, **not** by the control task: on the signal-driven path that

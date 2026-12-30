@@ -265,12 +265,15 @@ impl<'a> Engine<'a> {
     ///
     /// Each load-gated pending always records the latest reading, and a
     /// blocked occurrence whose retry deadline has elapsed is pushed forward
-    /// to a future retry instant (logging once). A future retry deadline is
-    /// left untouched, and an allowing gate leaves the deadline in place but
-    /// no longer counts as load-delayed. Refreshing before the slot check and
-    /// before selection means no pending is skipped merely because it sorts
-    /// after a winner, so the published load relation and countdown always
-    /// describe the decision actually holding the job.
+    /// to a future retry instant (logging once). A future retry deadline keeps
+    /// its monotonic instant but has its civil projection recomputed from
+    /// `unix_now` and the remaining monotonic time on every tick, so a
+    /// wall-clock jump cannot freeze the published countdown. An allowing gate
+    /// leaves the deadline in place but no longer counts as load-delayed.
+    /// Refreshing before the slot check and before selection means no pending
+    /// is skipped merely because it sorts after a winner, so the published
+    /// load relation and countdown always describe the decision actually
+    /// holding the job.
     fn refresh_pending_gates(&mut self, now: Instant, unix_now: u64, load: LoadGateState) {
         let configs = self.configs;
         for (index, state) in self.states.iter_mut().enumerate() {
@@ -291,6 +294,12 @@ impl<'a> Engine<'a> {
             }
             let pending = state.pending.as_mut().expect("pending checked above");
             if pending.retry_at > now {
+                // The retry deadline is monotonic; the published copy is
+                // civil time. Reproject the remaining monotonic wait onto the
+                // current wall clock on every tick so a wall-clock jump moves
+                // the countdown instead of freezing it.
+                let remaining = pending.retry_at.saturating_duration_since(now);
+                pending.retry_at_unix_ms = unix_now.saturating_add(duration_millis(remaining));
                 continue;
             }
             if !pending.waiting_logged {
@@ -377,13 +386,21 @@ impl<'a> Engine<'a> {
                     // the current gate and keeps a future retry untouched.
                     pending.coalesced = true;
                 } else {
+                    let scheduled = state.next_due;
+                    // One occurrence is simply due; a second occurrence at or
+                    // before the observation instant means this tick folded a
+                    // forward wall-clock jump into a single pending.
+                    let coalesced = state
+                        .schedule
+                        .next_after(&scheduled)
+                        .is_ok_and(|following| following <= wall_now);
                     state.pending = Some(PendingOccurrence {
                         since: now,
                         since_unix_ms: unix_now,
-                        scheduled: state.next_due,
+                        scheduled,
                         retry_at: now,
                         retry_at_unix_ms: unix_now,
-                        coalesced: false,
+                        coalesced,
                         waiting_logged: false,
                     });
                     // A fresh occurrence has no load decision yet.
@@ -1583,6 +1600,55 @@ mod tests {
         );
     }
 
+    /// A wall-clock jump must move the published retry countdown while the
+    /// monotonic retry instant stays fixed.
+    #[tokio::test]
+    async fn wall_jump_reprojects_the_published_retry_countdown() {
+        let wall = wall_time();
+        let mut config = job("gated", Some(8.0));
+        config.retry_interval_ms = Some(60_000);
+        config.max_wait_ms = Some(600_000);
+        let publisher = SchedulerPublisher::empty();
+        let mut engine =
+            Engine::new(std::slice::from_ref(&config), wall, 5, publisher.clone()).unwrap();
+        let due = engine.states[0].next_due;
+        let mono = Instant::now();
+        assert!(engine
+            .tick(due, mono, ready(9.0, 9.0, 9.0), true)
+            .unwrap()
+            .is_none());
+        let retry_at = engine.states[0]
+            .pending
+            .as_ref()
+            .expect("load gate defers the job")
+            .retry_at;
+        let jumped_wall = due + chrono::Duration::hours(3);
+        let jumped_now = mono + Duration::from_secs(15);
+        assert!(engine
+            .tick(jumped_wall, jumped_now, ready(9.0, 9.0, 9.0), true)
+            .unwrap()
+            .is_none());
+        let pending = engine.states[0]
+            .pending
+            .as_ref()
+            .expect("the deferred occurrence stays pending");
+        assert_eq!(
+            pending.retry_at, retry_at,
+            "the monotonic retry instant is unchanged by a wall jump"
+        );
+        engine.publish(jumped_wall, None).await;
+        let publication = publisher.current().await;
+        let summary: SchedulerSummaryV2 =
+            serde_json::from_slice(&publication.summary_bytes).expect("valid summary");
+        summary.validate().expect("summary validates");
+        let expected_retry = jumped_wall.timestamp_millis().max(0).unsigned_abs() + 45_000;
+        assert_eq!(
+            summary.jobs[0].next_retry_unix_ms,
+            Some(expected_retry),
+            "the countdown is reprojected from the jumped wall clock and remaining monotonic wait"
+        );
+    }
+
     /// The job holding the global child slot is published as running for its
     /// whole duration, not only at the instant it started.
     #[tokio::test]
@@ -1813,6 +1879,10 @@ mod tests {
             .unwrap()
             .expect("a jumped-over occurrence becomes exactly one launch");
         assert_eq!(launch.index, 0);
+        assert!(
+            !launch.coalesced,
+            "one jumped-over occurrence is not a coalesced fold"
+        );
         assert_eq!(engine.pending_count(), 0);
         assert!(
             engine.states[0].next_due > jumped_wall,
@@ -1838,6 +1908,10 @@ mod tests {
             .unwrap()
             .expect("several skipped minutes coalesce to one launch");
         assert_eq!(launch.index, 0);
+        assert!(
+            launch.coalesced,
+            "multiple skipped minutes must publish as coalesced"
+        );
         assert_eq!(engine.pending_count(), 0);
         assert!(engine.states[0].next_due > jumped_wall);
     }

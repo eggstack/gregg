@@ -3,6 +3,7 @@
 //! Rules and supported managers are in `architecture/gregg-client.md`.
 
 use std::fmt;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -208,79 +209,220 @@ pub fn render_systemd_user_unit(target: &StartupTarget) -> String {
     )
 }
 
+/// Escape one value for a systemd unit line.
+///
+/// systemd expands `%` specifiers and `$` variables after unquoting, doubles
+/// literal percent/dollar signs, and decodes C escapes (including hex, octal,
+/// and Unicode forms) in quoted and unquoted words. A path containing a
+/// newline, tab, or other control character therefore has to be written as one
+/// escaped token rather than raw bytes that would split the directive line.
+fn systemd_escape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{b}' => out.push_str("\\v"),
+            '\u{c}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{code:04x}");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Quote one argument for a systemd `ExecStart` line.
 ///
 /// systemd's own escaping is not shell quoting, so a path with a space must be
-/// double-quoted and a literal backslash or quote escaped — the reverse of what
-/// a shell would do.
+/// double-quoted and a literal backslash, quote, specifier, or control byte
+/// escaped — the reverse of what a shell would do.
 #[must_use]
 pub fn quote_systemd(value: &str) -> String {
-    // systemd expands \`%\` specifiers and \`$\` variables after unquoting, so a
-    // literal percent or dollar must be doubled.
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('%', "%%")
-        .replace('$', "$$");
-    format!("\"{escaped}\"")
+    format!("\"{}\"", systemd_escape_value(value))
 }
 
 /// Parse an `ExecStart=` line into the executable and its `--config` value.
 ///
-/// Returns `None` for anything that is not an owned-shaped invocation, which is
-/// how a foreign or hand-edited unit is preserved rather than deleted.
+/// The whole line is decoded with systemd's quoting/C-escape rules and literal
+/// `%%`/`$$` escapes. Anything ambiguous or malformed returns `None` so a
+/// hand-edited unit is preserved rather than claimed.
 #[must_use]
 pub fn parse_systemd_exec_start(text: &str) -> Option<(PathBuf, Option<PathBuf>)> {
-    let line = text
+    let value = text
         .lines()
-        .find_map(|line| line.trim().strip_prefix("ExecStart="))?;
-    let line = line.trim();
-    let chars: Vec<char> = line.chars().collect();
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut index = 0;
-    while index < chars.len() {
-        let character = chars[index];
-        if escaped {
-            current.push(character);
-            escaped = false;
-            index += 1;
-        } else if character == '\\' {
-            escaped = true;
-            index += 1;
-        } else if character == '"' {
-            quoted = !quoted;
-            index += 1;
-        } else if (character == '%' || character == '$') && chars.get(index + 1) == Some(&character)
-        {
-            // Undo the systemd literal escape for \`%\` and \`$\`.
-            current.push(character);
-            index += 2;
-        } else if character.is_whitespace() && !quoted {
-            if !current.is_empty() {
-                parts.push(std::mem::take(&mut current));
-            }
-            index += 1;
-        } else {
-            current.push(character);
-            index += 1;
-        }
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    if parts.is_empty() {
+        .find_map(|line| line.trim().strip_prefix("ExecStart="))?
+        .trim();
+    let words = tokenize_systemd_words(value)?;
+    let tokens: Vec<String> = words
+        .iter()
+        .map(|word| decode_unit_specifiers(word))
+        .collect();
+    let executable = tokens.first()?;
+    if executable.is_empty() {
         return None;
     }
-    let executable = PathBuf::from(parts.remove(0));
-    let config = parts
+    let config = tokens
         .windows(2)
         .find(|pair| pair[0] == "--config")
         .and_then(|pair| pair.get(1))
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    Some((executable, config))
+    Some((PathBuf::from(executable.as_str()), config))
+}
+
+fn decode_unit_specifiers(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if (c == '%' || c == '$') && chars.get(index + 1) == Some(&c) {
+            out.push(c);
+            index += 2;
+        } else {
+            out.push(c);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Tokenize a systemd command line using systemd.syntax quoting: single
+/// quotes are literal, double quotes and unquoted text honor C escapes, and
+/// adjacent quoted/unquoted segments form one word. Unknown escapes and
+/// unterminated quotes are rejected rather than guessed.
+fn tokenize_systemd_words(input: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if c.is_whitespace() {
+            if started {
+                words.push(std::mem::take(&mut current));
+                started = false;
+            }
+            index += 1;
+        } else if c == '\'' {
+            started = true;
+            index += 1;
+            let mut closed = false;
+            while index < chars.len() {
+                if chars[index] == '\'' {
+                    closed = true;
+                    index += 1;
+                    break;
+                }
+                current.push(chars[index]);
+                index += 1;
+            }
+            if !closed {
+                return None;
+            }
+        } else if c == '"' {
+            started = true;
+            index += 1;
+            let mut closed = false;
+            while index < chars.len() {
+                match chars[index] {
+                    '"' => {
+                        closed = true;
+                        index += 1;
+                        break;
+                    }
+                    '\\' => {
+                        index += 1;
+                        let (decoded, next) = decode_systemd_escape(&chars, index)?;
+                        current.push(decoded);
+                        index = next;
+                    }
+                    other => {
+                        current.push(other);
+                        index += 1;
+                    }
+                }
+            }
+            if !closed {
+                return None;
+            }
+        } else if c == '\\' {
+            started = true;
+            index += 1;
+            let (decoded, next) = decode_systemd_escape(&chars, index)?;
+            current.push(decoded);
+            index = next;
+        } else {
+            started = true;
+            current.push(c);
+            index += 1;
+        }
+    }
+    if started {
+        words.push(current);
+    }
+    Some(words)
+}
+
+/// Decode one C escape from `systemd.syntax` after the backslash. Returns the
+/// decoded character and the next unread index.
+fn decode_systemd_escape(chars: &[char], index: usize) -> Option<(char, usize)> {
+    let c = *chars.get(index)?;
+    let simple = |decoded: char| Some((decoded, index + 1));
+    match c {
+        'a' => simple('\u{7}'),
+        'b' => simple('\u{8}'),
+        'f' => simple('\u{c}'),
+        'n' => simple('\n'),
+        'r' => simple('\r'),
+        't' => simple('\t'),
+        'v' => simple('\u{b}'),
+        '\\' => simple('\\'),
+        '"' => simple('"'),
+        '\'' => simple('\''),
+        's' => simple(' '),
+        'x' => decode_hex_escape(chars, index + 1, 2),
+        'u' => decode_hex_escape(chars, index + 1, 4),
+        'U' => decode_hex_escape(chars, index + 1, 8),
+        '0'..='7' => decode_octal_escape(chars, index),
+        _ => None,
+    }
+}
+
+fn decode_hex_escape(chars: &[char], index: usize, count: usize) -> Option<(char, usize)> {
+    let digits = chars.get(index..index + count)?;
+    let mut value = 0u32;
+    for &digit in digits {
+        value = value.checked_mul(16)?.checked_add(digit.to_digit(16)?)?;
+    }
+    Some((char::from_u32(value)?, index + count))
+}
+
+fn decode_octal_escape(chars: &[char], index: usize) -> Option<(char, usize)> {
+    let digits = chars.get(index..index + 3)?;
+    let mut value = 0u32;
+    for &digit in digits {
+        value = value.checked_mul(8)?.checked_add(digit.to_digit(8)?)?;
+    }
+    if value > 0xff {
+        return None;
+    }
+    Some((char::from_u32(value)?, index + 3))
 }
 
 /// Decide whether a unit file is Gregg's.
@@ -310,18 +452,131 @@ pub fn cron_marker(identity: &str) -> String {
 fn is_gregg_cron_marker(line: &str) -> bool {
     line.trim_end()
         .strip_prefix("# gregg-client-daemon ")
-        .is_some_and(|identity| !identity.trim().is_empty())
+        .is_some_and(|identity| !identity.is_empty() && !identity.chars().any(char::is_whitespace))
 }
 
-/// Whether a line has the shape of a managed `@reboot` daemon command.
+/// Split one cron command line into POSIX shell words.
 ///
-/// The line after a marker is only skipped when it is this shape: an operator
-/// who edited or orphaned the marker and put their own job after it must not
-/// have that job swallowed by a reinstall or uninstall.
-fn is_managed_cron_command(line: &str) -> bool {
-    line.starts_with("@reboot ")
-        && line.contains(" --config ")
-        && line.ends_with(" daemon run >> /dev/null 2>&1")
+/// Single quotes are literal (including the renderer's `'\''` embedded-quote
+/// spelling), double quotes honor backslash escapes, and a trailing backslash
+/// or unterminated quote is rejected rather than guessed.
+fn split_shell_words(input: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        if character.is_whitespace() {
+            if started {
+                words.push(std::mem::take(&mut current));
+                started = false;
+            }
+            index += 1;
+            continue;
+        }
+        started = true;
+        match character {
+            '\'' => {
+                index += 1;
+                let mut closed = false;
+                while index < chars.len() {
+                    if chars[index] == '\'' {
+                        closed = true;
+                        index += 1;
+                        break;
+                    }
+                    current.push(chars[index]);
+                    index += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                index += 1;
+                let mut closed = false;
+                while index < chars.len() {
+                    match chars[index] {
+                        '"' => {
+                            closed = true;
+                            index += 1;
+                            break;
+                        }
+                        '\\' => {
+                            index += 1;
+                            let escaped = *chars.get(index)?;
+                            match escaped {
+                                '"' | '\\' | '$' | '`' => {
+                                    current.push(escaped);
+                                    index += 1;
+                                }
+                                '\n' => index += 1,
+                                other => {
+                                    current.push('\\');
+                                    current.push(other);
+                                    index += 1;
+                                }
+                            }
+                        }
+                        other => {
+                            current.push(other);
+                            index += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                index += 1;
+                let escaped = *chars.get(index)?;
+                if escaped != '\n' {
+                    current.push(escaped);
+                }
+                index += 1;
+            }
+            other => {
+                current.push(other);
+                index += 1;
+            }
+        }
+    }
+    if started {
+        words.push(current);
+    }
+    Some(words)
+}
+
+/// Parse the strict managed `@reboot <exe> --config <config> daemon run` shape
+/// (with or without the full `>> /dev/null 2>&1` redirect the renderer
+/// emits). Anything else is not our command line.
+fn parse_managed_cron_command(line: &str) -> Option<(PathBuf, PathBuf)> {
+    let command = line.trim_end().strip_prefix("@reboot ")?;
+    let words = split_shell_words(command)?;
+    let redirect =
+        words.len() == 8 && words[5] == ">>" && words[6] == "/dev/null" && words[7] == "2>&1";
+    if words.len() != 5 && !redirect {
+        return None;
+    }
+    if words[1] != "--config" || words[3] != "daemon" || words[4] != "run" {
+        return None;
+    }
+    if words[0].is_empty() || words[2].is_empty() {
+        return None;
+    }
+    Some((PathBuf::from(&words[0]), PathBuf::from(&words[2])))
+}
+
+/// Whether a line is a managed command for this exact target (decoded shell
+/// words compared with path equivalence).
+fn cron_command_matches_target(line: &str, executable: &Path, config: &Path) -> bool {
+    parse_managed_cron_command(line).is_some_and(|(found_executable, found_config)| {
+        gregg_update::uninstall::paths_equivalent(&found_executable, executable)
+            && gregg_update::uninstall::paths_equivalent(&found_config, config)
+    })
 }
 
 fn cron_command_words(executable: &Path, config: &Path) -> String {
@@ -380,22 +635,31 @@ pub fn cron_block_ownership(crontab: &str, executable: &Path, config: &Path) -> 
         return ArtifactOwnership::Absent;
     }
     let lines: Vec<&str> = crontab.lines().collect();
-    // The exact expected command line is ownership evidence whether it carries
-    // our marker or was written by hand without one. A substring match is not
-    // evidence: a comment or another job that merely mentions the same words
-    // must not classify the table as ours.
-    if lines
-        .iter()
-        .any(|line| is_owned_cron_command(line, executable, config))
-    {
-        return ArtifactOwnership::Owned;
+    let mut saw_marker = false;
+    for (index, line) in lines.iter().enumerate() {
+        if is_gregg_cron_marker(line) {
+            saw_marker = true;
+            if let Some(next) = lines.get(index + 1) {
+                if !is_gregg_cron_marker(next)
+                    && cron_command_matches_target(next, executable, config)
+                {
+                    return ArtifactOwnership::Owned;
+                }
+            }
+        } else if (index == 0 || !is_gregg_cron_marker(lines[index - 1]))
+            && is_owned_cron_command(line, executable, config)
+        {
+            // The exact expected command line is ownership evidence whether it
+            // carries our marker or was written by hand without one. A line
+            // announced by another marker belongs to that block, not to us.
+            return ArtifactOwnership::Owned;
+        }
     }
-    // A Gregg marker that does not name our exact command belongs to another
-    // config and must be preserved rather than rewritten around.
-    if lines.iter().any(|line| is_gregg_cron_marker(line)) {
-        return ArtifactOwnership::Foreign;
+    if saw_marker {
+        ArtifactOwnership::Foreign
+    } else {
+        ArtifactOwnership::Unknown
     }
-    ArtifactOwnership::Unknown
 }
 
 // ── macOS: LaunchAgent ───────────────────────────────────────────────────
@@ -673,74 +937,88 @@ pub fn windows_entry_ownership(text: &str, executable: &Path, config: &Path) -> 
 /// points at when its own registration attempt could not be completed.
 #[must_use]
 pub fn render_instructions(method: StartupMethod, target: &StartupTarget) -> String {
-    let exe = target.executable.display();
-    let config = target.config.display();
+    let exe = shell_quote(&target.executable.to_string_lossy());
+    let config = shell_quote(&target.config.to_string_lossy());
     match method {
-        StartupMethod::SystemdUser => format!(
-            "Register a user-scoped systemd unit (no root, no system service):\n\n\
-             \x20 gregg daemon startup install\n\n\
-             Or manage it by hand:\n\n\
-             \x20 mkdir -p {unit_dir}\n\
-             \x20 # save the unit below as {unit}\n\
-             \x20\n\
-             {unit_body}\x20\n\
-             \x20 systemctl --user daemon-reload\n\
-             \x20 systemctl --user enable --now {name}\n\n\
-             It runs exactly:\n\
-             \x20 {exe} --config {config} daemon run\n\
-             \n\
-             Verify with: gregg daemon status\n\
-             Remove with:  systemctl --user disable --now {name}; rm {unit}\n",
-            unit_dir = systemd_user_unit_path(target)
+        StartupMethod::SystemdUser => {
+            let unit_path = systemd_user_unit_path(target);
+            let unit_display = unit_path.display();
+            let unit = shell_quote(&unit_path.to_string_lossy());
+            let unit_dir = unit_path
                 .parent()
-                .map_or_else(String::new, |p| p.display().to_string()),
-            unit = systemd_user_unit_path(target).display(),
-            unit_body = render_systemd_user_unit(target),
-            name = target.artifact_name(".service"),
-        ),
-        StartupMethod::LaunchdUser => format!(
-            "Register a user LaunchAgent (no root; this is NOT /Library/LaunchDaemons):\n\n\
-             \x20 gregg daemon startup install\n\n\
-             Or manage it by hand:\n\n\
-             \x20 # save the plist below as {plist}\n\
-             \x20\n\
-             {plist_body}\x20\n\
-             \x20 launchctl load -w {plist}\n\n\
-             It runs exactly:\n\
-             \x20 {exe} --config {config} daemon run\n\
-             \n\
-             Verify with: gregg daemon status\n\
-             Remove with:  launchctl unload {plist}; rm {plist}\n",
-            plist = launchagent_path(target).display(),
-            plist_body = render_launchagent(target),
-        ),
-        StartupMethod::WindowsStartupFolder => format!(
-            "Register a current-user Startup-folder entry (no admin, no service account):\n\n\
-             \x20 gregg daemon startup install\n\n\
-             Or place this file by hand in your Startup folder:\n\n\
-             \x20 {entry}\n\n\
-             \x20 @echo off\n\
-             \x20 {command}\n\n\
-             It runs exactly:\n\
-             \x20 {exe} --config {config} daemon run\n\
-             \n\
-             Verify with: gregg daemon status\n",
-            entry = windows_startup_entry_path(target).map_or_else(
+                .map_or_else(String::new, |path| shell_quote(&path.to_string_lossy()));
+            let name = shell_quote(&target.artifact_name(".service"));
+            let unit_body = render_systemd_user_unit(target);
+            format!(
+                "Register a user-scoped systemd unit (no root, no system service):\n\n\
+                 \x20 gregg daemon startup install\n\n\
+                 Or manage it by hand:\n\n\
+                 \x20 mkdir -p {unit_dir}\n\
+                 \x20 # save the unit below as {unit_display}\n\
+                 \x20\n\
+                 {unit_body}\x20\n\
+                 \x20 systemctl --user daemon-reload\n\
+                 \x20 systemctl --user enable --now {name}\n\n\
+                 It runs exactly:\n\
+                 \x20 {exe} --config {config} daemon run\n\
+                 \n\
+                 Verify with: gregg daemon status\n\
+                 Remove with:  systemctl --user disable --now {name}; rm {unit}\n"
+            )
+        }
+        StartupMethod::LaunchdUser => {
+            let plist_path = launchagent_path(target);
+            let plist_display = plist_path.display();
+            let plist = shell_quote(&plist_path.to_string_lossy());
+            let plist_body = render_launchagent(target);
+            format!(
+                "Register a user LaunchAgent (no root; this is NOT /Library/LaunchDaemons):\n\n\
+                 \x20 gregg daemon startup install\n\n\
+                 Or manage it by hand:\n\n\
+                 \x20 # save the plist below as {plist_display}\n\
+                 \x20\n\
+                 {plist_body}\x20\n\
+                 \x20 launchctl load -w {plist}\n\n\
+                 It runs exactly:\n\
+                 \x20 {exe} --config {config} daemon run\n\
+                 \n\
+                 Verify with: gregg daemon status\n\
+                 Remove with:  launchctl unload {plist}; rm {plist}\n"
+            )
+        }
+        StartupMethod::WindowsStartupFolder => {
+            let windows_exe = gregg_update::windows_shell_quote(&target.executable);
+            let windows_config = gregg_update::windows_shell_quote(&target.config);
+            let entry = windows_startup_entry_path(target).map_or_else(
                 || "(APPDATA is not set)".to_owned(),
-                |p| p.display().to_string()
-            ),
-            command = windows_startup_command(&target.executable, &target.config),
-        ),
-        StartupMethod::Cron => format!(
-            "User systemd is unavailable here, so Gregg uses a managed user crontab watchdog.\n\n\
-             \x20 gregg daemon startup install\n\n\
-             Or add this line to your own user crontab (`crontab -e`):\n\n\
-             \x20 {line}\n\n\
-             That runs:\n\
-             \x20 {exe} --config {config} daemon run\n\n\
-             Verify with: gregg daemon status\n",
-            line = render_cron_watchdog(target).trim_end(),
-        ),
+                |p| p.display().to_string(),
+            );
+            let command = windows_startup_command(&target.executable, &target.config);
+            format!(
+                "Register a current-user Startup-folder entry (no admin, no service account):\n\n\
+                 \x20 gregg daemon startup install\n\n\
+                 Or place this file by hand in your Startup folder:\n\n\
+                 \x20 {entry}\n\n\
+                 \x20 @echo off\n\
+                 \x20 {command}\n\n\
+                 It runs exactly:\n\
+                 \x20 {windows_exe} --config {windows_config} daemon run\n\
+                 \n\
+                 Verify with: gregg daemon status\n"
+            )
+        }
+        StartupMethod::Cron => {
+            let line = render_cron_watchdog(target).trim_end().to_owned();
+            format!(
+                "User systemd is unavailable here, so Gregg uses a managed user crontab watchdog.\n\n\
+                 \x20 gregg daemon startup install\n\n\
+                 Or add this line to your own user crontab (`crontab -e`):\n\n\
+                 \x20 {line}\n\n\
+                 That runs:\n\
+                 \x20 {exe} --config {config} daemon run\n\n\
+                 Verify with: gregg daemon status\n"
+            )
+        }
     }
 }
 
@@ -1166,42 +1444,89 @@ fn crontab_write_outcome(
     Ok(())
 }
 
+/// Parse the marker and target out of a rendered managed block.
+fn cron_block_target(block: &str) -> Option<(String, PathBuf, PathBuf)> {
+    let mut lines = block.lines();
+    let marker = lines
+        .next()
+        .filter(|line| is_gregg_cron_marker(line))
+        .map(str::trim_end)?;
+    let (executable, config) = parse_managed_cron_command(lines.next()?)?;
+    Some((marker.to_owned(), executable, config))
+}
+
+/// Whether the line announced by our marker still belongs to the target.
+///
+/// With a target the decoded paths are compared with path equivalence; the
+/// marker-only API has no target to compare against, so it accepts only the
+/// exact rendered forms of the command it parses.
+fn claimed_command_matches(line: &str, target: Option<(&Path, &Path)>) -> bool {
+    match target {
+        Some((executable, config)) => cron_command_matches_target(line, executable, config),
+        None => parse_managed_cron_command(line)
+            .is_some_and(|(executable, config)| is_owned_cron_command(line, &executable, &config)),
+    }
+}
+
+/// Remove this target's marker block and exact unmarked owned command lines
+/// while preserving every unrelated line and every other managed block.
+///
+/// A marker owns only the single command line that follows it, and only when
+/// that line still has the strict managed shape and matches the target. An
+/// orphaned or edited marker therefore never swallows the operator's next job.
+fn strip_owned_cron_lines<'a>(
+    existing: &'a str,
+    marker: &str,
+    target: Option<(&Path, &Path)>,
+) -> (Vec<&'a str>, bool) {
+    let lines: Vec<&str> = existing.lines().collect();
+    let mut kept = Vec::new();
+    let mut removed = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if is_gregg_cron_marker(line) {
+            let next_is_command =
+                index + 1 < lines.len() && !is_gregg_cron_marker(lines[index + 1]);
+            if line.trim_end() == marker {
+                removed = true;
+                index += 1;
+                if next_is_command && claimed_command_matches(lines[index], target) {
+                    index += 1;
+                }
+                continue;
+            }
+            // Another config's managed block is preserved byte-for-byte,
+            // including the line its marker announced.
+            kept.push(line);
+            index += 1;
+            if next_is_command {
+                kept.push(lines[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if target
+            .is_some_and(|(executable, config)| is_owned_cron_command(line, executable, config))
+        {
+            removed = true;
+            index += 1;
+            continue;
+        }
+        kept.push(line);
+        index += 1;
+    }
+    (kept, removed)
+}
+
 /// Replace or append this config's managed cron block, leaving everything else
 /// alone. Pure, so the merge is testable without a crontab.
 #[must_use]
 pub fn merge_cron_block(existing: &str, block: &str) -> String {
-    let mut block_lines = block.lines();
-    let Some(marker) = block_lines
-        .next()
-        .filter(|line| is_gregg_cron_marker(line))
-        .map(str::trim_end)
-    else {
+    let Some((marker, executable, config)) = cron_block_target(block) else {
         return existing.to_owned();
     };
-    if !block_lines.next().is_some_and(is_managed_cron_command) {
-        return existing.to_owned();
-    }
-    let mut kept: Vec<&str> = Vec::new();
-    let mut skip_command = false;
-    for line in existing.lines() {
-        if skip_command {
-            // A managed block is the marker and the single `@reboot` command
-            // line `render_cron_watchdog` emits after it. The marker match is
-            // exact, so another config whose identity merely starts with ours
-            // is not mistaken for this block. Only a managed command is
-            // skipped: a user job that now follows an edited or orphaned
-            // marker must survive.
-            skip_command = false;
-            if is_managed_cron_command(line) {
-                continue;
-            }
-        }
-        if line.trim_end() == marker {
-            skip_command = true;
-            continue;
-        }
-        kept.push(line);
-    }
+    let (kept, _removed) = strip_owned_cron_lines(existing, &marker, Some((&executable, &config)));
     let mut merged = kept.join("\n");
     while merged.ends_with('\n') {
         merged.pop();
@@ -1241,32 +1566,14 @@ pub fn remove_cron_block_for(existing: &str, target: &StartupTarget) -> (String,
 fn remove_cron_block_inner(
     existing: &str,
     marker: &str,
-    owned_command: Option<(&Path, &Path)>,
+    target: Option<(&Path, &Path)>,
 ) -> (String, bool) {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut skip_command = false;
-    let mut removed = false;
-    for line in existing.lines() {
-        if skip_command {
-            skip_command = false;
-            if is_managed_cron_command(line) {
-                continue;
-            }
-        }
-        if line.trim_end() == marker {
-            skip_command = true;
-            removed = true;
-            continue;
-        }
-        if owned_command
-            .is_some_and(|(executable, config)| is_owned_cron_command(line, executable, config))
-        {
-            removed = true;
-            continue;
-        }
-        kept.push(line);
+    let (kept, removed) = strip_owned_cron_lines(existing, marker, target);
+    let mut output = kept.join("\n");
+    if !kept.is_empty() {
+        output.push('\n');
     }
-    (kept.join("\n").trim_end().to_owned() + "\n", removed)
+    (output, removed)
 }
 
 /// The current user's uid, for the launchd `gui/<uid>` domain.
@@ -2451,5 +2758,261 @@ mod tests {
                 removal.method
             );
         }
+    }
+    // ── Cycle-5 regression coverage ──────────────────────────────────
+
+    #[test]
+    fn an_orphaned_marker_never_swallows_a_managed_shaped_operator_job() {
+        let target = target("0123456789abcdef");
+        let operator_job =
+            "@reboot /usr/bin/backup --config /etc/backup.toml daemon run >> /dev/null 2>&1";
+        let orphaned = format!(
+            "# gregg-client-daemon {}\n{operator_job}\n",
+            target.identity
+        );
+        let block = render_cron_watchdog(&target);
+
+        let merged = merge_cron_block(&orphaned, &block);
+        assert!(
+            merged.contains(operator_job),
+            "a strict managed-shaped job for another target survives a merge: {merged}"
+        );
+        assert_eq!(
+            merged.matches("daemon run").count(),
+            2,
+            "the operator's job and the new watchdog both exist: {merged}"
+        );
+
+        let (remaining, removed) = remove_cron_block_for(&orphaned, &target);
+        assert!(removed, "the target marker itself is removed");
+        assert!(
+            remaining.contains(operator_job),
+            "a job after an orphaned marker survives removal: {remaining}"
+        );
+
+        // An edited line that no longer has the managed grammar is preserved
+        // too, even though the marker itself is ours.
+        let edited = format!(
+            "# gregg-client-daemon {}\n@reboot \"/unterminated --config x daemon run\n",
+            target.identity
+        );
+        let (remaining, removed) = remove_cron_block_for(&edited, &target);
+        assert!(removed);
+        assert!(
+            remaining.contains("@reboot \"/unterminated"),
+            "malformed operator text is not swallowed: {remaining}"
+        );
+    }
+
+    #[test]
+    fn installing_removes_an_existing_exact_unmarked_owned_command() {
+        let target = target("0123456789abcdef");
+        let words = cron_command_words(&target.executable, &target.config);
+        for unmarked in [
+            words.clone(),
+            format!("@reboot {words}"),
+            cron_command_line(&target.executable, &target.config),
+        ] {
+            let existing = format!("0 5 * * * /usr/bin/backup\n{unmarked}\n");
+            assert_eq!(
+                cron_block_ownership(&existing, &target.executable, &target.config),
+                ArtifactOwnership::Owned,
+                "the exact unmarked line is ownership evidence"
+            );
+            let merged = merge_cron_block(&existing, &render_cron_watchdog(&target));
+            assert!(merged.contains("/usr/bin/backup"));
+            assert_eq!(
+                merged.matches("daemon run").count(),
+                1,
+                "install replaces the unmarked line instead of duplicating it: {merged}"
+            );
+            assert_eq!(
+                merged.matches(&cron_marker(&target.identity)).count(),
+                1,
+                "the managed marker is present once: {merged}"
+            );
+            let rerun = merge_cron_block(&merged, &render_cron_watchdog(&target));
+            assert_eq!(
+                rerun.matches("daemon run").count(),
+                1,
+                "a rerun remains idempotent: {rerun}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    struct TempTree(PathBuf);
+
+    #[cfg(unix)]
+    impl TempTree {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "gregg-client-startup-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cron_ownership_uses_path_equivalence_and_keeps_a_foreign_config() {
+        use std::os::unix::fs::symlink;
+
+        let tree = TempTree::new("cron-symlink");
+        let real_executable = tree.0.join("real-gregg");
+        let real_config = tree.0.join("real.toml");
+        std::fs::write(&real_executable, b"#!/bin/sh\n").expect("exe");
+        std::fs::write(&real_config, b"").expect("config");
+        let link_executable = tree.0.join("link-gregg");
+        let link_config = tree.0.join("link.toml");
+        symlink(&real_executable, &link_executable).expect("exe symlink");
+        symlink(&real_config, &link_config).expect("config symlink");
+
+        let identity = "0123456789abcdef";
+        let rendered = StartupTarget::new(&real_executable, &real_config, identity);
+        let linked = StartupTarget::new(&link_executable, &link_config, identity);
+        let block = render_cron_watchdog(&rendered);
+        assert_eq!(
+            cron_block_ownership(&block, &linked.executable, &linked.config),
+            ArtifactOwnership::Owned,
+            "symlink and real path name the same managed block"
+        );
+
+        let mut foreign = linked.clone();
+        foreign.config = tree.0.join("other.toml");
+        assert_eq!(
+            cron_block_ownership(&block, &foreign.executable, &foreign.config),
+            ArtifactOwnership::Foreign,
+            "a different config path stays foreign"
+        );
+
+        let (remaining, removed) = remove_cron_block_for(&block, &linked);
+        assert!(removed, "equivalent paths remove the managed block");
+        assert!(
+            !remaining.contains("daemon run"),
+            "the managed command is gone: {remaining}"
+        );
+    }
+
+    #[test]
+    fn systemd_control_characters_round_trip_in_one_unit_line() {
+        let mut odd = target("0123456789abcdef");
+        odd.executable = PathBuf::from("/home/ann/a\nb\tc\u{7}\u{8}\u{b}\u{c}\r\u{85}\\\"g/gregg");
+        odd.config = PathBuf::from("/home/ann/c\nfig\t\u{1b}[31m/gregg.toml");
+        let unit = render_systemd_user_unit(&odd);
+        let exec_lines: Vec<&str> = unit
+            .lines()
+            .filter(|line| line.trim().starts_with("ExecStart="))
+            .collect();
+        assert_eq!(exec_lines.len(), 1, "the unit has one ExecStart line");
+        let exec_line = exec_lines[0];
+        assert!(
+            !exec_line.contains('\t') && !exec_line.contains('\u{1b}'),
+            "control bytes are escaped into the single line: {exec_line}"
+        );
+        assert!(exec_line.contains("\\n"), "newline escape: {exec_line}");
+        assert!(exec_line.contains("\\t"), "tab escape: {exec_line}");
+        assert!(exec_line.contains("\\a"), "bell escape: {exec_line}");
+        assert!(exec_line.contains("\\x1b"), "hex escape: {exec_line}");
+        assert!(exec_line.contains("\\x85"), "control escape: {exec_line}");
+        let (parsed_exe, parsed_config) =
+            parse_systemd_exec_start(&unit).expect("control characters round trip");
+        assert_eq!(parsed_exe, odd.executable);
+        assert_eq!(parsed_config, Some(odd.config.clone()));
+        assert_eq!(
+            systemd_unit_ownership(&unit, &odd.executable, &odd.config),
+            ArtifactOwnership::Owned
+        );
+    }
+
+    #[test]
+    fn systemd_exec_start_decodes_hand_written_c_and_numeric_escapes() {
+        let unit = "[Service]\nExecStart=/usr/bin/gr\\x65\\u0067\\147 --config /tmp/a\\sb\\t\\x41\\u0042\\103 daemon run\n";
+        let (parsed_exe, parsed_config) =
+            parse_systemd_exec_start(unit).expect("all systemd escapes decode");
+        assert_eq!(parsed_exe, PathBuf::from("/usr/bin/gregg"));
+        assert_eq!(parsed_config, Some(PathBuf::from("/tmp/a b\tABC")));
+    }
+
+    #[test]
+    fn malformed_systemd_artifacts_are_unknown_and_never_owned() {
+        let target = target("0123456789abcdef");
+        for text in [
+            "[Service]\nExecStart=\"/usr/bin/gregg --config /home/ann/.config/gregg/gregg.toml daemon run\n",
+            "[Service]\nExecStart=\"/usr/bin/gregg\\q --config /home/ann/.config/gregg/gregg.toml daemon run\"\n",
+            "[Service]\nExecStart=\"/usr/bin/gregg\\xZZ --config /home/ann/.config/gregg/gregg.toml daemon run\"\n",
+            "[Service]\nExecStart=\"/usr/bin/gregg\\777 --config /home/ann/.config/gregg/gregg.toml daemon run\"\n",
+            "[Service]\nExecStart=\"/usr/bin/gregg\\u12 --config /home/ann/.config/gregg/gregg.toml daemon run\"\n",
+            "[Service]\nExecStart=/usr/bin/gregg \\\n",
+        ] {
+            assert_eq!(
+                systemd_unit_ownership(text, &target.executable, &target.config),
+                ArtifactOwnership::Unknown,
+                "malformed ExecStart must stay unknown: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn instructions_quote_paths_where_they_are_command_words() {
+        let mut odd = target("0123456789abcdef");
+        odd.executable = PathBuf::from("/home/ann/My Apps/gregg");
+        odd.config = PathBuf::from("/home/ann/My Configs/gregg'o.toml");
+        let quoted_exe = shell_quote(&odd.executable.to_string_lossy());
+        let quoted_config = shell_quote(&odd.config.to_string_lossy());
+        let exact_command = format!("{quoted_exe} --config {quoted_config} daemon run");
+
+        for method in [
+            StartupMethod::SystemdUser,
+            StartupMethod::LaunchdUser,
+            StartupMethod::Cron,
+        ] {
+            let text = render_instructions(method, &odd);
+            assert!(
+                text.contains(&exact_command),
+                "{method} must quote the executable and config as command words: {text}"
+            );
+        }
+
+        let systemd = render_instructions(StartupMethod::SystemdUser, &odd);
+        let unit_path = systemd_user_unit_path(&odd);
+        let unit_dir = unit_path.parent().expect("unit parent");
+        assert!(systemd.contains(&format!(
+            "mkdir -p {}",
+            shell_quote(&unit_dir.to_string_lossy())
+        )));
+        assert!(systemd.contains(&format!("rm {}", shell_quote(&unit_path.to_string_lossy()))));
+        assert!(systemd.contains(&render_systemd_user_unit(&odd)));
+
+        let launchd = render_instructions(StartupMethod::LaunchdUser, &odd);
+        let plist_path = launchagent_path(&odd);
+        let quoted_plist = shell_quote(&plist_path.to_string_lossy());
+        assert!(launchd.contains(&format!("launchctl load -w {quoted_plist}")));
+        assert!(launchd.contains(&format!("rm {quoted_plist}")));
+        assert!(launchd.contains(&render_launchagent(&odd)));
+
+        let mut windows = target("0123456789abcdef");
+        windows.executable = PathBuf::from(r"C:\Program Files\Gregg\gregg.exe");
+        windows.config = PathBuf::from(r"C:\Users\ann My Data\gregg.toml");
+        let instructions = render_instructions(StartupMethod::WindowsStartupFolder, &windows);
+        let windows_command = format!(
+            "{} --config {} daemon run",
+            gregg_update::windows_shell_quote(&windows.executable),
+            gregg_update::windows_shell_quote(&windows.config)
+        );
+        assert!(
+            instructions.contains(&windows_command),
+            "Windows instructions use double-quoted command words: {instructions}"
+        );
     }
 }

@@ -120,9 +120,9 @@ greggd uninstall --dry-run         Preview removal
 ```
 
 `gregg update` and `greggd update` replace the exact executable that was invoked
-after preparing and verifying the replacement; `gregg update` stops a running
-client daemon before replacing it and relaunches that exact path under the
-launch lock. `uninstall --dry-run` previews the executable, daemon, and startup entry that
+after preparing and verifying the replacement; `gregg update` then probes the
+client daemon under the launch lock, stops it if running, replaces the binary,
+and relaunches that exact path only if the daemon was running. `uninstall --dry-run` previews the executable, daemon, and startup entry that
 would be removed, and preflights the executable, `--purge` configuration, and
 owned startup-entry directories before stopping anything. `gregg daemon status`
 exits zero only when this config's client daemon is running; a foreign or

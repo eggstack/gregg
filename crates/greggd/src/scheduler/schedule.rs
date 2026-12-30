@@ -82,6 +82,14 @@ impl LocalSchedule {
     }
 
     /// Return the next matching instant strictly after `after`.
+    ///
+    /// Every matching civil time on a date is evaluated before selecting the
+    /// earliest instant strictly after `after`. During a fall-back fold a civil
+    /// minute maps to two instants; returning an earlier minute's second
+    /// (post-transition) instance immediately would skip later minutes that
+    /// still occur in the first (pre-transition) pass. Skipped
+    /// `LocalResult::None` times stay skipped and both ambiguous instances
+    /// remain eligible in instant order.
     pub(crate) fn next_after<Tz: TimeZone>(
         &self,
         after: &DateTime<Tz>,
@@ -89,6 +97,7 @@ impl LocalSchedule {
         let mut date = after.date_naive();
         for _ in 0..MAX_SEARCH_DAYS {
             if self.date_matches(date) {
+                let mut best: Option<DateTime<Tz>> = None;
                 for hour in 0..24 {
                     if self.hours & (1 << hour) == 0 {
                         continue;
@@ -101,20 +110,28 @@ impl LocalSchedule {
                             continue;
                         };
                         match after.timezone().from_local_datetime(&civil) {
-                            chrono::LocalResult::Single(candidate) if candidate > *after => {
-                                return Ok(candidate);
+                            chrono::LocalResult::Single(candidate) => {
+                                if candidate > *after
+                                    && best.as_ref().is_none_or(|current| candidate < *current)
+                                {
+                                    best = Some(candidate);
+                                }
                             }
                             chrono::LocalResult::Ambiguous(first, second) => {
-                                if first > *after {
-                                    return Ok(first);
-                                }
-                                if second > *after {
-                                    return Ok(second);
+                                for candidate in [first, second] {
+                                    if candidate > *after
+                                        && best.as_ref().is_none_or(|current| candidate < *current)
+                                    {
+                                        best = Some(candidate);
+                                    }
                                 }
                             }
-                            chrono::LocalResult::Single(_) | chrono::LocalResult::None => {}
+                            chrono::LocalResult::None => {}
                         }
                     }
+                }
+                if let Some(candidate) = best {
+                    return Ok(candidate);
                 }
             }
             date = date
@@ -372,5 +389,67 @@ mod tests {
         assert_eq!(first.date_naive(), second.date_naive());
         assert_ne!(first.offset(), second.offset());
         assert!(second > first);
+    }
+
+    #[test]
+    fn fall_back_runs_later_minutes_before_the_repeated_hour() {
+        // 2026-11-01 01:05 EDT (first pass of the repeated 01:xx hour).
+        let after = Utc
+            .with_ymd_and_hms(2026, 11, 1, 5, 5, 0)
+            .unwrap()
+            .with_timezone(&New_York);
+        let every_minute = LocalSchedule::parse("* * * * *").unwrap();
+        let next = every_minute.next_after(&after).unwrap();
+        assert_eq!(
+            next.timestamp_millis(),
+            Utc.with_ymd_and_hms(2026, 11, 1, 5, 6, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(next.hour(), 1);
+        assert_eq!(next.minute(), 6);
+        assert_eq!(next.offset(), after.offset());
+
+        // The minute after the first pass's 01:59 is the second pass's 01:00.
+        let after_first_pass = Utc
+            .with_ymd_and_hms(2026, 11, 1, 5, 59, 0)
+            .unwrap()
+            .with_timezone(&New_York);
+        let next = every_minute.next_after(&after_first_pass).unwrap();
+        assert_eq!(
+            next.timestamp_millis(),
+            Utc.with_ymd_and_hms(2026, 11, 1, 6, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+    }
+
+    #[test]
+    fn fall_back_runs_both_repeated_instances_in_order_without_skipping_minutes() {
+        let before = Utc
+            .with_ymd_and_hms(2026, 11, 1, 4, 59, 0)
+            .unwrap()
+            .with_timezone(&New_York);
+        let schedule = LocalSchedule::parse("0,30 1 * * *").unwrap();
+        let expected = [
+            Utc.with_ymd_and_hms(2026, 11, 1, 5, 0, 0)
+                .unwrap()
+                .timestamp_millis(),
+            Utc.with_ymd_and_hms(2026, 11, 1, 5, 30, 0)
+                .unwrap()
+                .timestamp_millis(),
+            Utc.with_ymd_and_hms(2026, 11, 1, 6, 0, 0)
+                .unwrap()
+                .timestamp_millis(),
+            Utc.with_ymd_and_hms(2026, 11, 1, 6, 30, 0)
+                .unwrap()
+                .timestamp_millis(),
+        ];
+        let mut after = before;
+        for expected_ms in expected {
+            let next = schedule.next_after(&after).unwrap();
+            assert_eq!(next.timestamp_millis(), expected_ms);
+            after = next;
+        }
     }
 }

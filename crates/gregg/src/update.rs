@@ -115,14 +115,17 @@ impl fmt::Display for UpdateReport {
 }
 
 /// Update the client and reconcile the daemon for `store`'s config. The
-/// candidate is prepared and verified before the identified daemon is stopped;
-/// only a real replacement triggers stop and relaunch. Other config-specific
-/// daemons sharing the executable are left alone and detect version changes on
-/// their next handshake.
+/// candidate is prepared and verified first; daemon state is then decided
+/// under the launch lock at replacement time, and only a real replacement
+/// touches the daemon. A daemon that was running is stopped and relaunched; a
+/// daemon that was stopped (or stopped during preparation) is left stopped.
+/// Other config-specific daemons sharing the executable are left alone and
+/// detect version changes on their next handshake.
 pub fn run_update_lifecycle(
     store: &crate::config::ConfigStore,
 ) -> Result<UpdateReport, UpdateError> {
     let identity = crate::clientd::ClientDaemonIdentity::for_path(store.path());
+    let config_hint = selected_config_for_hint(store.path());
     // Capture the executable before replacement: on some platforms
     // `current_exe` keeps resolving to the old running image after
     // `self-replace`, so the relaunch must use the exact path captured here.
@@ -130,12 +133,9 @@ pub fn run_update_lifecycle(
         .map_err(|error| UpdateError::Io(format!("could not locate this executable: {error}")))?;
 
     let runtime = runtime()?;
-    let was_running = runtime
-        .block_on(crate::clientd::daemon::status(&identity))
-        .is_ok_and(|status| status.running);
 
     // Acquisition and verification happen first, untouched by the daemon.
-    let (from, to, from_cargo, staged) = match prepare_update()? {
+    let (from, to, from_cargo, staged) = match prepare_update(config_hint)? {
         PreparedUpdate::AlreadyCurrent { version } => {
             return Ok(UpdateReport {
                 outcome: UpdateOutcome::AlreadyCurrent { version },
@@ -150,39 +150,42 @@ pub fn run_update_lifecycle(
         } => (from, to, from_cargo, staged),
     };
 
-    // Only a real replacement stops the daemon. The stop happens after the
-    // candidate is verified and before the executable is replaced, with the
-    // launch lock held across the whole stop -> replace -> relaunch window.
-    let transaction = if was_running {
-        Some(
-            runtime
-                .block_on(crate::clientd::launch::quiesce_for_update(store))
-                .map_err(|error| {
-                    UpdateError::Io(format!(
-                        "could not stop the client daemon before replacement: {error}"
-                    ))
-                })?,
-        )
-    } else {
-        None
-    };
+    // Only a real replacement touches the daemon. The status check and stop
+    // happen after the candidate is verified and before the executable is
+    // replaced, with the launch lock held across the whole stop -> replace ->
+    // relaunch window. Deciding under the lock at replacement time — rather
+    // than from a probe taken before a long download — means a daemon started
+    // during preparation is stopped and relaunched, and one stopped during
+    // preparation is not resurrected. A status error propagates instead of
+    // being read as "not running".
+    let transaction = runtime
+        .block_on(crate::clientd::launch::quiesce_for_update(store))
+        .map_err(|error| {
+            UpdateError::Io(format!(
+                "could not determine or stop the client daemon before replacement: {error}"
+            ))
+        })?;
+    let was_running = transaction.stopped_running();
 
-    let outcome = install_prepared(from, to, from_cargo, &staged)?;
+    let outcome = install_prepared(from, to, from_cargo, &staged, config_hint)?;
     let id = identity.id().to_owned();
-    let daemon = match transaction {
-        Some(transaction) => {
-            // This process is the *old* binary and the executable it just
-            // replaced is the new one, so the relaunch goes through the exact
-            // path captured before replacement.
-            match runtime.block_on(transaction.relaunch(store, &executable)) {
-                Ok(()) => DaemonLifecycle::Relaunched { id },
-                Err(error) => DaemonLifecycle::RelaunchFailed {
-                    id,
-                    reason: error.to_string(),
-                },
-            }
+    let daemon = if was_running {
+        // This process is the *old* binary and the executable it just
+        // replaced is the new one, so the relaunch goes through the exact
+        // path captured before replacement.
+        match runtime.block_on(transaction.relaunch(store, &executable)) {
+            Ok(()) => DaemonLifecycle::Relaunched { id },
+            Err(error) => DaemonLifecycle::RelaunchFailed {
+                id,
+                reason: error.to_string(),
+            },
         }
-        None => DaemonLifecycle::NoneWasRunning,
+    } else {
+        // Release the launch lock without starting anything: nothing was
+        // running at quiesce time, so an update must not begin observing a
+        // fleet the operator had not asked Gregg to watch.
+        drop(transaction);
+        DaemonLifecycle::NoneWasRunning
     };
 
     Ok(UpdateReport { outcome, daemon })
@@ -210,7 +213,18 @@ enum PreparedUpdate {
 
 /// Resolve the update plan, preflight the executable, and stage and verify the
 /// candidate. Performs no replacement and stops nothing.
-fn prepare_update() -> Result<PreparedUpdate, UpdateError> {
+fn selected_config_for_hint(config_path: &std::path::Path) -> Option<&std::path::Path> {
+    if gregg_update::uninstall::paths_equivalent(
+        config_path,
+        &crate::config::Config::default_path(),
+    ) {
+        None
+    } else {
+        Some(config_path)
+    }
+}
+
+fn prepare_update(config_hint: Option<&std::path::Path>) -> Result<PreparedUpdate, UpdateError> {
     let spec = update_spec();
     let (current, latest, target) = match gregg_update::resolve_plan(&spec)? {
         gregg_update::UpdatePlan::AlreadyCurrent { version } => {
@@ -224,7 +238,7 @@ fn prepare_update() -> Result<PreparedUpdate, UpdateError> {
     };
 
     // Permission check before any download.
-    let _ = gregg_update::preflight_exe_writable(PROGRAM)?;
+    let _ = gregg_update::preflight_exe_writable(PROGRAM, config_hint)?;
     let (from_cargo, staged) =
         gregg_update::prepare_candidate(&spec, &current, &latest, target.as_deref())?;
     Ok(PreparedUpdate::Ready {
@@ -241,8 +255,9 @@ fn install_prepared(
     to: String,
     from_cargo: bool,
     staged: &gregg_update::StagedCandidate,
+    config_hint: Option<&std::path::Path>,
 ) -> Result<UpdateOutcome, UpdateError> {
-    gregg_update::stage::replace_current_exe(staged.path(), PROGRAM)?;
+    gregg_update::stage::replace_current_exe(staged.path(), PROGRAM, config_hint)?;
     if from_cargo {
         eprintln!("Updated {PROGRAM} {from} -> {to} via Cargo");
         Ok(UpdateOutcome::UpdatedFromCargo { from, to })
@@ -263,14 +278,14 @@ fn runtime() -> Result<tokio::runtime::Runtime, UpdateError> {
 /// an async runtime. Prints progress to stderr and returns an outcome or
 /// error.
 pub fn run_update() -> Result<UpdateOutcome, UpdateError> {
-    match prepare_update()? {
+    match prepare_update(None)? {
         PreparedUpdate::AlreadyCurrent { version } => Ok(UpdateOutcome::AlreadyCurrent { version }),
         PreparedUpdate::Ready {
             from,
             to,
             from_cargo,
             staged,
-        } => install_prepared(from, to, from_cargo, &staged),
+        } => install_prepared(from, to, from_cargo, &staged, None),
     }
 }
 
@@ -323,5 +338,36 @@ mod tests {
             gregg_update::asset_name("gregg", "x86_64-pc-windows-msvc"),
             "gregg-x86_64-pc-windows-msvc.exe"
         );
+    }
+
+    #[test]
+    fn update_permission_hint_names_a_custom_config_and_omits_the_default() {
+        let custom = std::env::temp_dir().join("gregg-update-custom.toml");
+        assert_eq!(selected_config_for_hint(&custom), Some(custom.as_path()));
+
+        let custom_hint = gregg_update::elevated_rerun_command(
+            std::path::Path::new("/opt/gregg/bin/gregg"),
+            "update",
+            selected_config_for_hint(&custom),
+        );
+        assert!(custom_hint.contains("--config"), "{custom_hint}");
+        assert!(
+            custom_hint.contains("gregg-update-custom.toml"),
+            "{custom_hint}"
+        );
+        assert!(custom_hint.contains("update"), "{custom_hint}");
+
+        let default = crate::config::Config::default_path();
+        assert_eq!(selected_config_for_hint(&default), None);
+        let default_hint = gregg_update::elevated_rerun_command(
+            std::path::Path::new("/opt/gregg/bin/gregg"),
+            "update",
+            selected_config_for_hint(&default),
+        );
+        assert!(
+            !default_hint.contains("--config"),
+            "the default config needs no explicit --config: {default_hint}"
+        );
+        assert!(default_hint.contains("update"), "{default_hint}");
     }
 }

@@ -9,15 +9,23 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::warn;
 
-/// Maximum length of the `sun_path` field on Unix-domain sockets.
-///
-/// Linux `UNIX_PATH_MAX` is 108; macOS is 104. We leave a small margin for a
+/// Size of the `sun_path` field on Unix-domain sockets, **including** its
 /// trailing NUL terminator.
+///
+/// Linux `UNIX_PATH_MAX` is 108; macOS is 104. A pathname must therefore be
+/// strictly shorter than this constant: a path of exactly `UNIX_PATH_MAX`
+/// bytes leaves no room for the NUL that `bind()` requires.
 #[cfg(target_os = "macos")]
 const UNIX_PATH_MAX: usize = 104;
 /// The Linux value; macOS is shorter (see the `cfg` override above).
 #[cfg(not(target_os = "macos"))]
 const UNIX_PATH_MAX: usize = 108;
+
+/// Whether `path` fits in `sun_path` together with its trailing NUL byte.
+#[must_use]
+fn sun_path_fits(path: &Path) -> bool {
+    path.as_os_str().len() < UNIX_PATH_MAX
+}
 
 /// Maximum bytes read from a single control connection before closing it
 /// without responding. The `STOP\n` command is 5 bytes; we use a small
@@ -39,8 +47,10 @@ pub const OK_RESPONSE: &[u8] = b"OK\n";
 /// Errors returned by the control socket helpers.
 #[derive(Debug, Error)]
 pub enum ControlError {
-    /// The control socket path would exceed the OS-level `sun_path` limit.
-    #[error("control socket path {0:?} exceeds UNIX_PATH_MAX ({UNIX_PATH_MAX} bytes)")]
+    /// The control socket path leaves no room for `sun_path`'s trailing NUL.
+    #[error(
+        "control socket path {0:?} is too long for sun_path (must be shorter than {UNIX_PATH_MAX} bytes including the trailing NUL)"
+    )]
     PathTooLong(PathBuf),
 
     /// A filesystem operation failed while preparing the control socket.
@@ -64,8 +74,9 @@ pub enum ControlSetupError {
     #[error(
         "could not bind a restrictive greggd control socket; \
          primary {primary:?}, fallback {fallback:?}. \
-         Run greggd from a directory the daemon user can own, or fix \
-         permissions on the temp directory."
+         Run greggd from a directory the daemon user can own, fix \
+         permissions on the temp directory, or use a shorter config path \
+         (sun_path holds at most {UNIX_PATH_MAX} bytes including its trailing NUL)."
     )]
     NoSecureControl {
         /// The config-adjacent candidate path, if one was computed.
@@ -132,7 +143,7 @@ impl ControlIdentity {
 
     fn primary(&self) -> Option<PathBuf> {
         let path = self.normalized.parent()?.join(self.socket_file_name());
-        if path.as_os_str().len() > UNIX_PATH_MAX {
+        if !sun_path_fits(&path) {
             return None;
         }
         Some(path)
@@ -140,7 +151,7 @@ impl ControlIdentity {
 
     fn fallback(&self) -> Option<PathBuf> {
         let path = std::env::temp_dir().join(self.socket_file_name());
-        if path.as_os_str().len() > UNIX_PATH_MAX {
+        if !sun_path_fits(&path) {
             return None;
         }
         Some(path)
@@ -981,8 +992,8 @@ mod tests {
         assert_eq!(config_id_for_path(&config), config_id_for_path(&config));
         let primary = primary_control_path(&config).unwrap();
         let fallback = fallback_control_path(&config).unwrap();
-        assert!(primary.as_os_str().len() <= UNIX_PATH_MAX);
-        assert!(fallback.as_os_str().len() <= UNIX_PATH_MAX);
+        assert!(primary.as_os_str().len() < UNIX_PATH_MAX);
+        assert!(fallback.as_os_str().len() < UNIX_PATH_MAX);
     }
 
     #[test]
@@ -1019,7 +1030,7 @@ mod tests {
         let name = primary.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("greggd-"));
         assert!(name.ends_with(".control.sock"));
-        assert!(primary.as_os_str().len() <= UNIX_PATH_MAX);
+        assert!(primary.as_os_str().len() < UNIX_PATH_MAX);
     }
 
     #[test]
@@ -1029,7 +1040,7 @@ mod tests {
         let second = fallback_control_path(&cfg_path).unwrap();
         assert_eq!(first, second);
         assert!(first.starts_with(std::env::temp_dir()));
-        assert!(first.as_os_str().len() <= UNIX_PATH_MAX);
+        assert!(first.as_os_str().len() < UNIX_PATH_MAX);
         let name = first.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("greggd-"));
         assert!(name.ends_with(".control.sock"));
@@ -1061,6 +1072,49 @@ mod tests {
         assert_eq!(candidates[1], fallback.unwrap());
 
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn sun_path_limit_reserves_one_byte_for_the_trailing_nul() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(UNIX_PATH_MAX, 104);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(UNIX_PATH_MAX, 108);
+
+        let fits = PathBuf::from(format!("/{}", "a".repeat(UNIX_PATH_MAX - 2)));
+        assert_eq!(fits.as_os_str().len(), UNIX_PATH_MAX - 1);
+        assert!(
+            sun_path_fits(&fits),
+            "a path one byte short of the limit fits with its NUL"
+        );
+
+        let exact = PathBuf::from(format!("/{}", "a".repeat(UNIX_PATH_MAX - 1)));
+        assert_eq!(exact.as_os_str().len(), UNIX_PATH_MAX);
+        assert!(
+            !sun_path_fits(&exact),
+            "a path of exactly UNIX_PATH_MAX bytes leaves no room for the NUL"
+        );
+    }
+
+    #[test]
+    fn primary_path_rejects_config_parents_at_the_sun_path_boundary() {
+        // `greggd-<16 hex>.control.sock` is 36 bytes.
+        const NAME_LEN: usize = 36;
+        let parent_len = UNIX_PATH_MAX - 1 - 1 - NAME_LEN;
+        let parent = PathBuf::from(format!("/{}", "a".repeat(parent_len - 1)));
+        assert_eq!(parent.as_os_str().len(), parent_len);
+        let config = parent.join("greggd.toml");
+        let primary = primary_control_path(&config).expect("107-byte socket path must fit");
+        assert_eq!(primary.as_os_str().len(), UNIX_PATH_MAX - 1);
+
+        let over_parent = PathBuf::from(format!("/{}", "a".repeat(parent_len)));
+        assert_eq!(over_parent.as_os_str().len(), parent_len + 1);
+        let over_config = over_parent.join("greggd.toml");
+        assert_eq!(
+            primary_control_path(&over_config),
+            None,
+            "a socket path of exactly UNIX_PATH_MAX bytes must be rejected"
+        );
     }
 
     #[test]
@@ -1110,7 +1164,8 @@ mod tests {
 
     fn fresh_temp_dir(name: &str) -> PathBuf {
         // Use a short prefix so the resulting control socket path stays
-        // inside the OS-level `sun_path` limit (`UNIX_PATH_MAX = 108`).
+        // strictly shorter than the OS-level `sun_path` size (`UNIX_PATH_MAX`
+        // bytes including its trailing NUL).
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);

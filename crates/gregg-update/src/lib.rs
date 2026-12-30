@@ -13,7 +13,10 @@ pub mod version;
 
 pub use error::UpdateError;
 pub use exec::DownloadOutcome;
-pub use stage::{check_directory_writable_for, elevated_rerun_hint, StagedCandidate};
+pub use stage::{
+    check_directory_writable_for, elevated_rerun_command, elevated_rerun_hint, windows_shell_quote,
+    StagedCandidate,
+};
 pub use target::{
     asset_name, detect_target, detect_target_for, github_urls, is_supported_binary_target,
     GITHUB_REPO, SUPPORTED_TARGETS,
@@ -24,7 +27,7 @@ pub use uninstall::{
 };
 pub use version::{compare_versions, is_update_available, parse_stable_version};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Identity of one updatable program.
@@ -275,7 +278,7 @@ pub fn run_simple_update(spec: &UpdateSpec) -> Result<UpdateOutcome, UpdateError
     stage::check_write_permission(&exe_path, &original_exe)?;
 
     let (from_cargo, staged) = prepare_candidate(spec, &current, &latest, target.as_deref())?;
-    stage::replace_current_exe(staged.path(), &spec.program_name)?;
+    stage::replace_current_exe(staged.path(), &spec.program_name, None)?;
     if from_cargo {
         eprintln!(
             "Updated {} {current} -> {latest} via Cargo",
@@ -299,11 +302,14 @@ pub fn run_simple_update(spec: &UpdateSpec) -> Result<UpdateOutcome, UpdateError
 
 /// Permission-probe helper shared by daemon coordination: resolve the
 /// executable paths and verify writability before any download.
-pub fn preflight_exe_writable(_program: &str) -> Result<(PathBuf, PathBuf), UpdateError> {
+pub fn preflight_exe_writable(
+    _program: &str,
+    config: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), UpdateError> {
     let exe_path = stage::current_exe_path()?;
     // Same single-syscall reuse as `run_simple_update`; canonical path is a
     // valid rerun hint.
     let original_exe = exe_path.clone();
-    stage::check_write_permission(&exe_path, &original_exe)?;
+    stage::check_write_permission_for(&exe_path, &original_exe, config, "update")?;
     Ok((exe_path, original_exe))
 }

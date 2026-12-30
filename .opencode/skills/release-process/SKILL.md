@@ -146,7 +146,9 @@ Debian/Ubuntu). The trailing parent-shell `export` makes the rootless client
 immediately resolvable (a piped child installer cannot change its parent's
 environment); the profile edit persists only for future shells. Do not present
 a source-only release tag as an available installer asset. Cargo remains the
-fallback for source-only hosts (`armv7l`/unknown).
+fallback for source-only hosts (Linux ARMv7, Windows ARM64) and whenever a
+prebuilt asset is absent with HTTP 404; checksum/version mismatches never fall
+back.
 
 Rerunning an installer at the same scope replaces that scope's component
 in place (install vs update is reported; foreign destinations are never
@@ -162,7 +164,8 @@ preserving config by default.
 `version`, trap cleanup, install to `/usr/local/bin` (root) or
 `$HOME/.local/bin` (`%ProgramFiles%\Gregg` vs `%LOCALAPPDATA%\Gregg`), and
 only fall back to `cargo install --locked` (with `="X.Y.Z"` when pinned) for
-`armv7l`/unknown hosts. A checksum/version mismatch is a hard error with no
+source-only hosts (Linux ARMv7, Windows ARM64) or an HTTP-404 missing release
+asset. A checksum/version mismatch is a hard error with no
 Cargo fallback; staged `greggd` acquisition converges with the prebuilt
 replacement and startup/config finalization path, including SCM-safe
 stop/replace/register/restart on Windows; installers never silently invoke
@@ -179,7 +182,9 @@ prebuilt and staged-Cargo paths share this finalization, and activation failure
 after replacement is reported nonzero with an exact retry command. Update and
 uninstall permission diagnostics use shared platform-aware guidance: Unix keeps
 `sudo`, while Windows names an Administrator terminal/PowerShell and never
-prints `sudo`.
+prints `sudo`. Shared hints quote the executable and any selected `--config` and
+preserve `--purge`; `greggd update` revalidates Windows SCM ownership before
+mutation and after any stop, leaving a stopped service stopped.
 
 ## Publication order
 

@@ -111,10 +111,10 @@ async fn run_tui(store: &gregg::config::ConfigStore) -> Result<(), Box<dyn std::
     let attachment = gregg::clientd::ensure_running(store).await?;
 
     let cancel = CancellationToken::new();
-    let ctrl_c_cancel = cancel.clone();
+    let signal_cancel = cancel.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        ctrl_c_cancel.cancel();
+        shutdown_signal().await;
+        signal_cancel.cancel();
     });
 
     let mut app_state = state::AppState::blank();
@@ -144,6 +144,31 @@ async fn run_tui(store: &gregg::config::ConfigStore) -> Result<(), Box<dyn std::
     terminal.restore();
     cancel.cancel();
     result
+}
+
+/// Wait for the signals that mean "stop cleanly" in the TUI.
+///
+/// `Ctrl-C` and, on Unix, `SIGTERM` both take the same shutdown path so the
+/// event loop can reach `terminal.restore()` instead of leaving the terminal
+/// in raw mode when a supervisor ends the process. Windows keeps `Ctrl-C`
+/// only.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Frontend-local reason to leave the TUI, so a daemon-side problem is
@@ -541,6 +566,49 @@ mod tests {
     use gregg::eggpool::EggpoolPeriod;
     use gregg::state::{AppState, EggpoolWorkerState, Reachability};
     use std::cell::RefCell;
+
+    #[test]
+    fn tui_shutdown_handles_sigterm_without_changing_terminal_init_order() {
+        let source = include_str!("main.rs");
+        let terminate = concat!("SignalKind::", "terminate()");
+        assert!(
+            source.contains(terminate),
+            "Unix must register SIGTERM so the terminal is restored instead of left in raw mode"
+        );
+        let helper = concat!("async fn shutdown_", "signal()");
+        assert!(
+            source.contains(helper),
+            "the TUI must wait on one shared signal helper"
+        );
+        let awaited = concat!("shutdown_signal(", ").await");
+        assert!(
+            source.contains(awaited),
+            "run_tui must await the shared signal helper before cancelling"
+        );
+        let ctrl_c = concat!("tokio::signal::", "ctrl_c()");
+        assert!(
+            source.matches(ctrl_c).count() >= 2,
+            "both the Unix signal select and the non-Unix fallback must handle Ctrl-C"
+        );
+        let new_input = source
+            .find("input::EventStream::new()?")
+            .expect("input stream is created");
+        let init_terminal = source
+            .find("terminal::Terminal::init()?")
+            .expect("terminal is initialized");
+        let event_loop = source.find("run_event_loop(").expect("event loop runs");
+        let restore = source
+            .find("terminal.restore();")
+            .expect("terminal is restored on shutdown");
+        assert!(
+            new_input < init_terminal,
+            "input init must stay before raw-mode terminal init"
+        );
+        assert!(
+            init_terminal < event_loop && event_loop < restore,
+            "restore must follow the event loop"
+        );
+    }
 
     /// A sink that records what it was asked to send, and can refuse.
     struct RefusingSink {

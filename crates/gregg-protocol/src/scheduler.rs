@@ -468,16 +468,42 @@ pub fn truncate_to_escaped_budget(text: &str, budget: usize) -> (&str, bool) {
     (text, false)
 }
 
+/// Truncate `text` so its JSON-escaped length fits `budget` escaped bytes,
+/// keeping the newest (suffix) characters.
+///
+/// Returns the retained suffix and whether anything was dropped. Truncation
+/// happens on a character boundary, so the result is always valid UTF-8 and
+/// never splits a multi-byte sequence. The final character is always retained
+/// even when it alone exceeds the budget, matching the prefix API's
+/// one-character allowance so a non-empty stream never becomes empty.
+fn truncate_tail_to_escaped_budget(text: &str, budget: usize) -> (&str, bool) {
+    let mut used = 0usize;
+    let mut start = text.len();
+    for (offset, character) in text.char_indices().rev() {
+        let cost = json_escaped_len(character);
+        if used + cost > budget {
+            if start == text.len() {
+                return (&text[offset..], true);
+            }
+            return (&text[start..], true);
+        }
+        used += cost;
+        start = offset;
+    }
+    (&text[start..], false)
+}
+
 /// Convert arbitrary captured bytes to bounded, JSON-safe published text.
 ///
 /// The raw byte bound is applied first (by the caller's tail buffer), then
 /// invalid UTF-8 is replaced lossily, and finally the escaped-length budget is
-/// enforced. `truncated` is `true` if either stage dropped bytes.
+/// enforced while retaining the newest suffix. `truncated` is `true` if either
+/// stage dropped bytes.
 #[must_use]
 pub fn output_text_from_bytes(raw_tail: &[u8], already_raw_truncated: bool) -> (String, bool) {
     let lossy = String::from_utf8_lossy(raw_tail);
     let (text, text_truncated) =
-        truncate_to_escaped_budget(&lossy, MAX_SCHEDULER_OUTPUT_TEXT_BYTES);
+        truncate_tail_to_escaped_budget(&lossy, MAX_SCHEDULER_OUTPUT_TEXT_BYTES);
     (text.to_owned(), already_raw_truncated || text_truncated)
 }
 
@@ -560,5 +586,50 @@ mod tests {
         assert_ne!(text, "");
         let escaped = serde_json::to_string(&text).unwrap();
         assert!(escaped.len() - 2 <= MAX_SCHEDULER_OUTPUT_TEXT_BYTES);
+    }
+
+    #[test]
+    fn tail_truncation_keeps_the_newest_marker_within_the_escaped_budget() {
+        let mut raw = vec![b'x'; MAX_SCHEDULER_OUTPUT_BYTES - 5];
+        raw.extend_from_slice(b"TAIL!");
+        let (text, truncated) = output_text_from_bytes(&raw, false);
+        assert!(truncated);
+        assert!(
+            text.ends_with("TAIL!"),
+            "the newest output must survive: {text:?}"
+        );
+        let escaped = serde_json::to_string(&text).unwrap();
+        assert!(escaped.len() - 2 <= MAX_SCHEDULER_OUTPUT_TEXT_BYTES);
+    }
+
+    #[test]
+    fn tail_truncation_keeps_escaped_controls_within_budget() {
+        let mut raw = vec![0x1b_u8; MAX_SCHEDULER_OUTPUT_BYTES - 4];
+        raw.extend_from_slice(b"MARK");
+        let (text, truncated) = output_text_from_bytes(&raw, false);
+        assert!(truncated);
+        assert!(text.ends_with("MARK"));
+        let escaped = serde_json::to_string(&text).unwrap();
+        assert!(
+            escaped.len() - 2 <= MAX_SCHEDULER_OUTPUT_TEXT_BYTES,
+            "escaped length {} exceeds budget",
+            escaped.len() - 2
+        );
+    }
+
+    #[test]
+    fn tail_truncation_never_splits_a_multibyte_character() {
+        let (text, truncated) = truncate_tail_to_escaped_budget("aé", 2);
+        assert!(truncated);
+        assert_eq!(text, "é");
+        let (whole, truncated) = truncate_tail_to_escaped_budget("aé", 3);
+        assert!(!truncated);
+        assert_eq!(whole, "aé");
+        let (last, truncated) = truncate_tail_to_escaped_budget("abc", 0);
+        assert!(truncated);
+        assert_eq!(last, "c");
+        let (controls, truncated) = truncate_tail_to_escaped_budget("\u{1}\u{2}\u{3}", 12);
+        assert!(truncated);
+        assert_eq!(controls, "\u{2}\u{3}");
     }
 }
