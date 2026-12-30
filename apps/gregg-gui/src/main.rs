@@ -627,9 +627,20 @@ fn main() {
         });
     }
 
-    // The first drain happens after the event loop is running, so a message
-    // published before it started is not lost.
-    //
+    // A pre-loop notification may have failed. Since the mailbox coalesces
+    // until drained, explicitly consume it once after all UI slots exist.
+    {
+        let bridge = Arc::clone(&bridge);
+        let state = Arc::clone(&state);
+        let panel_slot = Arc::clone(&notify_panel);
+        let tray_slot = Arc::clone(&tray_slot);
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            let panel = panel_slot.lock().ok().and_then(|slot| slot.clone());
+            let tray = tray_slot.lock().expect("tray slot").clone();
+            apply_pending(&bridge, &state, panel.as_ref(), &tray);
+        });
+    }
+
     // `run_event_loop_until_quit` rather than `run_event_loop`: closing the
     // panel must **hide** it and leave the tray and the observation running,
     // and the daemon must keep polling. Slint's own close handling hides the
