@@ -373,7 +373,10 @@ async fn pump(
         if desired_rx.has_changed().is_err() {
             return;
         }
-        let connected = pump_attachment(&store, &daemon, &publisher, &mut desired_rx).await;
+        let Some(connected) = pump_attachment(&store, &daemon, &publisher, &mut desired_rx).await
+        else {
+            return;
+        };
         if desired_rx.has_changed().is_err() {
             return;
         }
@@ -385,12 +388,21 @@ async fn pump(
     }
 }
 
+fn attach_failure_is_retryable(error: &gregg::clientd::EnsureError) -> bool {
+    !matches!(
+        error,
+        gregg::clientd::EnsureError::IncompatibleOwned { .. }
+            | gregg::clientd::EnsureError::ForeignPeer(_)
+    )
+}
+
+/// None is terminal; Some indicates a transient session end, recording whether a valid document was received.
 async fn pump_attachment(
     store: &ConfigStore,
     daemon: &DaemonExecutable,
     publisher: &Publisher,
     desired_rx: &mut tokio::sync::watch::Receiver<DesiredState>,
-) -> bool {
+) -> Option<bool> {
     // The GUI is not a Gregg client, so it names the executable it launches.
     // `DaemonExecutable::Path` refuses a path that resolves to this GUI, and
     // the resolution failure is reported as a diagnostic rather than as a
@@ -407,7 +419,7 @@ async fn pump_attachment(
                         BridgeMessage::Failed { reason }
                     };
                 publisher.publish(message);
-                return false;
+                return attach_failure_is_retryable(&error).then_some(false);
             }
         };
 
@@ -433,7 +445,6 @@ async fn pump_attachment(
     let mut received_snapshot = false;
     desired.eggpool_dirty = true;
     desired.cron_dirty = true;
-    publish_pending(&mut sender, &mut desired, &mut generation);
 
     loop {
         tokio::select! {
@@ -442,7 +453,7 @@ async fn pump_attachment(
                     publisher.publish(BridgeMessage::Failed {
                         reason: "the client daemon closed the connection".to_owned(),
                     });
-                    return received_snapshot;
+                    return Some(received_snapshot);
                 };
                 match frame {
                     FrontendFrame::Snapshot(snapshot) => {
@@ -463,28 +474,28 @@ async fn pump_attachment(
                                 payload.daemon, payload.frontend
                             ),
                         });
-                        return received_snapshot;
+                        return None;
                     }
                     FrontendFrame::ProtocolError { message } => {
                         publisher.publish(BridgeMessage::Failed { reason: message });
-                        return received_snapshot;
+                        return None;
                     }
                     FrontendFrame::ShuttingDown => {
                         publisher.publish(BridgeMessage::ShuttingDown);
-                        return received_snapshot;
+                        return Some(received_snapshot);
                     }
                 }
                 // A frame arrived, so the request channel is draining again.
                 // Anything that was rejected earlier can go out now.
-                publish_pending(&mut sender, &mut desired, &mut generation);
+                if received_snapshot { publish_pending(&mut sender, &mut desired, &mut generation); }
             }
             changed = desired_rx.changed() => {
                 if changed.is_err() {
                     // The UI thread is gone; nothing left to drive.
-                    return received_snapshot;
+                    return None;
                 }
                 desired = desired_rx.borrow_and_update().clone();
-                publish_pending(&mut sender, &mut desired, &mut generation);
+                if received_snapshot { publish_pending(&mut sender, &mut desired, &mut generation); }
             }
         }
     }
@@ -609,6 +620,26 @@ pub fn frontend_executable() -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ownership_or_version_refusal_is_terminal_but_missing_helper_can_recover() {
+        use gregg::clientd::EnsureError;
+        assert!(!attach_failure_is_retryable(&EnsureError::ForeignPeer(
+            "foreign".into()
+        )));
+        assert!(!attach_failure_is_retryable(
+            &EnsureError::IncompatibleOwned {
+                daemon: 2,
+                frontend: 1
+            }
+        ));
+        assert!(attach_failure_is_retryable(&EnsureError::Executable(
+            "not installed".into()
+        )));
+        assert!(attach_failure_is_retryable(&EnsureError::NotReady {
+            seconds: 1
+        }));
+    }
+
     #[test]
     fn production_mailbox_coalesces_snapshots_and_discards_on_disconnect() {
         let mut pending = PendingMessages::default();
