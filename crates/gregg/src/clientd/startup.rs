@@ -141,6 +141,27 @@ pub fn method_for(os: &str, user_systemd: bool) -> StartupMethod {
     }
 }
 
+/// Every startup method that can hold a registration for this config on a
+/// host, in inspection order.
+///
+/// `method_for` chooses what a fresh install writes, but a config may have
+/// been registered earlier in a session where that choice was different (user
+/// systemd available then, absent now, or the reverse). Status and removal
+/// therefore inspect every OS-appropriate method instead of only the current
+/// preference, so a stale registration is still found and owned entries are
+/// still removed.
+#[must_use]
+pub fn candidate_methods(os: &str) -> &'static [StartupMethod] {
+    match os {
+        "windows" => &[StartupMethod::WindowsStartupFolder],
+        "macos" | "darwin" => &[StartupMethod::LaunchdUser],
+        "linux" | "freebsd" | "openbsd" | "netbsd" => {
+            &[StartupMethod::SystemdUser, StartupMethod::Cron]
+        }
+        _ => &[StartupMethod::Cron],
+    }
+}
+
 // ── Linux: systemd user unit ─────────────────────────────────────────────
 
 /// The user-scoped unit path for an explicit config home. Never under `/etc`.
@@ -457,13 +478,51 @@ pub fn parse_launchagent_program_arguments(text: &str) -> Option<Vec<PathBuf>> {
     }
 }
 
+/// Decode the five XML predefined entities and decimal/hex numeric character
+/// references; unknown entities are preserved literally.
 fn xml_unescape(value: &str) -> String {
-    value
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&gt;", ">")
-        .replace("&lt;", "<")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let after = &rest[index + 1..];
+        if let Some((decoded, consumed)) = decode_xml_entity(after) {
+            out.push(decoded);
+            rest = &after[consumed..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_xml_entity(after: &str) -> Option<(char, usize)> {
+    let semicolon = after.find(';')?;
+    let name = &after[..semicolon];
+    let decoded = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ => {
+            if let Some(digits) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                char::from_u32(u32::from_str_radix(digits, 16).ok()?)?
+            } else {
+                let digits = name.strip_prefix('#')?;
+                if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                char::from_u32(digits.parse::<u32>().ok()?)?
+            }
+        }
+    };
+    Some((decoded, semicolon + 1))
 }
 
 /// Decide whether a plist is Gregg's.
@@ -774,6 +833,37 @@ pub enum UninstallAction {
     /// Something unreadable; it is being left alone because ownership could
     /// not be proven.
     PreservedUnknown,
+}
+
+/// One candidate method and what inspecting its artifact found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodInspection {
+    /// The method inspected.
+    pub method: StartupMethod,
+    /// What is at that method's artifact.
+    pub step: UninstallStep,
+}
+
+/// One candidate method's removal attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodRemoval {
+    /// The method attempted.
+    pub method: StartupMethod,
+    /// The step observed, or the completed step after a successful removal.
+    /// On a failed attempt this is the inspected step that named the artifact.
+    pub step: UninstallStep,
+    /// The manager or filesystem failure message, if this method failed.
+    pub error: Option<String>,
+}
+
+/// The outcome of attempting every candidate startup method.
+#[derive(Debug)]
+pub struct UninstallAll {
+    /// One entry per candidate method, in candidate order.
+    pub removals: Vec<MethodRemoval>,
+    /// The first failure encountered, retained after every candidate was
+    /// attempted so one failing manager cannot hide another owned entry.
+    pub first_error: Option<StartupError>,
 }
 
 /// Install the user-scoped startup registration for one config.
@@ -1206,9 +1296,46 @@ pub fn inspect(target: &StartupTarget) -> UninstallStep {
     inspect_with(target, method)
 }
 
+/// Inspect every OS-appropriate candidate startup method for one config.
+#[must_use]
+pub fn inspect_all(target: &StartupTarget) -> Vec<MethodInspection> {
+    inspect_all_with(target, candidate_methods(std::env::consts::OS))
+}
+
+/// Inspect a specific list of methods, so candidate selection is testable.
+#[must_use]
+pub fn inspect_all_with(
+    target: &StartupTarget,
+    methods: &[StartupMethod],
+) -> Vec<MethodInspection> {
+    inspect_all_with_reader(target, methods, &run_crontab)
+}
+
+fn inspect_all_with_reader(
+    target: &StartupTarget,
+    methods: &[StartupMethod],
+    read_crontab: &dyn Fn() -> Result<String, StartupError>,
+) -> Vec<MethodInspection> {
+    methods
+        .iter()
+        .map(|&method| MethodInspection {
+            method,
+            step: inspect_with_crontab(target, method, read_crontab),
+        })
+        .collect()
+}
+
 /// Inspect using a specific method, so the choice is testable.
 #[must_use]
 pub fn inspect_with(target: &StartupTarget, method: StartupMethod) -> UninstallStep {
+    inspect_with_crontab(target, method, &run_crontab)
+}
+
+fn inspect_with_crontab(
+    target: &StartupTarget,
+    method: StartupMethod,
+    read_crontab: &dyn Fn() -> Result<String, StartupError>,
+) -> UninstallStep {
     let (artifact, ownership) = match method {
         StartupMethod::SystemdUser => {
             let path = systemd_user_unit_path(target);
@@ -1241,7 +1368,7 @@ pub fn inspect_with(target: &StartupTarget, method: StartupMethod) -> UninstallS
             // here would tell the operator their jobs are already gone when in
             // fact Gregg simply could not read the file, so it reports the
             // "could not prove this is ours" verdict instead.
-            let ownership = match run_crontab() {
+            let ownership = match read_crontab() {
                 Ok(existing) => cron_block_ownership(&existing, &target.executable, &target.config),
                 Err(_) => ArtifactOwnership::Unknown,
             };
@@ -1301,12 +1428,77 @@ pub fn uninstall(target: &StartupTarget) -> Result<UninstallStep, StartupError> 
     uninstall_with(target, method)
 }
 
+/// Attempt removal for every OS-appropriate candidate startup method.
+///
+/// Every candidate is attempted even if one manager fails, so an unavailable
+/// manager for one method cannot leave another owned artifact behind.
+#[must_use]
+pub fn uninstall_all(target: &StartupTarget) -> UninstallAll {
+    uninstall_all_with(target, candidate_methods(std::env::consts::OS))
+}
+
+/// Attempt every method in `methods`, mutating only provably owned
+/// artifacts, and retain the first failure after all were processed.
+#[must_use]
+pub fn uninstall_all_with(target: &StartupTarget, methods: &[StartupMethod]) -> UninstallAll {
+    accumulate_uninstall_attempts(methods, |method| {
+        let inspected = inspect_with(target, method);
+        if inspected.action != UninstallAction::RemoveOwned {
+            return (inspected, Ok(()));
+        }
+        match remove_owned_step(target, method, inspected.clone()) {
+            Ok(step) => (step, Ok(())),
+            Err(error) => (inspected, Err(error)),
+        }
+    })
+}
+
+fn accumulate_uninstall_attempts(
+    methods: &[StartupMethod],
+    mut attempt: impl FnMut(StartupMethod) -> (UninstallStep, Result<(), StartupError>),
+) -> UninstallAll {
+    let mut removals = Vec::with_capacity(methods.len());
+    let mut first_error = None;
+    for &method in methods {
+        let (step, outcome) = attempt(method);
+        match outcome {
+            Ok(()) => removals.push(MethodRemoval {
+                method,
+                step,
+                error: None,
+            }),
+            Err(error) => {
+                removals.push(MethodRemoval {
+                    method,
+                    step,
+                    error: Some(error.to_string()),
+                });
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    UninstallAll {
+        removals,
+        first_error,
+    }
+}
+
 /// Remove using a specific method, so the choice is testable.
 pub fn uninstall_with(
     target: &StartupTarget,
     method: StartupMethod,
 ) -> Result<UninstallStep, StartupError> {
     let step = inspect_with(target, method);
+    remove_owned_step(target, method, step)
+}
+
+fn remove_owned_step(
+    target: &StartupTarget,
+    method: StartupMethod,
+    step: UninstallStep,
+) -> Result<UninstallStep, StartupError> {
     if step.action != UninstallAction::RemoveOwned {
         return Ok(step);
     }
@@ -1622,6 +1814,32 @@ mod tests {
             launchagent_ownership(&plist, &odd.executable, &odd.config),
             ArtifactOwnership::Owned
         );
+    }
+
+    #[test]
+    fn a_rendered_launchagent_round_trips_numeric_xml_entities_to_ownership() {
+        let mut odd = target("0123456789abcdef");
+        odd.config = PathBuf::from("/Users/ann/A&B <gregg> \"quoted\" 'single'/greggd.toml");
+        let plist = render_launchagent(&odd);
+        assert_eq!(
+            launchagent_ownership(&plist, &odd.executable, &odd.config),
+            ArtifactOwnership::Owned
+        );
+        let numeric = plist
+            .replace("&amp;", "&#38;")
+            .replace("&lt;", "&#x3C;")
+            .replace("&gt;", "&#X3E;");
+        let arguments = parse_launchagent_program_arguments(&numeric).expect("round trips");
+        assert_eq!(arguments[2], odd.config);
+        assert_eq!(
+            launchagent_ownership(&numeric, &odd.executable, &odd.config),
+            ArtifactOwnership::Owned,
+            "numeric character references decode to the same path"
+        );
+        let with_unknown = "<key>ProgramArguments</key><array><string>/usr/local/bin/gregg</string><string>--config</string><string>/tmp/a&#38;b&#x26;c&bogus;d</string><string>daemon</string><string>run</string></array>";
+        let arguments =
+            parse_launchagent_program_arguments(with_unknown).expect("unknown entity preserved");
+        assert_eq!(arguments[2], PathBuf::from("/tmp/a&b&c&bogus;d"));
     }
 
     #[test]
@@ -2053,5 +2271,185 @@ mod tests {
         assert!(message.contains("boom"));
         assert!(message.contains("[Unit]"));
         assert!(message.contains("gregg daemon status"));
+    }
+
+    // ── Multi-method inspection and removal ───────────────────────────
+
+    #[test]
+    fn candidate_methods_cover_both_sessions_on_linux_and_bsd() {
+        assert_eq!(
+            candidate_methods("linux"),
+            &[StartupMethod::SystemdUser, StartupMethod::Cron],
+            "a systemd-available session must still look for a stale cron block"
+        );
+        for os in ["freebsd", "openbsd", "netbsd"] {
+            assert_eq!(
+                candidate_methods(os),
+                &[StartupMethod::SystemdUser, StartupMethod::Cron],
+                "{os} must inspect both user systemd and cron"
+            );
+        }
+        assert_eq!(candidate_methods("macos"), &[StartupMethod::LaunchdUser]);
+        assert_eq!(
+            candidate_methods("windows"),
+            &[StartupMethod::WindowsStartupFolder]
+        );
+        assert_eq!(candidate_methods("plan9"), &[StartupMethod::Cron]);
+    }
+
+    #[test]
+    fn an_owned_cron_block_is_found_when_the_session_prefers_systemd() {
+        let target = target("0123456789abcdef");
+        assert_eq!(
+            method_for("linux", true),
+            StartupMethod::SystemdUser,
+            "a fresh install would pick user systemd"
+        );
+        let crontab = render_cron_watchdog(&target);
+        let inspected =
+            inspect_all_with_reader(&target, candidate_methods("linux"), &|| Ok(crontab.clone()));
+        assert_eq!(inspected.len(), 2);
+        assert_eq!(inspected[0].method, StartupMethod::SystemdUser);
+        assert_eq!(inspected[1].method, StartupMethod::Cron);
+        assert_eq!(
+            inspected[1].step.action,
+            UninstallAction::RemoveOwned,
+            "the stale cron registration is still found"
+        );
+        assert_eq!(inspected[1].step.artifact, PathBuf::from("(user crontab)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_owned_systemd_unit_is_found_when_the_session_prefers_cron() {
+        let identity = format!("t4drift{}", std::process::id());
+        let target = StartupTarget::new(
+            Path::new("/tmp/t4drift/gregg"),
+            Path::new("/tmp/t4drift/gregg.toml"),
+            &identity,
+        );
+        assert_eq!(
+            method_for("linux", false),
+            StartupMethod::Cron,
+            "a fresh install would pick cron"
+        );
+        let unit = systemd_user_unit_path(&target);
+        if let Some(parent) = unit.parent() {
+            std::fs::create_dir_all(parent).expect("unit parent");
+        }
+        std::fs::write(&unit, render_systemd_user_unit(&target)).expect("writes unit");
+        let inspected =
+            inspect_all_with_reader(&target, candidate_methods("linux"), &|| Ok(String::new()));
+        let _ = std::fs::remove_file(&unit);
+        assert_eq!(inspected.len(), 2);
+        assert_eq!(
+            inspected[0].step.action,
+            UninstallAction::RemoveOwned,
+            "the stale systemd registration is still found"
+        );
+        assert_eq!(inspected[0].step.artifact, unit);
+        assert_eq!(
+            inspected[1].step.action,
+            UninstallAction::AlreadyAbsent,
+            "the empty crontab reports absence without touching the manager"
+        );
+    }
+
+    #[test]
+    fn removing_all_candidates_continues_after_failures_and_returns_the_first_error() {
+        let mut attempted = Vec::new();
+        let outcome = accumulate_uninstall_attempts(
+            &[
+                StartupMethod::SystemdUser,
+                StartupMethod::Cron,
+                StartupMethod::LaunchdUser,
+            ],
+            |method| {
+                attempted.push(method);
+                let step = UninstallStep {
+                    artifact: PathBuf::from(format!("artifact-{method}")),
+                    action: match method {
+                        StartupMethod::SystemdUser | StartupMethod::Cron => {
+                            UninstallAction::RemoveOwned
+                        }
+                        StartupMethod::LaunchdUser => UninstallAction::PreservedForeign,
+                        StartupMethod::WindowsStartupFolder => UninstallAction::AlreadyAbsent,
+                    },
+                };
+                match method {
+                    StartupMethod::SystemdUser => (
+                        step,
+                        Err(StartupError::Manager {
+                            command: "systemctl --user".to_owned(),
+                            message: "first manager down".to_owned(),
+                        }),
+                    ),
+                    StartupMethod::Cron => (
+                        step,
+                        Err(StartupError::Manager {
+                            command: "crontab -".to_owned(),
+                            message: "second manager down".to_owned(),
+                        }),
+                    ),
+                    _ => (step, Ok(())),
+                }
+            },
+        );
+        assert_eq!(
+            attempted,
+            [
+                StartupMethod::SystemdUser,
+                StartupMethod::Cron,
+                StartupMethod::LaunchdUser
+            ],
+            "a failure must not stop later candidates from being attempted"
+        );
+        assert_eq!(outcome.removals.len(), 3);
+        assert!(outcome.removals[0]
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("first manager down")));
+        assert!(outcome.removals[1]
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("second manager down")));
+        assert_eq!(outcome.removals[2].error, None);
+        assert_eq!(
+            outcome.removals[2].step.action,
+            UninstallAction::PreservedForeign,
+            "foreign artifacts stay reported as preserved"
+        );
+        let first = outcome
+            .first_error
+            .expect("the first failure is retained after all attempts");
+        assert!(
+            first.to_string().contains("first manager down"),
+            "the returned error must be the first failure: {first}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_all_with_reports_each_candidate_without_touching_absent_artifacts() {
+        let identity = format!("t4absent{}", std::process::id());
+        let target = StartupTarget::new(
+            Path::new("/tmp/t4absent/gregg"),
+            Path::new("/tmp/t4absent/gregg.toml"),
+            &identity,
+        );
+        let outcome = uninstall_all_with(
+            &target,
+            &[StartupMethod::LaunchdUser, StartupMethod::SystemdUser],
+        );
+        assert_eq!(outcome.removals.len(), 2);
+        assert!(outcome.first_error.is_none());
+        for removal in outcome.removals {
+            assert_eq!(
+                removal.step.action,
+                UninstallAction::AlreadyAbsent,
+                "{} had no artifact to remove",
+                removal.method
+            );
+        }
     }
 }

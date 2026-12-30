@@ -35,7 +35,7 @@ restarted.
 
 Scheduled jobs are optional. They use five-field local cron schedules and run
 commands as direct argv arrays, without an implicit shell. Job names are limited
-to 128 characters and 128 UTF-8 bytes. For example:
+to 96 characters and 128 UTF-8 bytes. For example:
 
 ```toml
 allow_privileged_jobs = false
@@ -57,11 +57,13 @@ retry_interval_ms = 300000
 max_wait_ms = 86400000
 ```
 
-Schedules accept numeric fields with lists, ranges, wildcards, and steps. Weekday
-values are `0` through `6`, with Sunday as `0`. The aliases `@hourly`, `@daily`,
-`@weekly`, and `@monthly` are supported. When both day-of-month and day-of-week
-are restricted, either may match. Impossible calendar schedules are rejected
-before the daemon starts.
+Schedules accept numeric fields with lists, ranges, wildcards, and steps, and
+are limited to 128 UTF-8 bytes (and 128 JSON-escaped bytes). Weekday values are
+`0` through `6`, with Sunday as `0`. The aliases `@hourly`, `@daily`, `@weekly`,
+and `@monthly` are supported. When both day-of-month and day-of-week are
+explicit non-wildcard fields, either may match; a wildcard day field (including
+`*/n`) restricts the date by intersection. Impossible calendar schedules are
+rejected before the daemon starts.
 
 Schedules use the daemon host's local civil time. A time skipped by a
 spring-forward clock change is skipped; both instances of a repeated fall-back
@@ -82,7 +84,10 @@ load is high or unavailable, retry every five minutes by default, and wait up
 to 24 hours by default. Retry intervals range from 10 seconds to one hour;
 maximum wait is at most seven days, and the retry interval cannot exceed it.
 Load thresholds are inclusive. Repeated occurrences coalesce while a job is
-pending. A nonzero command exit
+pending, and every scheduler tick refreshes each pending gate so a deferred job
+reports the actual relation (`>` or `<=`) and a future retry countdown rather
+than a stale elapsed retry; a job waiting only for the child slot is reported as
+slot-waiting, not load-delayed. A nonzero command exit
 is recorded but not retried until the next scheduled occurrence. Load windows
 are `1m`, `5m`, or `15m`, with `15m` as the default. See the configuration
 example above for optional load settings.
@@ -104,7 +109,8 @@ History is memory-only and is cleared when the daemon restarts. The
 `scheduler_history_limit` setting retains up to 10 terminal records per job. It
 defaults to `5`; set it to `0` to disable record retention while keeping live
 job state. Retained records include bounded stdout and stderr tails. Output is
-captured only when history retention is enabled. The direct command's exit is
+captured only when history retention is enabled. With retention set to `0`,
+terminal sequence numbers still advance but `history_revision` stays unchanged. The direct command's exit is
 the end of a run; output from background descendants may not be captured.
 
 > **Scheduler output is not private.** The daemon listener has no authentication
@@ -137,15 +143,19 @@ Register automatic startup with:
 ```text
 greggd startup install
 greggd startup instructions
-greggd startup status
 ```
+
+Use `gregg daemon startup status` to inspect the client daemon's per-user
+startup entries.
 
 On Linux, the default is systemd when it is running and cron otherwise. macOS
 uses launchd. Systemd and launchd registration require elevated privileges and
 the binary at `/usr/local/bin/greggd`; they do not fall back to cron on a
 permission error. Cron registration can run without root and preserves
-unrelated crontab entries; a managed cron entry is matched by exact marker and
-command, and paths containing spaces or single quotes round-trip safely. Use
+unrelated crontab entries; managed cron entries are matched across all managed
+blocks by exact marker and command with path equivalence, and paths containing
+spaces, single quotes, percent signs, dollar signs, or XML metacharacters
+round-trip safely through systemd, launchd, and cron ownership parsing. Use
 `greggd startup instructions` to see the
 commands for your host. On Windows, the PowerShell installer registers the SCM
 service when run as Administrator. `greggd startup install` on Windows reports

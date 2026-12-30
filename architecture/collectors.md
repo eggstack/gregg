@@ -81,10 +81,10 @@ filesystem call cannot extend critical daemon shutdown.
 
 `gregg-host/src/drives.rs` provides shared normalization (46 `test_fixtures/`
 files under `crates/greggd/src/collector/test_fixtures/` for the facade freeze
-suite; 39 tests in `greggd` facade `linux/tests.rs`, 12 in `gregg-host`
+suite; 39 tests in `greggd` facade `linux/tests.rs`, 16 in `gregg-host`
 `linux/tests.rs`, plus source/drive helpers):
 - Validate candidates (non-empty identity/name, name ≤512 bytes, positive total, `free ≤ total`, `available ≤ total`)
-- Deduplicate by identity (`sort_by(identity,name)` → `dedup_by(identity)`, keeping the smallest name), then deduplicate trimmed names at the shared boundary; Linux mount selection keeps the topmost mount when stacked mounts share a mount point
+- Deduplicate by identity (`sort_by(identity,name)` → `dedup_by(identity)`, keeping the smallest name), then deduplicate exact names at the shared boundary — names are never trimmed, matching the validator's exact duplicate/association keys and the renderer's exact disk-I/O association; Linux mount selection keeps the topmost mount when stacked mounts share a mount point
 
 Capacity candidates retain total filesystem free space and caller-available
 space separately. Linux and macOS use `f_bfree`/`f_bavail`; Windows retains

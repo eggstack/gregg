@@ -242,8 +242,17 @@ mod tests {
     #[test]
     fn a_maximum_shaped_summary_fits_the_published_summary_cap() {
         use gregg_protocol::{SchedulerJobStateV2, SchedulerJobV2, SchedulerSummaryV2};
-        let name = "n".repeat(MAX_SCHEDULER_JOB_NAME_BYTES);
-        let schedule = "s".repeat(MAX_SCHEDULER_SCHEDULE_BYTES);
+        // Both fields at their escaped maxima: 96 quote characters escape to
+        // 192 bytes, and 59 trailing tabs escape to a 128-byte schedule.
+        let name = "\"".repeat(96);
+        let schedule = format!("0 0 * * * {}", "\t".repeat(59));
+        assert_eq!(
+            schedule
+                .chars()
+                .map(gregg_protocol::json_escaped_len)
+                .sum::<usize>(),
+            MAX_SCHEDULER_SCHEDULE_BYTES
+        );
         let body = serde_json::to_vec(&SchedulerSummaryV2 {
             schema_version: SCHEDULER_SCHEMA_VERSION,
             generated_at_unix_ms: u64::MAX,

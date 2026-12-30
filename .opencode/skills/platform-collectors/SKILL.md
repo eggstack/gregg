@@ -74,7 +74,7 @@ after a valid sample.
   swap sample whenever the swap capability is asserted, so there is no
   representation for "could not read swap". A real `SwapTotal: 0` is valid.
 - Load: `/proc/loadavg`
-- Identity: `gethostname()`, `/proc/sys/kernel/osrelease`, `/etc/os-release`
+- Identity: `/proc/sys/kernel/hostname` (fails closed when empty), `/proc/sys/kernel/osrelease`, `/etc/os-release`
 - Drives: `/proc/self/mountinfo` + `statvfs` on the optional refresh worker
   (the only unsafe in this module); retain both total-free (`f_bfree`) and
   caller-available (`f_bavail`) bytes; skip `autofs`, generic `fuse`, and
@@ -200,6 +200,7 @@ ports.
 
 - No external command execution for metrics collection
 - Use kernel interfaces (`/proc`), Mach APIs, or Windows native APIs
+- Drive names are exact strings everywhere (never trimmed): host deduplication, protocol duplicate/association checks, and renderer disk-I/O association all compare exact names
 - Current CPU frequency is optional OS-reported frequency, never a base/max
   claim; macOS remains absent when no supported unprivileged source exists
 - Disk capacity is distinct from disk I/O; `R/s`/`W/s` and `Rx/s`/`Tx/s` are

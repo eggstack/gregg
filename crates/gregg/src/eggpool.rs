@@ -370,6 +370,7 @@ type EnvLookup = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
 #[derive(Clone)]
 pub struct EggpoolClient {
     client: eggfetch_core::Client,
+    timeout: Duration,
     env_lookup: EnvLookup,
 }
 
@@ -399,7 +400,17 @@ impl EggpoolClient {
             .max_idle_connections_per_host(2)
             .max_decoded_body_size(MAX_RESPONSE_BYTES)
             .build();
-        Self { client, env_lookup }
+        Self {
+            client,
+            timeout,
+            env_lookup,
+        }
+    }
+
+    /// The whole-request deadline this client was built with.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// Resolve the configured request-local credential.

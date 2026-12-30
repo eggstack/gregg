@@ -271,7 +271,9 @@ same order the bounded per-job `VecDeque` uses.
 configured depth (`scheduler_history_limit`, default 5, hard maximum 10, `0`
 meaning no retention). Oldest is evicted first, `sequence` is monotonic within
 the scheduler lifetime, `history_revision` advances on every retained-history
-mutation, and there is no filesystem I/O anywhere in the path — a restart
+mutation (with retention disabled, a terminal occurrence still advances
+`sequence` but leaves `history_revision` unchanged because nothing was
+retained), and there is no filesystem I/O anywhere in the path — a restart
 clears history and starts a new `SchedulerEpochV2` with no replay.
 
 **Non-child outcomes are first-class records.** A `spawn_failed` occurrence
@@ -415,20 +417,40 @@ delayed it still describes it; `defer_blocked_before` skips a pending whose
 `retry_at` is still in the future, so nothing downstream would restore it, and
 the job would otherwise be published as `waiting_for_slot` with `load: null` and
 no retry countdown — the load relation the client is required to state. A
-*fresh* occurrence still has no decision, so only that path clears it. No occurrence history is persisted or
+*fresh* occurrence still has no decision, so only that path clears it.
+
+The published load relation is always the current decision, not a leftover:
+`refresh_pending_gates` re-evaluates **every** pending occurrence on every
+tick before the slot check (and again when a winner is chosen), records each
+pending's latest gate reading, and pushes a blocked occurrence whose retry
+deadline elapsed to a fresh future retry. Selection requires
+`retry_at <= now` **and** a non-delaying last gate (`load_gate_delays`: missing,
+non-finite, or observed strictly above threshold). Publication derives state,
+`load`, and `next_retry_unix_ms` from that gate relation — a load-deferred row
+carries the current gate and a real future retry, while a slot-waiting or
+running row never carries a stale `next_retry_unix_ms` — so an elapsed past
+retry is never published as a countdown and a `waiting_for_slot` row is never
+mislabelled as load-delayed. There is no post-child-completion publish.
+
+No occurrence history is persisted or
 replayed after restart. The process adapter uses direct Tokio argv execution
 with stdin null and `kill_on_drop`; stdout/stderr are null unless history
 capture is enabled, in which case they are piped and concurrently drained (see
 Scheduler observability above). Active-child termination and wait stay inside
 the shared shutdown deadline.
 
-Configuration loading already proves that a parsed schedule can be satisfied by
-at least one Gregorian date, using a fixed calendar epoch and the same
-day-matching semantics as runtime scheduling, so a calendar-impossible
-expression such as `0 0 31 2 *` is an `InvalidJobs` violation before the
-listener binds. A later schedule-arithmetic failure is an internal time-domain
-error: it propagates through the existing scheduler fatal task boundary instead
-of substituting a fabricated retry date.
+Configuration loading bounds each schedule to 128 UTF-8 bytes raw
+(`MAX_SCHEDULE_BYTES`) and 128 JSON-escaped bytes
+(`MAX_SCHEDULER_SCHEDULE_BYTES`, so whitespace-heavy expressions cannot
+overflow the published summary cap), and proves that a parsed schedule can be
+satisfied by at least one Gregorian date, using a fixed calendar epoch and the
+same day-matching semantics as runtime scheduling — Vixie semantics: when both
+day-of-month and day-of-week are explicit non-wildcard fields either may match
+(OR), while a wildcard day field (including `*/n`) restricts by intersection
+(AND). A calendar-impossible expression such as `0 0 31 2 *` is an `InvalidJobs`
+violation before the listener binds. A later schedule-arithmetic failure is an
+internal time-domain error: it propagates through the existing scheduler fatal
+task boundary instead of substituting a fabricated retry date.
 
 ### Configuration
 
@@ -507,7 +529,7 @@ configuration error and is neither written nor followed by process management.
 | `croncheck` | Watchdog for cron and other non-systemd supervisors: bounded raw HTTP `/v2/healthz` probe on the configured local bind (wildcards normalized to loopback); valid Gregg Ready/Warming/Failed means running, refusal alone permits a detached `<current_exe> run` spawn, and unrelated/malformed/silent/ambiguous peers return nonzero without spawning |
 | `configprint` | Read configured bind address and print one canonical `host:port` line; bind wildcards (`0.0.0.0`, `::`) are resolved to the host's primary local IP so the output is a usable address, and the original wildcard is preserved if the local IP cannot be resolved; no network I/O beyond a local route lookup, no listener bind, no service, no config mutation |
 | `status` | Read-only local diagnostics: version, config path, canonical bind `host:port`, bounded `/v2/healthz` classification (`ready`/`warming`/`failed`/`unreachable`/`not-gregg`, same probe authority as `croncheck`), detected startup-manager state. Exit 0 only when a valid Gregg endpoint answered; never starts/stops/restarts/installs, never infers process ownership from port occupancy, never invokes `sudo` |
-| `startup install` | Install and enable automatic startup (`auto` default; `--method auto|systemd|launchd|cron`). Systemd uses `/usr/local/bin/greggd` + the selected `--config` (default `/etc/gregg/greggd.toml`, rendered into `ExecStart`) + `greggd` user/group + `/etc/systemd/system/greggd.service` (atomic, `daemon-reload`/`enable`/`start`/`restart`); launchd uses `/Library/LaunchDaemons/com.eggstack.greggd.plist` with the selected `--config` rendered into `ProgramArguments`; cron uses idempotent `# greggd managed watchdog` block with `@reboot` + `* * * * *` `croncheck` (POSIX single-quoted, decoded as a whole word rather than a first-quote slice so embedded single quotes round-trip through ownership and uninstall, preserves unrelated crontab, never edits `/var/spool/cron`). Auto picks Windows→SCM, macOS→launchd, Linux systemd→systemd else cron. Identified systemd/launchd never silently falls back to cron on permission failure; prints exact `sudo <exe> startup install --method <...>` and returns `PermissionDenied` without internal `sudo`. A systemd unit and a launchd plist name their program as a **fixed canonical path**, so an install invoked from any other executable is refused with `BinaryNotStandard` rather than registered: ownership is proved against the exact invoked executable, so a unit running a different binary is `Foreign` to its own `uninstall` and refused by its own `restart` — the writer and the classifier must never disagree. Every manager call is bounded by the shared `startup/process.rs` allowlist, `crontab -l` and `crontab -` included (the latter through `run_bounded_command_with_stdin`), so a blocked crontab cannot hang an operator command and the 4 MiB cap is enforced in the reader rather than after buffering. The bounded executor arms its deadline *before* the child starts and feeds stdin from its own thread while the pipes are drained, so a manager that never reads its input cannot outlive the bound |
+| `startup install` | Install and enable automatic startup (`auto` default; `--method auto|systemd|launchd|cron`). Systemd uses `/usr/local/bin/greggd` + the selected `--config` (default `/etc/gregg/greggd.toml`, rendered into `ExecStart`) + `greggd` user/group + `/etc/systemd/system/greggd.service` (atomic, `daemon-reload`/`enable`/`start`/`restart`); launchd uses `/Library/LaunchDaemons/com.eggstack.greggd.plist` with the selected `--config` rendered into `ProgramArguments`; cron uses idempotent `# greggd managed watchdog` block with `@reboot` + `* * * * *` `croncheck` (POSIX single-quoted, decoded as a whole word rather than a first-quote slice so embedded single quotes round-trip through ownership and uninstall, preserves unrelated crontab, never edits `/var/spool/cron`). Auto picks Windows→SCM, macOS→launchd, Linux systemd→systemd else cron. Identified systemd/launchd never silently falls back to cron on permission failure; prints exact `sudo <exe> startup install --method <...>` and returns `PermissionDenied` without internal `sudo`. A systemd unit and a launchd plist name their program as a **fixed canonical path**, so an install invoked from any other executable is refused with `BinaryNotStandard` rather than registered: ownership is proved against the exact invoked executable, so a unit running a different binary is `Foreign` to its own `uninstall` and refused by its own `restart` — the writer and the classifier must never disagree. Every manager call is bounded by the shared `startup/process.rs` allowlist, `crontab -l` and `crontab -` included (the latter through `run_bounded_command_with_stdin`), so a blocked crontab cannot hang an operator command and the 4 MiB cap is enforced in the reader rather than after buffering. The bounded executor arms its deadline *before* the child starts and feeds stdin from its own thread while the pipes are drained, so a manager that never reads its input cannot outlive the bound. Systemd `ExecStart` rendering quotes paths only when needed, escapes `%`/`$` as `%%`/`$$` and C/control bytes, and ownership parsing accepts structured `systemctl show` `ExecStart` fields without specifier decoding; launchd parsing decodes single-pass XML predefined and numeric character references; managed cron ownership uses a strict two-line grammar (`@reboot` or five fields, quoted executable word, `croncheck` with optional `--config` and quoted config), scans every managed block, and proves executable/config by path equivalence (`cron_block_ownership_for_config` prefers Owned over Unknown/Foreign/Absent; exe-scoped uninstall removes only matching blocks) |
 | `startup instructions` | Read-only: prints exact commands/paths for the detected or specified method without mutating state. Every command it prints quotes its executable and config through `unix_shell_quote`, exactly like the `PermissionDenied` uninstall hints — which quote the executable the same way — so a path holding a space, `$`, or `'` re-parses as one argument when copied |
 | `restart` | Exact-executable-aware manager restart: only an owned systemd/launchd/SCM registration may receive manager mutation; foreign same-config and unknown Unix ownership fail closed, foreign different-known-config registrations permit only the selected config's direct path, and Windows has no direct fallback for missing/foreign/unknown SCM. Owned managers use `systemctl restart greggd`, `launchctl kickstart -k`, or SCM; otherwise Unix uses config-specific `stop` + detached `run`. Permission failures print exact elevated command and return `PermissionDenied` without competing fallback. On Windows, `start`, `restart`, `host`, and `port` all route through the same exact-executable SCM ownership check (`start_daemon` refuses missing/foreign/unknown registrations rather than mutating another installation). A launchd `bootstrap` failure is an error even when the service was previously loaded — a failed reload is not swallowed as idempotent success |
 | `update` | Daemon lifecycle coordination over the shared `gregg-update` mechanism (version/target/asset/download/checksum/staging/replacement): exact `vX.Y.Z` asset + `.sha256`, staged temp, candidate `version` check, Cargo `=X.Y.Z` fallback only on 404; fully prepares before observing exact-executable `UpdateLifecycle` and before any stop (Windows SCM stop only when `query_registration()` still proves owned running/start-pending, owned stop-pending waits stopped without restart, foreign/unknown/not-installed do zero SCM mutation, owned-to-foreign fails before replacement; Unix owned/foreign/unknown + selected health decide managed/direct/stopped/preserved); preserves config/registration and restarts only `ManagedRunning`/`DirectRunning` via `restart_daemon()`, leaves stopped/foreign untouched; `UpdatedButRestartFailed` partial-success with an exact platform-aware restart command that quotes the executable and any explicit `--config` path (naming an Administrator terminal/PowerShell on Windows, never `sudo`), and nonzero exit |

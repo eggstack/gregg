@@ -131,11 +131,14 @@ impl LocalSchedule {
         let month_matches = self.months & (1 << month) != 0;
         let month_day_matches = self.month_days & (1 << month_day) != 0;
         let week_day_matches = self.week_days & (1 << week_day) != 0;
-        let day_matches = match (self.month_day_wildcard, self.week_day_wildcard) {
-            (true, true) => true,
-            (true, false) => week_day_matches,
-            (false, true) => month_day_matches,
-            (false, false) => month_day_matches || week_day_matches,
+        // Vixie cron day semantics: a wildcard day field constrains the
+        // other mask to an intersection rather than replacing it. `*/n` is a
+        // wildcard field with a selective mask, so it participates in the AND
+        // just like a literal `*`; only non-wildcard DOM and DOW are ORed.
+        let day_matches = if self.month_day_wildcard || self.week_day_wildcard {
+            month_day_matches && week_day_matches
+        } else {
+            month_day_matches || week_day_matches
         };
         month_matches && day_matches
     }
@@ -276,6 +279,35 @@ mod tests {
         let stepped_wildcard = LocalSchedule::parse("0 0 */1 * 1").unwrap();
         assert_eq!(
             stepped_wildcard.next_after(&after).unwrap().date_naive(),
+            NaiveDate::from_ymd_opt(2026, 7, 6).unwrap()
+        );
+        // A stepped wildcard day field keeps its selective mask instead of
+        // being replaced by an unconstrained wildcard.
+        let stepped_days = LocalSchedule::parse("0 0 */2 * *").unwrap();
+        assert_eq!(
+            stepped_days
+                .next_after(&local(2026, 7, 1, 23, 59))
+                .unwrap()
+                .date_naive(),
+            NaiveDate::from_ymd_opt(2026, 7, 3).unwrap()
+        );
+        // Stepped DOM *and* a weekday both constrain the date: only odd-date
+        // Mondays match, so July 6 (even Monday) is skipped for July 13.
+        let stepped_and_weekday = LocalSchedule::parse("0 0 */2 * 1").unwrap();
+        assert_eq!(
+            stepped_and_weekday
+                .next_after(&local(2026, 7, 1, 23, 59))
+                .unwrap()
+                .date_naive(),
+            NaiveDate::from_ymd_opt(2026, 7, 13).unwrap()
+        );
+        // A literal wildcard DOM still intersects with an explicit weekday.
+        let wildcard_and_weekday = LocalSchedule::parse("0 0 * * 1").unwrap();
+        assert_eq!(
+            wildcard_and_weekday
+                .next_after(&local(2026, 7, 1, 23, 59))
+                .unwrap()
+                .date_naive(),
             NaiveDate::from_ymd_opt(2026, 7, 6).unwrap()
         );
 

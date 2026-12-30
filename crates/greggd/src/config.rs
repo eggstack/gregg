@@ -608,6 +608,41 @@ impl Config {
 }
 
 impl ScheduledJobConfig {
+    fn validate_schedule(&self, errors: &mut Vec<String>) {
+        let escaped_schedule_bytes: usize = self
+            .schedule
+            .chars()
+            .map(gregg_protocol::json_escaped_len)
+            .sum();
+        if self.schedule.len() > crate::scheduler::schedule::MAX_SCHEDULE_BYTES {
+            errors.push(format!(
+                "schedule exceeds {} UTF-8 bytes",
+                crate::scheduler::schedule::MAX_SCHEDULE_BYTES
+            ));
+        } else if escaped_schedule_bytes > gregg_protocol::MAX_SCHEDULER_SCHEDULE_BYTES {
+            // The wire contract bounds the JSON-escaped form as well: control
+            // whitespace in a valid cron expression expands to six bytes, and
+            // an unbounded escaped schedule would let a valid configured job
+            // overflow the published summary body cap.
+            errors.push(format!(
+                "schedule exceeds {} JSON-escaped bytes",
+                gregg_protocol::MAX_SCHEDULER_SCHEDULE_BYTES
+            ));
+        } else {
+            match crate::scheduler::schedule::LocalSchedule::parse(&self.schedule) {
+                // A syntactically valid expression that no Gregorian date can
+                // satisfy would otherwise survive configuration loading and
+                // fail when the scheduler computes its first occurrence.
+                Ok(schedule) if !schedule.is_satisfiable() => {
+                    errors
+                        .push("schedule: no calendar date can satisfy this expression".to_owned());
+                }
+                Ok(_) => {}
+                Err(error) => errors.push(format!("schedule: {error}")),
+            }
+        }
+    }
+
     fn validate(&self, platform: JobPlatform) -> Vec<String> {
         let mut errors = Vec::new();
         if self.name.trim().is_empty() {
@@ -625,24 +660,7 @@ impl ScheduledJobConfig {
         if self.name.chars().any(char::is_control) {
             errors.push("name contains control characters".to_owned());
         }
-        if self.schedule.len() > crate::scheduler::schedule::MAX_SCHEDULE_BYTES {
-            errors.push(format!(
-                "schedule exceeds {} UTF-8 bytes",
-                crate::scheduler::schedule::MAX_SCHEDULE_BYTES
-            ));
-        } else {
-            match crate::scheduler::schedule::LocalSchedule::parse(&self.schedule) {
-                // A syntactically valid expression that no Gregorian date can
-                // satisfy would otherwise survive configuration loading and
-                // fail when the scheduler computes its first occurrence.
-                Ok(schedule) if !schedule.is_satisfiable() => {
-                    errors
-                        .push("schedule: no calendar date can satisfy this expression".to_owned());
-                }
-                Ok(_) => {}
-                Err(error) => errors.push(format!("schedule: {error}")),
-            }
-        }
+        self.validate_schedule(&mut errors);
         if self.command.is_empty() || self.command[0].is_empty() {
             errors.push("command must contain a non-empty executable".to_owned());
         }
@@ -1217,6 +1235,31 @@ mod tests {
             errors.iter().any(|error| error.contains("UTF-8 bytes")),
             "expected byte-bound error, got {errors:?}"
         );
+    }
+
+    #[test]
+    fn escaped_schedule_length_must_fit_the_protocol_schedule_bound() {
+        // A valid expression padded with a vertical tab: raw length is tiny,
+        // but the JSON-escaped form costs six bytes per control character.
+        let mut config = Config::default();
+        config.jobs = vec![test_job("escaped")];
+        config.jobs[0].schedule = format!("0 0 * * *{}", "\u{000b}".repeat(21));
+        assert!(config.jobs[0].schedule.len() <= crate::scheduler::schedule::MAX_SCHEDULE_BYTES);
+        let text = config
+            .validate()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("JSON-escaped bytes"),
+            "expected escaped schedule bound violation, got {text:?}"
+        );
+
+        // Whitespace padding that also stays inside the escaped budget is
+        // still a valid schedule.
+        config.jobs[0].schedule = format!("0 0 * * * {}", "\t".repeat(20));
+        assert_eq!(config.validate(), []);
     }
 
     #[test]

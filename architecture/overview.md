@@ -122,8 +122,10 @@ current_version }`; knows nothing about service managers, TUI, or protocol.
   candidate-`version` checks, owner-private `TempDir` staging, `self-replace`.
 - Policy: crates.io `max_stable_version` is authoritative, exact `vX.Y.Z`
   asset `<program>-<target>[.exe]` + `.sha256`, Cargo fallback only on
-  HTTP 404. `gregg` runs `run_simple_update`; `greggd` prepares fully before
-  quiescing and restarts only if running/managed.
+  HTTP 404. Shared mechanics prepare the candidate; `gregg` then quiesces and
+  relaunches the identified client daemon around a launch-locked replacement,
+  while `greggd` prepares fully before quiescing and restarts only if
+  running/managed.
 
 **Deep dive:** [gregg-update.md](gregg-update.md) (mechanics);
 [scripts-and-packaging.md](scripts-and-packaging.md) (asset/installer/release

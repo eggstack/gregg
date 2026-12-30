@@ -9,6 +9,18 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-4 correctness fixes (Plan 190):** `gregg add` now
+  accepts zoned IPv6 HTTP URLs and reports the missing explicit port for a
+  portless bracketed IPv6 URL; `gregg` polls zoned IPv6 endpoints through
+  eggfetch's `advanced-routing` pinned resolved addresses; `Ctrl-R` reloads
+  hot-apply polling timeout/interval/concurrency, EggPool and cron timeouts,
+  and cron cache/display depths; `gregg daemon startup status`/`remove` and
+  uninstall inspect every OS-appropriate startup method; scheduler load rows
+  compute `>`/`<=` from the actual observation in every state; and the systemd
+  user unit, launchd plist, and managed cron writers/parsers round-trip paths
+  with spaces, quotes, `%`/`$`, XML entities, and shell metacharacters across
+  multiple cron blocks.
+
 - **Page-scrolling aliases in the TUI (Plan 184):** `Ctrl-D` and `Ctrl-U` page
   forward and back through the system list, next to the existing
   `PageDown`/`PageUp` and `f`/`b` bindings. They are aliases of the same
@@ -52,6 +64,30 @@ this project adheres to [Semantic Versioning](https://semver.org/).
   Printable Unicode, including wide CJK, is left intact.
 
 ### Fixed
+
+- **Scheduler, protocol, and collector defects from the cycle-4 audit (Plan
+  190):** cron day matching now follows Vixie semantics (a wildcard day field,
+  including `*/n`, intersects; explicit day-of-month/day-of-week match OR),
+  schedules are bounded to 128 bytes raw and JSON-escaped and
+  calendar-impossible schedules fail before binding, every tick refreshes all
+  pending load gates and derives truthful state/load/retry relations without
+  stale retries, and disabled history advances `sequence` without bumping
+  `history_revision`. Protocol validation adds
+  `ConflictingChildStatus`/`RunningTimestampMismatch` and stricter load
+  decision checks; drive names are exact strings without trimming from host
+  normalization through validation and rendering.
+
+- **Client reload, pane, startup, installer, and script defects from the
+  cycle-4 audit (Plan 190):** `gregg refresh` and `Ctrl-R` hot-apply polling
+  settings, cron history depth changes truncate and recount retained records,
+  pane repair/cycling never strand the operator, and startup artifact
+  ownership/removal inspects all candidate methods, decodes systemd/launchd
+  escapes and entities, parses strict managed cron blocks across multiple
+  blocks with path equivalence, and continues past individual failures. The
+  Linux/macOS installers verify binary architecture, the PowerShell installer
+  quotes `--root` paths, and the mixed-fleet sustained runner validates
+  sampling schedules and summary fields (including concurrency and panic
+  checks) with regression tests.
 
 - **Client-daemon startup, launch, update, and diagnostic defects** (`gregg`,
   `crates/gregg/src/clientd/`, `update.rs`, `ui/diagnostics.rs`): the systemd

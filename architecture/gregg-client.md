@@ -28,10 +28,10 @@ renders a Ratatui-based terminal UI.
 | `clientd/daemon` | `src/clientd/daemon.rs` | The client daemon: owns `FleetState`, the poll scheduler, the EggPool worker, and the `Ctrl-R` reload boundary; `watch`-channel fan-out; `attach` / `status` / `stop` |
 | `clientd/frontend` | `src/clientd/frontend.rs` | The TUI's side: dial, handshake, request sender (`ControlSink`), and the single socket-owning frame reader |
 | `clientd/launch` | `src/clientd/launch.rs` | Lazy activation, the config-specific launch lock, endpoint classification, version rotation, `restart` |
-| `clientd/startup` | `src/clientd/startup.rs` | User-scoped startup render/parse/ownership plus the thin install/uninstall execution |
+| `clientd/startup` | `src/clientd/startup.rs` | User-scoped startup render/parse/ownership, candidate-method inspection/removal across every OS-appropriate method, plus the thin install/uninstall execution |
 | `startup_support` | `src/startup_support.rs` | The only place a startup manager is executed: a fixed allowlist, no shell, bounded wait and bounded post-exit pipe settle (a writer left open by a descendant cannot hang the caller) |
 | `cli` | `src/cli.rs` | Clap CLI: `add`, `list`, `remove`, `refresh`, `edit`, `version`, `update` (thin adapter over `gregg-update`), `uninstall` (exact-exe removal, dry-run/purge), `eggpool` |
-| `update` | `src/update.rs` | Thin `run_simple_update` adapter binding the client identity |
+| `update` | `src/update.rs` | Client adapter over `gregg-update`: prepares the candidate, quiesces the identified daemon under the launch lock, replaces the executable, and relaunches it |
 | `uninstall` | `src/uninstall.rs` | Exact-exe client removal plan/execution (`purge_empty_dir_for` only the standard parent) |
 | `config` | `src/config.rs` | Façade re-exporting `config/{model,store,validation,lock}` |
 | `config/model` | `src/config/model.rs` | Config model: entries, limits, defaults, load/validate/write primitives |
@@ -403,7 +403,19 @@ gregg
   config's managed cron block merges beside another config's known Gregg block
   through the identity-scoped merge (an `Unknown`/unmanaged crontab is still
   refused), and the Windows Startup `.cmd` entry doubles `%` for `cmd.exe`
-  expansion, with the parser and ownership check decoding it back.
+  expansion, with the parser and ownership check decoding it back. Systemd
+  `ExecStart` quoting escapes `%`/`$` and C/control bytes and the parser
+  decodes them; launchd parsing decodes single-pass XML predefined and numeric
+  character references; managed cron ownership uses the strict two-line
+  grammar and scans every managed block for the target's executable/config by
+  path equivalence. `gregg daemon startup status` and `remove` inspect every
+  OS-appropriate candidate method (Windows Startup folder; macOS LaunchAgent;
+  Linux/BSD systemd user plus managed cron) instead of one guessed method.
+  Removal continues past an individual method failure, reports each outcome,
+  and returns the first error after attempting the rest. `UninstallPlan`
+  carries a `MethodInspection` per candidate, preflights every owned artifact
+  parent, lists and removes every present owned entry, and keeps the
+  all-absent wording when nothing is registered.
 - **Ownership is proven by parsing what would be written**, then re-read after
   writing as a self-check. `Unknown` (unreadable) is treated exactly like
   `Foreign`: "I could not read it" is not a licence to delete it. Ownership is
@@ -488,7 +500,11 @@ slower plane over the Plan-162 scheduler routes and feeds `FleetState.cron`.
 
 **Scheduler** (`scheduler.rs`):
 - Produces `PollBatch`es on a configurable interval
-- Accepts bounded `Refresh` and atomic endpoint-replacement commands; a replacement polls immediately
+- Accepts bounded `Refresh` and `Reload(SchedulerReload { endpoints, settings })`
+  commands; `PollSettings` carries refresh interval, request timeout, and max
+  concurrency. A reload replaces endpoints atomically, hot-applies timeout,
+  semaphore concurrency, and cadence, and polls immediately (the immediate poll
+  resets the new cadence once it completes)
 - Spawns one isolated poll task per endpoint; a semaphore bounds active polls
 - A task panic is converted into that endpoint's `Cancelled` result
 - Generation numbers increase monotonically; stale batches rejected
@@ -522,17 +538,22 @@ slower plane over the Plan-162 scheduler routes and feeds `FleetState.cron`.
 
 The Systems-pane `Ctrl-R` is the **client daemon's** reload boundary: the
 daemon re-reads its own resolved `ConfigStore`, reconciles the fleet, and asks
-its poll task for an immediate poll through the bounded scheduler command
-channel. That ask is a `try_send` and never a blocking send. The engine is the
-single task that owns the fleet, applies cron and EggPool results, and writes
-every frontend's document, so parking it would freeze every attached TUI for the
-rest of the generation and leave a `Shutdown` request unread. A refused
-`Refresh` costs only the early poll, which the fixed cadence provides anyway,
-but endpoint replacement is durable state: a refused `ReplaceEndpoints` is
-retained once (newest supersedes older) and retried on every engine turn until
-the bounded channel accepts it or the scheduler task ends. Failed config loads
-retain the last-known-good fleet, publish a reload diagnostic, and still ask for
-a poll.
+its poll task to reload through the bounded scheduler command channel with
+`SchedulerCommand::Reload(SchedulerReload { endpoints, settings })`. That ask is
+a `try_send` and never a blocking send. The engine is the single task that owns
+the fleet, applies cron and EggPool results, and writes every frontend's
+document, so parking it would freeze every attached TUI for the rest of the
+generation and leave a `Shutdown` request unread. A refused `Reload` is durable
+state: it is retained as one latest pending reload (newest supersedes older) and
+retried on every engine turn until the bounded channel accepts it or the
+scheduler task ends. On acceptance the scheduler atomically replaces endpoints,
+hot-applies request timeout, concurrency semaphore, and refresh interval (the
+immediate poll resets the new cadence), and the daemon updates the EggPool
+client timeout (respawn the worker only when its endpoint or timeout changed),
+stores the shared cron timeout handle before waking the cron worker, and
+reconciles cron cache/display depths (`CronCache::set_per_job` truncates oldest
+records and reports whether anything changed). Failed config loads retain the
+last-known-good fleet, publish a reload diagnostic, and still ask for a poll.
 
 A reload may also add, remove, or repoint the `[eggpool]` entry, so the worker
 is wired from the *current* config rather than from the startup config. Removing
@@ -555,7 +576,12 @@ design is retained intentionally.
   five-field whole-request deadline with absolute `total` through
   response-body EOF, 256 KiB decoded-body cap — a hostile-input ceiling that
   clears the 111,465-byte maximum valid v2 payload, not a wire-format limit —
-  no automatic retry);
+  no automatic retry); `advanced-routing` is enabled as an empty feature flag
+  only so a zoned IPv6 target can be sent as a zone-free URL with pinned
+  `resolved_addresses`. `poller::request_target` decodes a zoned host and
+  resolves it on the named interface; resolution failure maps to
+  `PollOutcome::DnsFailure` for metrics and to a cron transport error. EggPool
+  has no zone-ID support;
   typed `NetworkFailureKind` drives DNS/refused/connect mapping, never
   `Display` heuristics; body-stage typed timeouts map to `Timeout`
   while ordinary post-header body failures stay `NetworkError`
@@ -651,6 +677,15 @@ still exactly one scroll model. The selection repair runs before
 `repair_cron_selection`, because the retained cron job is derived from the
 selected system.
 
+**Pane repair and cycling:** a reload can remove the active pane's content, so
+`adopt_snapshot` repairs it inside the same fleet write: EggPool falls back to
+Systems when the entry is gone, and Systems falls back to EggPool when the
+fleet is empty and EggPool exists. An EggPool-only config starts on EggPool on
+the first document. `h`/`l` cycling reaches EggPool whenever it exists — even
+with an empty fleet — and returns to Systems when systems exist, so no pane is
+stranded or unreachable; leaving Systems clears the transient selection
+highlight.
+
 **Visual vs. logical selection (Plan 087):** `selected_id` is the
 persistent logical selection that drives `d` (drive expansion), `n` (network
 expansion), and
@@ -685,7 +720,7 @@ reappear when the operator comes back.
 | `g`/`G` | First/last system |
 | `f`/`b` (or `PageDown`/`PageUp`) | Page forward/back |
 | `Ctrl-D`/`Ctrl-U` | Page forward/back (aliases of `PageDown`/`PageUp`) |
-| `Ctrl-R` | Reload Systems config and reliably replace/poll endpoints, or refresh EggPool |
+| `Ctrl-R` | Reload Systems config, hot-apply polling settings, and poll immediately, or refresh EggPool |
 | `q`/`Esc`/`Ctrl-C` | Quit |
 
 ### Width degradation
@@ -854,7 +889,14 @@ the URL-safe `%25` separator so the poller can construct valid HTTP URLs.
 Bracketed endpoint syntax is reserved for IPv6 literals; URL construction
 returns normalization errors instead of falling back to raw host text. An
 encoded `%25` separator without a zone name is rejected rather than persisted
-as a malformed host.
+as a malformed host. A zoned endpoint is polled with a zone-free HTTP URL plus
+an interface-scoped address pinned through eggfetch's `resolved_addresses`
+(`poller::request_target`); resolution failure maps to `DnsFailure` for metrics
+and to a cron transport error. `gregg add` accepts a zoned IPv6 HTTP URL
+(including path/query), treats a portless bracketed IPv6 URL as the default
+port so `cmd_add` reports `ExplicitPortRequired`, rejects HTTPS zoned input as
+`UnsupportedScheme`, and rejects credentials as `HasCredentials`. EggPool has
+no zone-ID support.
 
 ```toml
 config_version = 1
@@ -928,13 +970,13 @@ instead of surfacing later as a `NetworkError` or an unrenderable
 
 | Command | Purpose |
 |---------|---------|
-| `add <host:port or http://host:port/> or nickname@host:port>` | Add endpoint with required explicit port; `--name` and an inline `nickname@` are mutually exclusive; persisted fields are normalized `host`/`port` and optional `name` |
+| `add <host:port or http://host:port/> or nickname@host:port>` | Add endpoint with required explicit port (a zoned IPv6 HTTP URL is accepted; a portless bracketed IPv6 URL reports `ExplicitPortRequired`); `--name` and an inline `nickname@` are mutually exclusive; persisted fields are normalized `host`/`port` and optional `name` |
 | `list` | List configured endpoints |
 | `remove <host\|host:port>` | Host-only removes all endpoints on that host; `host:port` removes one exact endpoint |
 | `refresh` | Set the global polling interval (seconds) |
 | `edit` | Open config in editor |
 | `version` | Print client version |
-| `update` | Thin CLI adapter over the shared `gregg-update` mechanism (binds program identity, preserves variant structure with program-prefixed `Display`); full flow (`run_simple_update`) lives in `gregg-update` |
+| `update` | Thin CLI adapter over the shared `gregg-update` mechanism (binds program identity, preserves variant structure with program-prefixed `Display`); candidate preparation lives in `gregg-update`, while the client adapter owns launch-locked quiesce, replace, and relaunch |
 | `uninstall [--dry-run] [--purge]` | Remove only the exact invoked client executable (sibling `greggd` survives; no directory recursion); config preserved by default, `--purge` removes only the resolved config file after successful Unix Cargo package removal, `--dry-run` shows Cargo plus config intent without mutation; preflights the executable directory, the configuration directory when `--purge` removes it, and the owned startup artifact's directory before stopping the daemon or removing startup entries; Windows Cargo-owned installs print the zero-mutation handoff; never inits the TUI runtime |
 | `eggpool add/list/remove` | Manage the single EggPool endpoint; adding another requires `--replace` and reports a configuration conflict otherwise. `list` is read-only and is not classified as a config mutation, so it does not trigger a daemon reload |
 
@@ -1295,7 +1337,10 @@ Eviction is oldest-first fleet-wide, tie-broken by `(system, job)`, so identical
 inputs evict the same record. Nothing is written to disk; a client-daemon restart
 reseeds from the remote. `display_history` is a *viewport* and is clamped by the
 daemon when it publishes, so a frontend cannot make the document larger than the
-local bound.
+local bound. A reload that lowers `[cron] cache_history` takes effect on records
+already held: `FleetState::reconcile_systems` calls `CronCache::set_per_job`,
+which truncates oldest records first, recounts the global total, and reports
+whether the depth changed; `display_history` is reconciled in the same pass.
 
 ### Two-tier local publication
 
@@ -1376,11 +1421,14 @@ The renderer enforces truthfulness rules that are easy to get wrong:
   retains the gate decision that admitted a job, so a running or idle row can
   legitimately carry a reading *below* the threshold; rendering every gate as
   `observed > threshold` printed lines like `1.20 > 8.00`, which are not merely
-  ugly but false. Only `load delayed` compares above the threshold
-  (`load15m 9.24 > 8.00`); a running row names the gate it started under
-  (`start load15m 1.20 <= 8.00`) and an idle or slot-waiting row names the
-  previous one (`last gate load15m 1.20 <= 8.00`) so an old reading is not
-  presented as current load. A job with no load gate at all renders no load token.
+  ugly but false. The relation (`>` or `<=`) is computed from the actual
+  observed reading and threshold in every gated state, so a `load_high` row
+  compares above (`load15m 9.24 > 8.00`) and an admitting gate compares at or
+  below (`<=`) even when the threshold changed after the gate was recorded. A
+  running row names the gate it started under (`start load15m 1.20 <= 8.00`)
+  and an idle or slot-waiting row names the previous one (`last gate load15m
+  1.20 <= 8.00`) so an old reading is not presented as current load. A job with
+  no load gate at all renders no load token.
 - a missing load observation is `unavailable`, never `0.00`, and never a
   comparison at all — `load15m unavailable (max 8.00)` is the whole claim. A gate
   that fired because telemetry was missing must not read as a gate that saw a

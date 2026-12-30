@@ -80,11 +80,17 @@ Both binaries share the same binary-first policy (see also
 
 ## Caller split
 
-- `crates/gregg/src/update.rs` — thin CLI adapter: binds the client identity
-  and delegates the full flow to `run_simple_update`, preserving variant
-  structure with program-prefixed `Display`
+- `crates/gregg/src/update.rs` — thin CLI adapter and client-daemon lifecycle
+  coordinator: binds the client identity, resolves the plan with
+  `resolve_plan`, preflights the executable with `preflight_exe_writable`,
+  stages and verifies the candidate with `prepare_candidate`, quiesces the
+  identified config's client daemon only after preparation, replaces the
+  executable through `replace_current_exe`, and relaunches the daemon. It
+  preserves variant structure with program-prefixed `Display`
   (`AlreadyCurrent` / `UpdatedBinary` / `UpdatedFromCargo`; the shared crate
-  has no `UpdatedButRestartFailed` — `greggd` adds it).
+  has no `UpdatedButRestartFailed` — `greggd` adds it) and does not call
+  `run_simple_update`, because executable replacement must happen inside the
+  stop-replace-relaunch transaction.
 - `crates/greggd/src/update.rs` — lifecycle coordinator: binds the daemon
   identity, permission-probes before download, prepares via
   `prepare_candidate`, observes exact-executable `UpdateLifecycle` only after

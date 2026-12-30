@@ -75,10 +75,17 @@ pub enum ViolationKindScheduler {
     /// A load gate carried a non-finite threshold.
     NonFiniteLoad,
     /// A load decision contradicts the row it was published on: a
-    /// load-deferred row published no gate at all, or a `load_unavailable`
-    /// row published an observed reading. The client must not be able to
-    /// render a fabricated reading.
+    /// load-deferred row published no gate at all, a `load_high` row did
+    /// not carry a finite observed reading strictly above its threshold, or a
+    /// `load_unavailable` row published an observed reading. The client must
+    /// not be able to render a fabricated reading.
     InconsistentLoadDecision,
+    /// A child status carried both `exit_code` and `signal`, which cannot
+    /// both describe one terminal outcome.
+    ConflictingChildStatus,
+    /// `running_since_unix_ms` was missing for a `running` row or present
+    /// for a row that was not running.
+    RunningTimestampMismatch,
     /// `exit_code` or `signal` was present for an outcome that never ran a
     /// child.
     StatusWithoutChild {
@@ -137,6 +144,12 @@ impl fmt::Display for ViolationKindScheduler {
             Self::NonFiniteLoad => f.write_str("load value must be finite"),
             Self::InconsistentLoadDecision => {
                 f.write_str("load decision fields contradict the published job state")
+            }
+            Self::ConflictingChildStatus => {
+                f.write_str("child status must not carry both exit_code and signal")
+            }
+            Self::RunningTimestampMismatch => {
+                f.write_str("running_since_unix_ms must be present exactly when the job is running")
             }
             Self::StatusWithoutChild { outcome } => write!(
                 f,
@@ -238,6 +251,12 @@ fn check_optional_child_fields(
         violations.push(ValidationViolationScheduler::new(
             ViolationKindScheduler::DurationWithoutChild { outcome },
             format!("{prefix}.duration_ms"),
+        ));
+    }
+    if exit_code.is_some() && signal.is_some() {
+        violations.push(ValidationViolationScheduler::new(
+            ViolationKindScheduler::ConflictingChildStatus,
+            format!("{prefix}.exit_code"),
         ));
     }
 }
@@ -393,8 +412,26 @@ fn check_job(
         check_load_gate(violations, &format!("{field}.load"), gate);
     }
 
+    check_job_state(violations, &field, job);
+
+    if let Some(last) = &job.last {
+        check_run_summary(violations, &format!("{field}.last"), last);
+    }
+}
+
+fn check_job_state(
+    violations: &mut Vec<ValidationViolationScheduler>,
+    field: &str,
+    job: &SchedulerJobV2,
+) {
     // Cross-field truthfulness. An idle or running job is not waiting on a
     // load decision, and a load-deferred job cannot be running.
+    if (job.state == SchedulerJobStateV2::Running) != job.running_since_unix_ms.is_some() {
+        violations.push(ValidationViolationScheduler::new(
+            ViolationKindScheduler::RunningTimestampMismatch,
+            format!("{field}.running_since_unix_ms"),
+        ));
+    }
     let deferred = matches!(
         job.state,
         SchedulerJobStateV2::LoadHigh | SchedulerJobStateV2::LoadUnavailable
@@ -411,6 +448,21 @@ fn check_job(
                 ViolationKindScheduler::InconsistentLoadDecision,
                 format!("{field}.load"),
             ));
+        }
+    }
+    if job.state == SchedulerJobStateV2::LoadHigh {
+        if let Some(gate) = &job.load {
+            if !gate
+                .observed
+                .is_some_and(|observed| observed.is_finite() && observed > gate.threshold)
+            {
+                // A high-load row must publish the finite reading that
+                // exceeded its threshold, not a missing/equal/allowing one.
+                violations.push(ValidationViolationScheduler::new(
+                    ViolationKindScheduler::InconsistentLoadDecision,
+                    format!("{field}.load.observed"),
+                ));
+            }
         }
     }
     if job.state == SchedulerJobStateV2::LoadUnavailable
@@ -437,10 +489,6 @@ fn check_job(
     // presented as the machine's current load. Those states therefore accept a
     // retained `observed` reading — `LoadUnavailable` is the only state in
     // which one contradicts the row.
-
-    if let Some(last) = &job.last {
-        check_run_summary(violations, &format!("{field}.last"), last);
-    }
 }
 
 fn check_record(
@@ -1010,5 +1058,104 @@ mod tests {
         // serialization cannot silently invalidate the published body limit.
         assert_eq!(measured, 832_022, "derived history maximum changed");
         assert!(!history_body_exceeds_budget(&document));
+    }
+
+    #[test]
+    fn load_high_requires_a_present_finite_observation_above_threshold() {
+        for (observed, label) in [
+            (None, "missing observation"),
+            (Some(8.0), "equal to threshold"),
+            (Some(7.9), "below threshold"),
+            (Some(f32::INFINITY), "non-finite observation"),
+        ] {
+            let mut entry = job("gated");
+            entry.state = SchedulerJobStateV2::LoadHigh;
+            entry.pending_since_unix_ms = Some(START);
+            entry.load = Some(SchedulerLoadGateV2 {
+                window: "15m".to_owned(),
+                threshold: 8.0,
+                observed,
+            });
+            entry.next_retry_unix_ms = Some(START + 60_000);
+            let violations = summary(vec![entry])
+                .validate()
+                .expect_err("contradictory load_high rejected");
+            assert!(
+                violations.iter().any(|v| {
+                    matches!(v.kind, ViolationKindScheduler::InconsistentLoadDecision)
+                        && v.field == "jobs.0.load.observed"
+                }),
+                "{label}: {violations:?}"
+            );
+        }
+
+        let mut entry = job("gated");
+        entry.state = SchedulerJobStateV2::LoadHigh;
+        entry.pending_since_unix_ms = Some(START);
+        entry.load = Some(SchedulerLoadGateV2 {
+            window: "15m".to_owned(),
+            threshold: 8.0,
+            observed: Some(8.01),
+        });
+        entry.next_retry_unix_ms = Some(START + 60_000);
+        assert!(summary(vec![entry]).validate().is_ok());
+    }
+
+    #[test]
+    fn conflicting_child_status_is_rejected_on_summary_and_record() {
+        let mut entry = job("run");
+        entry.last = Some(SchedulerRunSummaryV2 {
+            sequence: 1,
+            scheduled_unix_ms: START,
+            finished_unix_ms: START + 1_000,
+            outcome: SchedulerOutcomeV2::Failed,
+            exit_code: Some(1),
+            signal: Some(9),
+            duration_ms: Some(1_000),
+            delay_ms: 0,
+            coalesced: false,
+        });
+        let violations = summary(vec![entry])
+            .validate()
+            .expect_err("summary with exit_code and signal rejected");
+        assert!(violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKindScheduler::ConflictingChildStatus)));
+
+        let mut record = run(SchedulerOutcomeV2::Failed, 1);
+        record.signal = Some(9);
+        let violations = history("a", vec![record])
+            .validate()
+            .expect_err("record with exit_code and signal rejected");
+        assert!(violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKindScheduler::ConflictingChildStatus)));
+    }
+
+    #[test]
+    fn running_timestamp_must_be_present_exactly_while_running() {
+        let mut running = job("running");
+        running.state = SchedulerJobStateV2::Running;
+        let violations = summary(vec![running])
+            .validate()
+            .expect_err("running without start rejected");
+        assert!(violations.iter().any(|v| matches!(
+            v.kind,
+            ViolationKindScheduler::RunningTimestampMismatch
+        ) && v.field == "jobs.0.running_since_unix_ms"));
+
+        let mut idle = job("idle");
+        idle.running_since_unix_ms = Some(START);
+        let violations = summary(vec![idle])
+            .validate()
+            .expect_err("idle with start rejected");
+        assert!(violations
+            .iter()
+            .any(|v| matches!(v.kind, ViolationKindScheduler::RunningTimestampMismatch)));
+
+        let mut running = job("running");
+        running.state = SchedulerJobStateV2::Running;
+        running.running_since_unix_ms = Some(START);
+        assert!(summary(vec![running]).validate().is_ok());
     }
 }

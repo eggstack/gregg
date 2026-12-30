@@ -1702,6 +1702,75 @@ mod tests {
     }
 
     #[test]
+    fn pane_repair_is_render_visible_when_eggpool_is_removed_or_added_to_an_empty_fleet() {
+        let entry = crate::config::EggpoolEntry {
+            id: "ep".into(),
+            host: "pool.local".into(),
+            port: 11300,
+            scheme: crate::config::EggpoolScheme::Http,
+            name: None,
+            api_key_env: None,
+        };
+        let mut config = test_config(&["a"]);
+        config.eggpool = Some(entry.clone());
+        let with_pool = crate::state::FleetState::from_config(&config).to_dto(
+            Instant::now(),
+            1_700_000_000_000,
+            1,
+        );
+        let mut state = AppState::from_snapshot(&with_pool);
+        state.apply_action(crate::action::Action::NextPane);
+        assert_eq!(state.active_pane, crate::state::Pane::Eggpool);
+        let pool_frame = render_state(&state, 80, 12);
+        assert!(
+            pool_frame.contains("EggPool —"),
+            "the EggPool pane must be drawn: {pool_frame}"
+        );
+
+        let without_pool_config = test_config(&["a"]);
+        let without_pool = crate::state::FleetState::from_config(&without_pool_config).to_dto(
+            Instant::now(),
+            1_700_000_001_000,
+            2,
+        );
+        assert!(state.adopt_snapshot(&without_pool));
+        assert_eq!(state.active_pane, crate::state::Pane::Systems);
+        let systems_frame = render_state(&state, 80, 12);
+        assert!(
+            !systems_frame.contains("EggPool —"),
+            "the removed EggPool must not keep drawing: {systems_frame}"
+        );
+        assert!(
+            systems_frame.contains('a'),
+            "the Systems pane must draw the fleet: {systems_frame}"
+        );
+
+        let empty = crate::state::FleetState::from_config(&Config::default()).to_dto(
+            Instant::now(),
+            1_700_000_002_000,
+            1,
+        );
+        let mut empty_state = AppState::from_snapshot(&empty);
+        assert_eq!(empty_state.active_pane, crate::state::Pane::Systems);
+        let pool_only = Config {
+            eggpool: Some(entry),
+            ..Config::default()
+        };
+        let pool_only_document = crate::state::FleetState::from_config(&pool_only).to_dto(
+            Instant::now(),
+            1_700_000_003_000,
+            2,
+        );
+        assert!(empty_state.adopt_snapshot(&pool_only_document));
+        assert_eq!(empty_state.active_pane, crate::state::Pane::Eggpool);
+        let empty_pool_frame = render_state(&empty_state, 80, 12);
+        assert!(
+            empty_pool_frame.contains("EggPool —"),
+            "EggPool must render with an empty fleet: {empty_pool_frame}"
+        );
+    }
+
+    #[test]
     fn cpu_iowait_linux_header_shows_percentage() {
         let config = test_config(&["srv"]);
         let mut state = AppState::synthetic(&config);

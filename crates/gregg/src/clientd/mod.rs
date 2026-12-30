@@ -31,6 +31,7 @@ pub use protocol::{
 };
 pub use snapshot::{FrontendSnapshot, PresentationState, SystemSnapshotDto};
 pub use startup::{
-    inspect, install, render_instructions, uninstall, Installed, StartupMethod, StartupTarget,
-    UninstallStep,
+    candidate_methods, inspect, inspect_all, inspect_all_with, install, render_instructions,
+    uninstall, uninstall_all, uninstall_all_with, uninstall_with, Installed, MethodInspection,
+    MethodRemoval, StartupMethod, StartupTarget, UninstallAll, UninstallStep,
 };

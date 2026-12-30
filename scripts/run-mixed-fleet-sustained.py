@@ -28,6 +28,8 @@ from typing import Any
 
 CONFIGURED_MAX_CONCURRENT_POLLS = 4
 MIN_ENDPOINT_COUNT = 3
+STARTUP_SETTLE_SECS = 0.5
+REQUIRED_SAMPLE_COVERAGE = 0.8
 
 
 def _test_binary_from_cargo_output(output: str) -> Path | None:
@@ -138,6 +140,48 @@ def validate_sustained_summary(
     return summary
 
 
+def minimum_resource_samples(observed_secs: float, sample_interval_secs: float) -> int:
+    """Return the sample count the runner's sampling loop can reliably produce.
+
+    The loop takes its first sample after the startup settle delay and then at
+    most one sample per interval while the workload is alive. Requiring one
+    fewer than the schedule can yield tolerates a single missed wakeup while
+    still catching a sampler that never ran.
+    """
+    if observed_secs <= STARTUP_SETTLE_SECS:
+        return 1
+    scheduled_after_settle = int((observed_secs - STARTUP_SETTLE_SECS) / sample_interval_secs)
+    return max(1, scheduled_after_settle)
+
+
+def validate_sampling_schedule(requested_secs: float, sample_interval_secs: float) -> None:
+    """Reject duration/interval pairs that cannot cover the required window.
+
+    The last sample the loop can take before a workload that runs for exactly
+    `requested_secs` exits is the final scheduled wakeup at or before that
+    exit. If even that sample falls before the coverage threshold, no valid
+    invocation can satisfy the evidence contract.
+    """
+    if requested_secs <= 0:
+        raise SustainedEvidenceError("requested duration must be positive")
+    if sample_interval_secs <= 0:
+        raise SustainedEvidenceError("sample interval must be positive")
+    if requested_secs <= STARTUP_SETTLE_SECS:
+        last_sample = STARTUP_SETTLE_SECS
+    else:
+        last_sample = STARTUP_SETTLE_SECS + int(
+            (requested_secs - STARTUP_SETTLE_SECS) / sample_interval_secs
+        ) * sample_interval_secs
+    required = requested_secs * REQUIRED_SAMPLE_COVERAGE
+    if last_sample < required:
+        raise SustainedEvidenceError(
+            f"sample interval {sample_interval_secs:g}s cannot cover "
+            f"{int(REQUIRED_SAMPLE_COVERAGE * 100)}% of a {requested_secs:g}s run "
+            f"(last scheduled sample at {last_sample:g}s); "
+            "use a smaller --sample-interval-seconds"
+        )
+
+
 def validate_resource_samples(
     samples: object,
     *,
@@ -150,7 +194,8 @@ def validate_resource_samples(
     """Validate resource samples captured for one sustained workload process."""
     if not isinstance(samples, list):
         raise SustainedEvidenceError("resource samples must be an array")
-    minimum = max(3, int(requested_secs / sample_interval_secs) - 1)
+    observed_secs = (workload_completed_ns - workload_started_ns) / 1e9
+    minimum = minimum_resource_samples(observed_secs, sample_interval_secs)
     if len(samples) < minimum:
         raise SustainedEvidenceError(f"only {len(samples)} resource samples, need at least {minimum}")
     for index, sample in enumerate(samples):
@@ -171,7 +216,7 @@ def validate_resource_samples(
         if index and sample["monotonic_ns"] <= samples[index - 1]["monotonic_ns"]:
             raise SustainedEvidenceError("resource sample timestamps must be strictly increasing")
     elapsed = (samples[-1]["monotonic_ns"] - workload_started_ns) / 1e9
-    if elapsed < requested_secs * 0.8:
+    if elapsed < requested_secs * REQUIRED_SAMPLE_COVERAGE:
         raise SustainedEvidenceError("last resource sample does not cover 80% of requested runtime")
     return samples
 
@@ -337,7 +382,7 @@ def run_sustained(
     print(f"Workload PID: {proc.pid}")
 
     # Step 4: Confirm child is alive after startup.
-    time.sleep(0.5)
+    time.sleep(STARTUP_SETTLE_SECS)
     if proc.poll() is not None:
         stdout_file.close()
         stderr_file.close()
@@ -495,6 +540,9 @@ def main() -> int:
         return 1
 
     try:
+        validate_sampling_schedule(
+            float(args.duration_seconds), args.sample_interval_seconds
+        )
         run_sustained(
             duration_secs=args.duration_seconds,
             sample_interval_secs=args.sample_interval_seconds,
