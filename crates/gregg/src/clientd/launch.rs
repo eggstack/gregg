@@ -565,7 +565,7 @@ impl UpdateQuiesce {
 /// is a failed launch, and the caller must be able to tell that apart from a
 /// successful one. `ready_timeout` is a parameter so the wait can be exercised
 /// without spending the production budget.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn spawn_and_confirm(
     config_path: &std::path::Path,
     identity: &ClientDaemonIdentity,

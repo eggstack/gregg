@@ -502,11 +502,7 @@ fn decode_octal_escape(chars: &[char], index: usize) -> Option<(char, usize)> {
 pub fn systemd_artifact_ownership(exe: &Path) -> (ArtifactOwnership, bool, Option<PathBuf>) {
     let unit_path = standard_systemd_unit_path();
     let unit_exists = unit_path.exists();
-    let active = if unit_exists || is_systemd_environment() {
-        systemd_is_active()
-    } else {
-        false
-    };
+    let active = (unit_exists || is_systemd_environment()) && systemd_is_active();
     let command = if unit_exists {
         fs::read_to_string(&unit_path).ok()
     } else if active {
@@ -1075,7 +1071,11 @@ mod tests {
         match err {
             InstallError::Permission { message } => assert_eq!(
                 message,
-                "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' uninstall"
+                if cfg!(windows) {
+                    r#"systemctl stop greggd was denied; rerun as root: run from an Administrator terminal/PowerShell: "/opt/My Tools/it's greggd" uninstall"#
+                } else {
+                    "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' uninstall"
+                }
             ),
             other => panic!("unexpected error: {other:?}"),
         }
@@ -1090,7 +1090,11 @@ mod tests {
         match err {
             InstallError::Permission { message } => assert_eq!(
                 message,
-                "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' --config '/opt/My Tools/custom config.toml' uninstall --purge"
+                if cfg!(windows) {
+                    r#"systemctl stop greggd was denied; rerun as root: run from an Administrator terminal/PowerShell: "/opt/My Tools/it's greggd" --config "/opt/My Tools/custom config.toml" uninstall --purge"#
+                } else {
+                    "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' --config '/opt/My Tools/custom config.toml' uninstall --purge"
+                }
             ),
             other => panic!("unexpected error: {other:?}"),
         }

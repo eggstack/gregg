@@ -857,6 +857,18 @@ fn wait_for_endpoint_absence(plan: &UninstallPlan) -> Result<(), UninstallError>
 /// answer (`Occupied`), a foreign peer (`NotGregg`), a timeout/read/protocol
 /// failure, and an unreadable config all fail closed with `UncertainStop`.
 fn verify_endpoint_absent(config_path: &Path, explicit: bool) -> Result<(), UninstallError> {
+    verify_endpoint_absent_with_probe(
+        config_path,
+        explicit,
+        crate::cli::probe_endpoint_absence_for_deletion,
+    )
+}
+
+fn verify_endpoint_absent_with_probe(
+    config_path: &Path,
+    explicit: bool,
+    probe: impl FnOnce(std::net::SocketAddr) -> crate::cli::EndpointAbsence,
+) -> Result<(), UninstallError> {
     let config = crate::cli::load_config(config_path, explicit).map_err(|error| {
         // Fail closed: an unreadable or removed config means the endpoint
         // cannot be probed at all. Assuming "stopped" here would unlink
@@ -869,7 +881,7 @@ fn verify_endpoint_absent(config_path: &Path, explicit: bool) -> Result<(), Unin
         }
     })?;
     let target = crate::cli::croncheck_target(&config);
-    match crate::cli::probe_endpoint_absence(target) {
+    match probe(target) {
         crate::cli::EndpointAbsence::Absent => Ok(()),
         crate::cli::EndpointAbsence::Occupied => Err(UninstallError::UncertainStop {
             message: "the daemon endpoint still answers before deletion; it may still be running"
@@ -1582,16 +1594,15 @@ mod tests {
         (dir, path)
     }
 
-    fn unused_loopback_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    }
-
     #[test]
     fn deletion_gate_proceeds_when_endpoint_refuses() {
-        let port = unused_loopback_port();
+        let port = 18301;
         let (dir, config) = gate_config(port);
-        verify_endpoint_absent(&config, true).expect("a connection refusal permits deletion");
+        verify_endpoint_absent_with_probe(&config, true, |target| {
+            assert_eq!(target, std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+            crate::cli::EndpointAbsence::Absent
+        })
+        .expect("a connection refusal permits deletion");
         let _ = std::fs::remove_dir_all(dir);
     }
 

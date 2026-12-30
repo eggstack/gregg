@@ -375,8 +375,19 @@ if (-not $GreggExePath) {
     Write-Host "13. Uninstalling greggd via the CLI (config preserved)..."
     Invoke-Greggd stop --config $ConfigPath
     Wait-ForServiceStatus -Status "Stopped"
-    & $InstalledExe uninstall --config $ConfigPath
-    if ($LASTEXITCODE -ne 0) { throw "greggd uninstall failed with exit code $LASTEXITCODE." }
+    $SavedRustLog = $env:RUST_LOG
+    try {
+        $env:RUST_LOG = "debug"
+        & $InstalledExe uninstall --config $ConfigPath
+        $UninstallExit = $LASTEXITCODE
+    } finally {
+        $env:RUST_LOG = $SavedRustLog
+    }
+    if ($UninstallExit -ne 0) {
+        Get-NetTCPConnection -LocalPort $WorkingPort -ErrorAction SilentlyContinue |
+            Select-Object LocalAddress, LocalPort, State, OwningProcess | Format-Table
+        throw "greggd uninstall failed with exit code $UninstallExit."
+    }
 
     $deadline = (Get-Date).AddSeconds(15)
     while ((Test-Path -LiteralPath $InstalledExe -PathType Leaf) -and ((Get-Date) -lt $deadline)) {
