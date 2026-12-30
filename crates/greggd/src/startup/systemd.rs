@@ -12,6 +12,7 @@ use super::method::{
 };
 use super::process::{run_bounded_command, MANAGER_COMMAND_TIMEOUT};
 use super::ArtifactOwnership;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self};
 use std::path::{Path, PathBuf};
@@ -37,18 +38,59 @@ pub fn systemd_unit_content(config_path: &Path) -> String {
     template
 }
 
-/// Quote a path for systemd `ExecStart`: bare when safe, otherwise
-/// double-quoted with backslash/quote escaping per systemd.syntax.
+/// Quote a path for systemd `ExecStart`.
+///
+/// The default config path stays byte-identical to the packaged unit
+/// (bare `/etc/gregg/greggd.toml`). Anything containing whitespace, control
+/// characters, or shell-quote-sensitive characters is double-quoted and
+/// encoded with systemd's reversible escapes: `%` and `$` are doubled
+/// because systemd expands specifiers and variables after unquoting,
+/// backslash and double quote are escaped, and control characters use the
+/// C escapes from `systemd.syntax`.
 fn systemd_quote_path(path: &Path) -> String {
     let s = path.to_string_lossy();
-    let needs_quote = s.is_empty()
-        || s.chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '\'' | ';' | '$' | '`'));
-    if !needs_quote {
-        return s.into_owned();
+    let escaped = systemd_escape_value(&s);
+    if systemd_needs_quote(&s) {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
     }
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+}
+
+fn systemd_needs_quote(value: &str) -> bool {
+    value.is_empty()
+        || !value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | ',')
+        })
+}
+
+fn systemd_escape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{b}' => out.push_str("\\v"),
+            '\u{c}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{code:04x}");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Unit template with the canonical `ExecStart` config path substituted at
@@ -118,40 +160,37 @@ pub(crate) fn systemd_is_active() -> bool {
     )
 }
 
-/// Parse the narrow `ExecStart` shape emitted by Gregg's unit. The parser
-/// intentionally rejects ambiguous lines instead of trying to understand
-/// arbitrary systemd syntax.
+/// Parse the narrow `ExecStart` shape emitted by Gregg's unit, or the
+/// structured value `systemctl show` prints for an already-loaded unit.
+///
+/// Unit-file text is decoded with systemd's quoting/C-escape rules and its
+/// literal `%%`/`$$` escapes; `systemctl show` output is already expanded, so
+/// its `path=` and `argv[]=` fields are unquoted/unescaped without specifier
+/// decoding. Anything ambiguous or malformed returns `None` so a hand-edited
+/// unit is preserved rather than claimed.
 pub fn parse_exec_start_target(text: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        return parse_systemctl_show_exec_start(trimmed);
+    }
     let value = text
         .lines()
-        .find_map(|line| line.trim().strip_prefix("ExecStart="))
-        .or_else(|| {
-            let trimmed = text.trim();
-            trimmed.starts_with('{').then_some(trimmed)
-        })?
+        .find_map(|line| line.trim().strip_prefix("ExecStart="))?
         .trim();
-    parse_command_target(value)
+    let tokens = tokenize_systemd_words(value)?;
+    let tokens: Vec<String> = tokens
+        .iter()
+        .map(|token| decode_unit_specifiers(token))
+        .collect();
+    command_target_from_tokens(&tokens)
 }
 
-fn parse_command_target(value: &str) -> Option<(PathBuf, Option<PathBuf>)> {
-    let command = value
-        .strip_prefix("{ path=")
-        .or_else(|| value.strip_prefix("{path="))
-        .unwrap_or(value);
-    let target = command
-        .split(|c: char| c.is_whitespace() || c == ';' || c == '}')
-        .next()?
-        .trim_matches('"')
-        .strip_prefix('-')
-        .unwrap_or(command.split_whitespace().next()?)
-        .trim_matches('"');
+fn command_target_from_tokens(tokens: &[String]) -> Option<(PathBuf, Option<PathBuf>)> {
+    let first = tokens.first()?;
+    let target = first.strip_prefix('-').unwrap_or(first);
     if target.is_empty() || target.contains('=') || !target.starts_with('/') {
         return None;
     }
-    let tokens: Vec<&str> = value
-        .split_whitespace()
-        .map(|token| token.trim_matches('"').trim_matches(';').trim_matches('}'))
-        .collect();
     let config = tokens
         .windows(2)
         .find(|pair| pair[0] == "--config")
@@ -159,6 +198,302 @@ fn parse_command_target(value: &str) -> Option<(PathBuf, Option<PathBuf>)> {
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
     Some((PathBuf::from(target), config))
+}
+
+fn parse_systemctl_show_exec_start(text: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?;
+    let mut path: Option<String> = None;
+    let mut argv: Option<Vec<String>> = None;
+    for field in split_show_fields(inner)? {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let (key, value) = field.split_once('=')?;
+        match key.trim() {
+            "path" => {
+                if path.is_some() {
+                    return None;
+                }
+                path = Some(decode_show_scalar(value.trim())?);
+            }
+            "argv[]" => {
+                if argv.is_some() {
+                    return None;
+                }
+                argv = Some(tokenize_systemd_words(value.trim())?);
+            }
+            _ => {}
+        }
+    }
+    let argv = argv.unwrap_or_default();
+    let target = match path {
+        Some(path) => path,
+        None => argv.first()?.clone(),
+    };
+    let target = target.strip_prefix('-').unwrap_or(&target);
+    if target.is_empty() || target.contains('=') || !target.starts_with('/') {
+        return None;
+    }
+    let config = argv
+        .windows(2)
+        .find(|pair| pair[0] == "--config")
+        .and_then(|pair| pair.get(1))
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    Some((PathBuf::from(target), config))
+}
+
+fn split_show_fields(inner: &str) -> Option<Vec<&str>> {
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, c) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quote == Some('\'') {
+            if c == '\'' {
+                quote = None;
+            }
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if c == active {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            ';' => {
+                fields.push(&inner[start..index]);
+                start = index + 1;
+            }
+            '{' | '}' => return None,
+            _ => {}
+        }
+    }
+    if escaped || quote.is_some() {
+        return None;
+    }
+    fields.push(&inner[start..]);
+    Some(fields)
+}
+
+/// Decode one quoted/escaped scalar value (used for the show `path=` field),
+/// preserving literal spaces in unquoted and quoted text.
+fn decode_show_scalar(value: &str) -> Option<String> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\'' => {
+                index += 1;
+                let start = index;
+                let mut closed = false;
+                while index < chars.len() {
+                    if chars[index] == '\'' {
+                        for c in &chars[start..index] {
+                            out.push(*c);
+                        }
+                        closed = true;
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                index += 1;
+                let mut closed = false;
+                while index < chars.len() {
+                    match chars[index] {
+                        '"' => {
+                            closed = true;
+                            index += 1;
+                            break;
+                        }
+                        '\\' => {
+                            index += 1;
+                            let (decoded, next) = decode_systemd_escape(&chars, index)?;
+                            out.push(decoded);
+                            index = next;
+                        }
+                        other => {
+                            out.push(other);
+                            index += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                index += 1;
+                let (decoded, next) = decode_systemd_escape(&chars, index)?;
+                out.push(decoded);
+                index = next;
+            }
+            other => {
+                out.push(other);
+                index += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn decode_unit_specifiers(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if (c == '%' || c == '$') && chars.get(index + 1) == Some(&c) {
+            out.push(c);
+            index += 2;
+        } else {
+            out.push(c);
+            index += 1;
+        }
+    }
+    out
+}
+
+/// Tokenize a systemd command line using systemd.syntax quoting: single
+/// quotes are literal, double quotes and unquoted text honor C escapes, and
+/// adjacent quoted/unquoted segments form one word. Unknown escapes and
+/// unterminated quotes are rejected rather than guessed.
+fn tokenize_systemd_words(input: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if c.is_whitespace() {
+            if started {
+                words.push(std::mem::take(&mut current));
+                started = false;
+            }
+            index += 1;
+        } else if c == '\'' {
+            started = true;
+            index += 1;
+            let mut closed = false;
+            while index < chars.len() {
+                if chars[index] == '\'' {
+                    closed = true;
+                    index += 1;
+                    break;
+                }
+                current.push(chars[index]);
+                index += 1;
+            }
+            if !closed {
+                return None;
+            }
+        } else if c == '"' {
+            started = true;
+            index += 1;
+            let mut closed = false;
+            while index < chars.len() {
+                match chars[index] {
+                    '"' => {
+                        closed = true;
+                        index += 1;
+                        break;
+                    }
+                    '\\' => {
+                        index += 1;
+                        let (decoded, next) = decode_systemd_escape(&chars, index)?;
+                        current.push(decoded);
+                        index = next;
+                    }
+                    other => {
+                        current.push(other);
+                        index += 1;
+                    }
+                }
+            }
+            if !closed {
+                return None;
+            }
+        } else if c == '\\' {
+            started = true;
+            index += 1;
+            let (decoded, next) = decode_systemd_escape(&chars, index)?;
+            current.push(decoded);
+            index = next;
+        } else {
+            started = true;
+            current.push(c);
+            index += 1;
+        }
+    }
+    if started {
+        words.push(current);
+    }
+    Some(words)
+}
+
+/// Decode one C escape from `systemd.syntax` after the backslash. Returns the
+/// decoded character and the next unread index.
+fn decode_systemd_escape(chars: &[char], index: usize) -> Option<(char, usize)> {
+    let c = *chars.get(index)?;
+    let simple = |decoded: char| Some((decoded, index + 1));
+    match c {
+        'a' => simple('\u{7}'),
+        'b' => simple('\u{8}'),
+        'f' => simple('\u{c}'),
+        'n' => simple('\n'),
+        'r' => simple('\r'),
+        't' => simple('\t'),
+        'v' => simple('\u{b}'),
+        '\\' => simple('\\'),
+        '"' => simple('"'),
+        '\'' => simple('\''),
+        's' => simple(' '),
+        'x' => decode_hex_escape(chars, index + 1, 2),
+        'u' => decode_hex_escape(chars, index + 1, 4),
+        'U' => decode_hex_escape(chars, index + 1, 8),
+        '0'..='7' => decode_octal_escape(chars, index),
+        _ => None,
+    }
+}
+
+fn decode_hex_escape(chars: &[char], index: usize, count: usize) -> Option<(char, usize)> {
+    let digits = chars.get(index..index + count)?;
+    let mut value = 0u32;
+    for &digit in digits {
+        value = value.checked_mul(16)?.checked_add(digit.to_digit(16)?)?;
+    }
+    Some((char::from_u32(value)?, index + count))
+}
+
+fn decode_octal_escape(chars: &[char], index: usize) -> Option<(char, usize)> {
+    let digits = chars.get(index..index + 3)?;
+    let mut value = 0u32;
+    for &digit in digits {
+        value = value.checked_mul(8)?.checked_add(digit.to_digit(8)?)?;
+    }
+    if value > 0xff {
+        return None;
+    }
+    Some((char::from_u32(value)?, index + 3))
 }
 
 /// Classify the canonical systemd artifact relative to `exe`. A present
@@ -668,5 +1003,180 @@ mod tests {
     fn malformed_exec_start_is_not_owned() {
         assert!(parse_exec_start_target("ExecStart=\n").is_none());
         assert!(parse_exec_start_target("ExecStart=not a command =").is_none());
+    }
+
+    #[test]
+    fn systemd_quoting_round_trips_special_paths_through_the_unit() {
+        for raw in [
+            "/srv/My Configs/greggd.toml",
+            "/srv/od\"d/greggd.toml",
+            "/srv/it's/greggd.toml",
+            "/srv/back\\slash/greggd.toml",
+            "/srv/100%/greggd.toml",
+            "/srv/$HOME/greggd.toml",
+            "/srv/a;b/greggd.toml",
+            "/srv/line\nbreak/greggd.toml",
+            "/srv/tab\there/greggd.toml",
+            "/srv/ctrl\u{1}char/greggd.toml",
+        ] {
+            let path = PathBuf::from(raw);
+            let content = systemd_unit_content(&path);
+            let (target, config) = parse_exec_start_target(&content)
+                .unwrap_or_else(|| panic!("rendered unit must parse for {raw:?}: {content}"));
+            assert_eq!(target, PathBuf::from("/usr/local/bin/greggd"));
+            assert_eq!(
+                config.as_deref(),
+                Some(path.as_path()),
+                "config round-trips for {raw:?}"
+            );
+        }
+        let quoted = systemd_unit_content(Path::new("/srv/100%/greggd.toml"));
+        assert!(
+            quoted.contains("%%"),
+            "literal percent is doubled: {quoted}"
+        );
+        let quoted = systemd_unit_content(Path::new("/srv/$HOME/greggd.toml"));
+        assert!(quoted.contains("$$"), "literal dollar is doubled: {quoted}");
+        let quoted = systemd_unit_content(Path::new("/srv/ctrl\u{1}char/greggd.toml"));
+        assert!(
+            quoted.contains("\\x01"),
+            "control char uses a C escape: {quoted}"
+        );
+    }
+
+    #[test]
+    fn exec_start_tokenizer_decodes_systemd_quotes_and_c_escapes() {
+        let cases = [
+            (
+                "/usr/local/bin/greggd run --config \"/srv/my config.toml\"",
+                PathBuf::from("/srv/my config.toml"),
+            ),
+            (
+                "'/usr/local/bin/greggd' run --config '/srv/single config.toml'",
+                PathBuf::from("/srv/single config.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/my\\sconfig.toml",
+                PathBuf::from("/srv/my config.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/\\x6dy.toml",
+                PathBuf::from("/srv/my.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/\\155y.toml",
+                PathBuf::from("/srv/my.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/\\u006dy.toml",
+                PathBuf::from("/srv/my.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config /srv/\\U0000006dy.toml",
+                PathBuf::from("/srv/my.toml"),
+            ),
+            (
+                r#"/usr/local/bin/greggd run --config "/srv/a\"b.toml""#,
+                PathBuf::from("/srv/a\"b.toml"),
+            ),
+            (
+                "/usr/local/bin/greggd run --config '/srv/a\\b.toml'",
+                PathBuf::from("/srv/a\\b.toml"),
+            ),
+            (
+                "-/usr/local/bin/greggd run --config /etc/gregg/greggd.toml",
+                PathBuf::from("/etc/gregg/greggd.toml"),
+            ),
+        ];
+        for (line, expected_config) in cases {
+            let text = format!("ExecStart={line}\n");
+            let (target, config) =
+                parse_exec_start_target(&text).unwrap_or_else(|| panic!("must parse: {line}"));
+            assert_eq!(target, PathBuf::from("/usr/local/bin/greggd"));
+            assert_eq!(config, Some(expected_config), "config for {line}");
+        }
+    }
+
+    #[test]
+    fn exec_start_tokenizer_rejects_malformed_input() {
+        for text in [
+            "ExecStart=\n",
+            "ExecStart=\"/usr/local/bin/greggd run --config /x\n",
+            "ExecStart='/usr/local/bin/greggd run --config /x\n",
+            "ExecStart=/usr/local/bin/greggd run --config /srv/\\q.toml\n",
+            "ExecStart=/usr/local/bin/greggd run --config /srv/trailing\\\n",
+            "ExecStart=/usr/local/bin/greggd=bad run --config /x\n",
+            "ExecStart=/usr/local/bin/greggd run --config /srv/\\xZZ.toml\n",
+            "ExecStart=/usr/local/bin/greggd run --config /srv/\\u12.toml\n",
+        ] {
+            assert!(
+                parse_exec_start_target(text).is_none(),
+                "must reject malformed input: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_show_output_honors_quotes_escapes_and_spaces() {
+        let parsed = parse_exec_start_target(
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config \"/srv/my config.toml\" ; ignore_errors=no ; status=0 }",
+        )
+        .expect("quoted argv parses");
+        assert_eq!(parsed.0, PathBuf::from("/usr/local/bin/greggd"));
+        assert_eq!(parsed.1, Some(PathBuf::from("/srv/my config.toml")));
+
+        let parsed = parse_exec_start_target(
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /srv/my\\x20config.toml ; }",
+        )
+        .expect("escaped argv parses");
+        assert_eq!(parsed.1, Some(PathBuf::from("/srv/my config.toml")));
+
+        let parsed = parse_exec_start_target(
+            "{ path=\"/srv/my greggd\" ; argv[]=\"/srv/my greggd\" run --config /etc/gregg/greggd.toml ; }",
+        )
+        .expect("quoted show path parses");
+        assert_eq!(parsed.0, PathBuf::from("/srv/my greggd"));
+        assert_eq!(parsed.1, Some(PathBuf::from("/etc/gregg/greggd.toml")));
+
+        let parsed = parse_exec_start_target(
+            "{ path=/srv/my greggd ; argv[]=/srv/my greggd run --config /etc/gregg/greggd.toml ; }",
+        )
+        .expect("unquoted show path with spaces parses");
+        assert_eq!(parsed.0, PathBuf::from("/srv/my greggd"));
+
+        let parsed = parse_exec_start_target(
+            "{ argv[]=/usr/local/bin/greggd run --config /etc/gregg/greggd.toml ; }",
+        )
+        .expect("argv fallback parses");
+        assert_eq!(parsed.0, PathBuf::from("/usr/local/bin/greggd"));
+        assert_eq!(parsed.1, Some(PathBuf::from("/etc/gregg/greggd.toml")));
+
+        let parsed = parse_exec_start_target(
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /srv/100%%/greggd.toml ; }",
+        )
+        .expect("show output parses");
+        assert_eq!(
+            parsed.1,
+            Some(PathBuf::from("/srv/100%%/greggd.toml")),
+            "already-expanded show output must not apply unit specifier decoding"
+        );
+    }
+
+    #[test]
+    fn structured_show_output_rejects_trailing_garbage_and_malformed_fields() {
+        for text in [
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /x ; } trailing",
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /x ; ",
+            "{ path=/usr/local/bin/greggd ; garbage ; }",
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config \"/unterminated ; }",
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /srv/\\q ; }",
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config /x ; nested={ ; }",
+            "{ path=/usr/local/bin/greggd ; path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd ; }",
+        ] {
+            assert!(
+                parse_exec_start_target(text).is_none(),
+                "must reject malformed show output: {text}"
+            );
+        }
     }
 }

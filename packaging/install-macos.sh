@@ -10,7 +10,7 @@
 # 2. Creates the configuration directory and default config.
 # 3. Installs the binary to /usr/local/bin.
 # 4. Installs the launchd plist.
-# 5. Bootstraps the service.
+# 5. Prints instructions to bootstrap the service.
 #
 # Idempotent: safe to rerun. Preserves existing configuration.
 

@@ -625,35 +625,51 @@ fn dispatch_daemon_startup(
             Ok(())
         }
         DaemonStartupCommand::Status => {
-            let step = startup::inspect_with(&target, method);
-            println!(
-                "client daemon startup: method {method}, artifact {}",
-                step.artifact.display()
-            );
-            println!("  state: {}", describe_action(step.action));
+            for entry in startup::inspect_all(&target) {
+                println!(
+                    "client daemon startup: method {}, artifact {}",
+                    entry.method,
+                    entry.step.artifact.display()
+                );
+                println!("  state: {}", describe_action(entry.step.action));
+            }
             Ok(())
         }
         DaemonStartupCommand::Remove => {
-            let step = startup::uninstall_with(&target, method)?;
-            println!(
-                "{}",
-                match step.action {
-                    startup::UninstallAction::RemoveOwned => format!(
-                        "removed Gregg's {method} startup entry at {}",
-                        step.artifact.display()
-                    ),
-                    startup::UninstallAction::AlreadyAbsent =>
-                        format!("no Gregg {method} startup entry was registered"),
-                    startup::UninstallAction::PreservedForeign => format!(
-                        "{} is not a Gregg entry and was left in place",
-                        step.artifact.display()
-                    ),
-                    startup::UninstallAction::PreservedUnknown => format!(
-                        "{} could not be parsed as a Gregg entry and was left in place",
-                        step.artifact.display()
-                    ),
+            let outcome = startup::uninstall_all(&target);
+            for removal in &outcome.removals {
+                if let Some(error) = &removal.error {
+                    println!(
+                        "failed to remove Gregg's {} startup entry at {}: {error}",
+                        removal.method,
+                        removal.step.artifact.display()
+                    );
+                    continue;
                 }
-            );
+                println!(
+                    "{}",
+                    match removal.step.action {
+                        startup::UninstallAction::RemoveOwned => format!(
+                            "removed Gregg's {} startup entry at {}",
+                            removal.method,
+                            removal.step.artifact.display()
+                        ),
+                        startup::UninstallAction::AlreadyAbsent =>
+                            format!("no Gregg {} startup entry was registered", removal.method),
+                        startup::UninstallAction::PreservedForeign => format!(
+                            "{} is not a Gregg entry and was left in place",
+                            removal.step.artifact.display()
+                        ),
+                        startup::UninstallAction::PreservedUnknown => format!(
+                            "{} could not be parsed as a Gregg entry and was left in place",
+                            removal.step.artifact.display()
+                        ),
+                    }
+                );
+            }
+            if let Some(error) = outcome.first_error {
+                return Err(Box::new(error));
+            }
             Ok(())
         }
     }
@@ -2467,6 +2483,27 @@ mod tests {
                 Some(EndpointError::ExplicitPortRequired)
             ),
             "URL without explicit port must trigger ExplicitPortRequired, got {result:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_add_rejects_bracketed_ipv6_url_without_port() {
+        let dir = tmp_dir("add_ipv6_url_no_port");
+        let path = dir.join("config.toml");
+        let store = ConfigStore::new(path);
+
+        let result = cmd_add(&store, "http://[::1]/", None, false);
+        assert!(
+            matches!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<EndpointError>()),
+                Some(EndpointError::ExplicitPortRequired)
+            ),
+            "bracketed IPv6 URL without port must trigger ExplicitPortRequired, got {result:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

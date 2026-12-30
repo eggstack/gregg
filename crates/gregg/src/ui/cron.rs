@@ -521,30 +521,45 @@ fn state_detail(job: &SchedulerJobV2) -> Option<String> {
 /// not merely ugly but false, and `— > 8.00` for a missing reading, which is not
 /// a comparison at all.
 ///
-/// So the load is only ever compared above the threshold in the one state where
-/// it *is* above it. A retained observation is labelled as the admission or last
-/// gate it was, and a missing one is always spelled unavailable — never zero, and
-/// never a numeric comparison.
+/// So the relation is computed from the actual observation and threshold for
+/// every state that carries a reading: a retained rejecting gate on an expired
+/// idle row renders `>`, never a fixed `<=`. A missing reading is always
+/// spelled unavailable — never zero, and never a numeric comparison.
 fn load_gate_label(job: &SchedulerJobV2) -> Option<String> {
     let gate: &SchedulerLoadGateV2 = job.load.as_ref()?;
     let window = inert(&gate.window);
     let max = format!("max {:.2}", gate.threshold);
     let unavailable = || format!("load{window} unavailable ({max})");
+    let relation = |observed: f32| {
+        if observed > gate.threshold {
+            ">"
+        } else {
+            "<="
+        }
+    };
     let mut text = match (job.state, gate.observed) {
-        // The only state where the reading really is above the threshold.
         (SchedulerJobStateV2::LoadHigh, Some(observed)) => {
-            format!("load{window} {observed:.2} > {:.2}", gate.threshold)
+            format!(
+                "load{window} {observed:.2} {} {:.2}",
+                relation(observed),
+                gate.threshold
+            )
         }
         // Admitted under the gate it was started with.
         (SchedulerJobStateV2::Running, Some(observed)) => {
-            format!("start load{window} {observed:.2} <= {:.2}", gate.threshold)
+            format!(
+                "start load{window} {observed:.2} {} {:.2}",
+                relation(observed),
+                gate.threshold
+            )
         }
         // Idle and slot-waiting rows carry the *previous* gate's observation.
         // "last gate" says so, rather than presenting an old reading as the
         // machine's current load.
         (SchedulerJobStateV2::Idle | SchedulerJobStateV2::WaitingForSlot, Some(observed)) => {
             format!(
-                "last gate load{window} {observed:.2} <= {:.2}",
+                "last gate load{window} {observed:.2} {} {:.2}",
+                relation(observed),
                 gate.threshold
             )
         }
@@ -1606,12 +1621,25 @@ mod tests {
     }
 
     #[test]
-    fn a_load_high_row_is_the_only_one_that_compares_above_the_threshold() {
+    fn a_load_high_row_compares_above_the_threshold() {
         let label =
             load_gate_label(&gated_job(SchedulerJobStateV2::LoadHigh, Some(9.24))).expect("gate");
         // The trailing retry context is a separate fact about the job; the
         // relation itself is what this test pins.
         assert!(label.starts_with("load15m 9.24 > 8.00"), "{label}");
+    }
+
+    #[test]
+    fn a_retained_rejecting_gate_compares_above_the_threshold_in_every_state() {
+        let idle =
+            load_gate_label(&gated_job(SchedulerJobStateV2::Idle, Some(9.24))).expect("gate");
+        assert_eq!(idle, "last gate load15m 9.24 > 8.00");
+        let running =
+            load_gate_label(&gated_job(SchedulerJobStateV2::Running, Some(9.24))).expect("gate");
+        assert_eq!(running, "start load15m 9.24 > 8.00");
+        let queued = load_gate_label(&gated_job(SchedulerJobStateV2::WaitingForSlot, Some(9.24)))
+            .expect("gate");
+        assert_eq!(queued, "last gate load15m 9.24 > 8.00");
     }
 
     #[test]

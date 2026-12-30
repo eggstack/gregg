@@ -387,9 +387,31 @@ impl EndpointSpec {
             return Self::parse(trimmed);
         }
 
-        let url = url::Url::parse(trimmed).map_err(|_| EndpointError::MalformedUrl {
-            input: trimmed.to_string(),
-        })?;
+        let scheme_end = trimmed.find("://").map_or(0, |index| index + 3);
+        let after_scheme = &trimmed[scheme_end..];
+        let authority_len = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_len];
+        let tail = &after_scheme[authority_len..];
+
+        let url = if let Ok(url) = url::Url::parse(trimmed) {
+            url
+        } else {
+            // WHATWG URL parsing rejects an IPv6 zone identifier inside
+            // brackets. Retry with the zone stripped from the raw authority
+            // so scheme, credentials, port, and path still validate; the raw
+            // authority keeps the zone for host extraction below.
+            let Some(probe_authority) = authority_without_bracket_zone(authority) else {
+                return Err(EndpointError::MalformedUrl {
+                    input: trimmed.to_string(),
+                });
+            };
+            let probe = format!("{}{}{}", &trimmed[..scheme_end], probe_authority, tail);
+            url::Url::parse(&probe).map_err(|_| EndpointError::MalformedUrl {
+                input: trimmed.to_string(),
+            })?
+        };
         let scheme = url.scheme();
         if !scheme.eq_ignore_ascii_case("http") {
             return Err(EndpointError::UnsupportedScheme {
@@ -398,10 +420,6 @@ impl EndpointSpec {
             });
         }
 
-        let authority = trimmed
-            .split_once("://")
-            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
-            .unwrap_or_default();
         if authority.contains('@') || !url.username().is_empty() || url.password().is_some() {
             return Err(EndpointError::HasCredentials {
                 input: trimmed.to_string(),
@@ -428,6 +446,12 @@ impl EndpointSpec {
             .port()
             .map(|port| port.to_string())
             .or_else(|| raw_authority_port(authority).map(std::string::ToString::to_string));
+        if explicit_port.is_none() && host.contains(':') {
+            // A bracketed IPv6 host without a port is a host-only spec with
+            // the default port (not a malformed bracket form), so add can
+            // report the missing explicit port cleanly.
+            return Self::parse_host_only(&authority_host);
+        }
         let canonical = match explicit_port {
             Some(port) => format!("{authority_host}:{port}"),
             None => authority_host,
@@ -575,6 +599,24 @@ pub(crate) fn normalize_host(host: &str) -> Result<String, EndpointError> {
     // the `cmd_add`/`cmd_remove` duplicate checks — see those sites for
     // the canonicalization rules.
     Ok(trimmed.to_string())
+}
+
+/// Strip a bracketed IPv6 zone identifier from a raw URL authority while
+/// preserving userinfo, port, and the rest of the authority.
+fn authority_without_bracket_zone(authority: &str) -> Option<String> {
+    let open = authority.find('[')?;
+    let close = authority[open + 1..].find(']')? + open + 1;
+    let bracket_host = &authority[open + 1..close];
+    let (address, zone) = bracket_host.split_once('%')?;
+    if zone.is_empty() || address.parse::<std::net::Ipv6Addr>().is_err() {
+        return None;
+    }
+    Some(format!(
+        "{}[{}]{}",
+        &authority[..open],
+        address,
+        &authority[close + 1..]
+    ))
 }
 
 fn raw_authority_host(authority: &str) -> Option<&str> {
@@ -818,6 +860,60 @@ mod tests {
         let spec = EndpointSpec::parse("[fe80::1%2525thfloor]:11310")
             .expect("endpoint with an encoded zone should parse");
         assert_eq!(spec.host, "fe80::1%2525thfloor");
+    }
+
+    #[test]
+    fn add_input_accepts_zoned_ipv6_http_urls() {
+        let encoded =
+            EndpointSpec::parse_add_input("http://[fe80::1%25eth0]:11310/v2/status?x=1#f")
+                .expect("zoned URL with explicit port");
+        assert_eq!(encoded.host, "fe80::1%25eth0");
+        assert_eq!(encoded.port, 11310);
+        assert!(encoded.port_was_explicit);
+
+        let default_port =
+            EndpointSpec::parse_add_input("http://[fe80::1%25eth0]/").expect("zoned default port");
+        assert_eq!(default_port.host, "fe80::1%25eth0");
+        assert_eq!(default_port.port, DEFAULT_PORT);
+        assert!(!default_port.port_was_explicit);
+
+        let bare =
+            EndpointSpec::parse_add_input("http://[fe80::1%eth0]:11310/").expect("bare zone URL");
+        assert_eq!(bare.host, "fe80::1%25eth0");
+        assert_eq!(bare.port, 11310);
+
+        let zone_25 = EndpointSpec::parse_add_input("http://[fe80::1%2525thfloor]:11310/")
+            .expect("zone starting with 25");
+        assert_eq!(zone_25.host, "fe80::1%2525thfloor");
+
+        assert!(matches!(
+            EndpointSpec::parse_add_input("https://[fe80::1%25eth0]:11310/"),
+            Err(EndpointError::UnsupportedScheme { .. })
+        ));
+        assert!(matches!(
+            EndpointSpec::parse_add_input("http://user:pass@[fe80::1%25eth0]:11310/"),
+            Err(EndpointError::HasCredentials { .. })
+        ));
+    }
+
+    #[test]
+    fn add_input_portless_bracketed_ipv6_uses_default_port() {
+        let spec = EndpointSpec::parse_add_input("http://[::1]/").expect("bracketed host URL");
+        assert_eq!(spec.host, "::1");
+        assert_eq!(spec.port, DEFAULT_PORT);
+        assert!(!spec.port_was_explicit);
+
+        let explicit =
+            EndpointSpec::parse_add_input("http://[::1]:11310/").expect("bracketed port URL");
+        assert_eq!(explicit.host, "::1");
+        assert_eq!(explicit.port, 11310);
+        assert!(explicit.port_was_explicit);
+
+        // The bare bracketed form remains a malformed parse outside add.
+        assert!(matches!(
+            EndpointSpec::parse("[::1]"),
+            Err(EndpointError::MalformedBrackets { .. })
+        ));
     }
 
     // --- Valid IPv6 parsing ---

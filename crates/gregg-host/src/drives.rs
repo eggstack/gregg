@@ -51,11 +51,12 @@ pub fn normalize_with_limits(
     });
     candidates.dedup_by(|left, right| left.identity == right.identity);
     candidates.sort_by(|left, right| left.name.cmp(&right.name));
-    // The v2 validator requires unique trimmed drive names. Selection on each
-    // platform should already resolve stacked mounts, but this is the shared
-    // wire boundary and must not emit a payload validation would reject.
+    // The v2 validator and the renderer's disk-I/O association both compare
+    // drive names exactly. Selection on each platform should already resolve
+    // stacked mounts, but this is the shared wire boundary and must not drop a
+    // distinct name the validator accepts and the renderer can display.
     let mut seen_names = HashSet::new();
-    candidates.retain(|candidate| seen_names.insert(candidate.name.trim().to_owned()));
+    candidates.retain(|candidate| seen_names.insert(candidate.name.clone()));
     candidates.truncate(limits.max_drive_entries);
 
     candidates
@@ -119,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn normalization_keeps_unique_trimmed_names() {
+    fn normalization_keeps_exact_distinct_names() {
         let candidates = vec![
             DriveCandidate {
                 identity: "first".to_string(),
@@ -130,14 +131,15 @@ mod tests {
             },
             DriveCandidate {
                 identity: "second".to_string(),
-                name: " /shared ".to_string(),
+                name: "/shared ".to_string(),
                 total_bytes: 10,
                 total_free_bytes: 5,
                 available_bytes: 5,
             },
         ];
         let normalized = normalize(candidates);
-        assert_eq!(normalized.len(), 1);
-        assert_eq!(normalized[0].name.trim(), "/shared");
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].name, "/shared");
+        assert_eq!(normalized[1].name, "/shared ");
     }
 }

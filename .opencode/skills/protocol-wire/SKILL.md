@@ -116,8 +116,9 @@ positive CPU frequency/capacities, and the loopback aggregate-member rule.
 
 Duplicate detection is hash-set based (linear over an attacker-sized
 collection) and per-entry violations are still reported after the
-`TooMany*` bound fires. A disk-I/O `drive_name` association must match a
-payload drive whenever `drives` is `Some`; an empty `Some([])` makes any
+`TooMany*` bound fires. Duplicate drive-name keys and disk-I/O `drive_name`
+associations compare exact strings (never trimmed). A disk-I/O `drive_name`
+association must match a payload drive whenever `drives` is `Some`; an empty `Some([])` makes any
 association dangling, and only `drives: None` skips the check. A drive with
 `total_bytes == 0` is a valid empty/placeholder volume unless it also claims
 non-zero `used_bytes`/`available_bytes`.
@@ -137,6 +138,18 @@ create/edit/start/cancel route exists. No configured jobs returns `200` with an
 empty document; a pre-feature daemon returns `404`, which the client reads as
 *observability unsupported*, not host offline.
 
+`validate_summary`/`validate_history` return `ValidationViolationScheduler`
+kinds: `UnsupportedSchemaVersion`, `TooManyJobs`, `TooManyRecords`,
+`FieldTooLong` (128-byte job-name and schedule bounds), `EmptyJobName`,
+`NonFiniteLoad`, `InconsistentLoadDecision` (`load_high` needs a finite observed
+strictly above threshold; `load_unavailable` carries no observed; deferred rows
+cannot be running and only deferred rows carry `next_retry_unix_ms`; retained
+gates on idle/running/slot-waiting rows are valid), `ConflictingChildStatus`
+(no exit code and signal together), `RunningTimestampMismatch`
+(`running_since_unix_ms` exactly on a running row), `StatusWithoutChild`,
+`DurationWithoutChild`, `NonMonotonicSequence`, `DuplicateJobName`,
+`TimestampOutOfRange`, `UnknownLoadWindow`.
+
 - Live state is an enum: `idle` | `waiting_for_slot` | `load_high` |
   `load_unavailable` | `running`. `load_unavailable` must carry no `observed`
   reading, and `waiting_for_slot` must never render as load-delayed.
@@ -146,7 +159,8 @@ empty document; a pre-feature daemon returns `404`, which the client reads as
 - Deduplication identity is `(SchedulerEpochV2, sequence)`. The epoch is a
   start timestamp plus an FNV-1a nonce; it is a dedup aid, never an auth token.
 - `history_revision` changes only when retained history changes, so a live
-  transition does not force a history refetch.
+  transition does not force a history refetch; with retention disabled (`0`),
+  `sequence` still advances but `history_revision` stays unchanged.
 - Published output is bounded in **JSON-escaped** bytes
   (`MAX_SCHEDULER_OUTPUT_TEXT_BYTES = 512`), not raw bytes, because
   `serde_json` renders a C0 byte as six. That makes the maximum history body a

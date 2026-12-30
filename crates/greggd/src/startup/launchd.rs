@@ -147,7 +147,7 @@ pub fn parse_program_arguments(text: &str) -> Option<(PathBuf, Option<PathBuf>)>
         .skip(1)
         .filter_map(|part| {
             part.split_once("</string>")
-                .map(|(value, _)| value.to_string())
+                .map(|(value, _)| xml_unescape(value))
         })
         .map(PathBuf::from)
         .collect();
@@ -182,15 +182,69 @@ pub fn launchd_artifact_ownership(exe: &Path) -> (ArtifactOwnership, bool, Optio
             None,
         );
     };
-    let Some((target, config)) = parse_program_arguments(&content) else {
-        return (ArtifactOwnership::Unknown, loaded, None);
+    let (ownership, config) = classify_launchd_content(&content, exe);
+    (ownership, loaded, config)
+}
+
+/// Classify plist content relative to `exe`, returning its config argument.
+/// Pure, so ownership round-trips can be tested without the real plist path.
+fn classify_launchd_content(text: &str, exe: &Path) -> (ArtifactOwnership, Option<PathBuf>) {
+    let Some((target, config)) = parse_program_arguments(text) else {
+        return (ArtifactOwnership::Unknown, None);
     };
     let ownership = if gregg_update::uninstall::paths_equivalent(&target, exe) {
         ArtifactOwnership::Owned
     } else {
         ArtifactOwnership::Foreign
     };
-    (ownership, loaded, config)
+    (ownership, config)
+}
+
+/// Decode the five XML predefined entities and decimal/hex numeric character
+/// references; unknown entities are preserved literally.
+fn xml_unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let after = &rest[index + 1..];
+        if let Some((decoded, consumed)) = decode_xml_entity(after) {
+            out.push(decoded);
+            rest = &after[consumed..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_xml_entity(after: &str) -> Option<(char, usize)> {
+    let semicolon = after.find(';')?;
+    let name = &after[..semicolon];
+    let decoded = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ => {
+            if let Some(digits) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return None;
+                }
+                char::from_u32(u32::from_str_radix(digits, 16).ok()?)?
+            } else {
+                let digits = name.strip_prefix('#')?;
+                if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                char::from_u32(digits.parse::<u32>().ok()?)?
+            }
+        }
+    };
+    Some((decoded, semicolon + 1))
 }
 
 // ── Launchd installation ──────────────────────────────────────────────────
@@ -578,5 +632,33 @@ mod tests {
     #[test]
     fn malformed_program_arguments_are_unknown() {
         assert!(parse_program_arguments("<key>ProgramArguments</key><array></array>").is_none());
+    }
+
+    #[test]
+    fn rendered_plist_round_trips_xml_entities_to_ownership() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let config =
+            Path::new("/Library/Application Support/A&B <gregg> \"quoted\" 'single'/greggd.toml");
+        let content = launchd_plist_content(config);
+        assert!(content.contains("&amp;"), "{content}");
+        assert!(content.contains("&lt;"), "{content}");
+        assert!(content.contains("&gt;"), "{content}");
+        assert!(content.contains("&quot;"), "{content}");
+        assert!(content.contains("&apos;"), "{content}");
+        let (ownership, parsed_config) = classify_launchd_content(&content, exe);
+        assert_eq!(ownership, ArtifactOwnership::Owned);
+        assert_eq!(parsed_config.as_deref(), Some(config));
+    }
+
+    #[test]
+    fn numeric_xml_entities_decode_and_unknown_entities_are_preserved() {
+        let plist = "<key>ProgramArguments</key><array><string>/usr/local/bin/greggd</string><string>run</string><string>--config</string><string>/tmp/a&#38;b&#x3C;c&#X3E;d&quot;e&apos;f&unknown;g</string></array>";
+        let (target, config) = parse_program_arguments(plist).expect("numeric entities parse");
+        assert_eq!(target, PathBuf::from("/usr/local/bin/greggd"));
+        assert_eq!(
+            config,
+            Some(PathBuf::from("/tmp/a&b<c>d\"e'f&unknown;g")),
+            "numeric refs decode and unknown entities stay literal"
+        );
     }
 }

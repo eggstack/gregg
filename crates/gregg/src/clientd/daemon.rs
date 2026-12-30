@@ -4,6 +4,7 @@
 //! Fan-out and failure semantics are governed by `architecture/gregg-client.md`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use crate::clientd::protocol::{
 use crate::clientd::snapshot::FrontendSnapshot;
 use crate::config::{ConfigError, ConfigStore};
 use crate::eggpool::{self, EggpoolDesiredState, EggpoolPeriod};
-use crate::scheduler::SchedulerCommand;
+use crate::scheduler::{PollSettings, SchedulerCommand, SchedulerReload};
 use crate::state::{
     now_unix_ms, CronIntent, CronIntents, EggpoolIntent, EggpoolIntents, FleetState,
 };
@@ -127,6 +128,8 @@ struct Hub {
     /// Wakes the scheduler worker when the endpoint list changes, so a newly
     /// added system is observed without waiting out the whole interval.
     cron_reload: Arc<Notify>,
+    /// Shared request deadline for the cron worker, updated by config reload.
+    cron_timeout: Arc<AtomicU64>,
     /// Config identity this daemon serves.
     daemon_id: String,
     /// Fires when a frontend asks the daemon to stop.
@@ -232,7 +235,8 @@ pub async fn run_daemon(
     let config_path = store.path().to_path_buf();
     let mut fleet = FleetState::from_config(&config);
 
-    let timeout = Duration::from_millis(config.request_timeout_ms);
+    let request_timeout_ms = config.request_timeout_ms;
+    let timeout = Duration::from_millis(request_timeout_ms);
     let refresh = Duration::from_secs(config.refresh_seconds);
     let max_concurrent = config.max_concurrent_requests as usize;
     let endpoints: Vec<crate::endpoint::Endpoint> = config
@@ -276,6 +280,7 @@ pub async fn run_daemon(
     let (cron_tx, mut cron_rx) = mpsc::channel(CRON_CHANNEL_CAPACITY);
     let cron_endpoints = Arc::new(Mutex::new(endpoints));
     let cron_reload = Arc::new(Notify::new());
+    let cron_timeout = Arc::new(AtomicU64::new(request_timeout_ms));
 
     let hub = Arc::new(Hub {
         snapshots,
@@ -284,6 +289,7 @@ pub async fn run_daemon(
         cron_intents: Arc::new(Mutex::new(CronIntents::default())),
         cron_endpoints: Arc::clone(&cron_endpoints),
         cron_reload: Arc::clone(&cron_reload),
+        cron_timeout: Arc::clone(&cron_timeout),
         daemon_id: identity.id().to_owned(),
         shutdown: tasks.clone(),
     });
@@ -303,12 +309,13 @@ pub async fn run_daemon(
 
     // The scheduler plane runs whether or not a TUI is attached, because
     // continuous background observation is the point of the architecture.
-    let cron_task = tokio::spawn(crate::clientd::cron::CronWorker::new(timeout).run(
-        cron_endpoints,
-        cron_reload,
-        cron_tx,
-        tasks.clone(),
-    ));
+    let cron_task = tokio::spawn(
+        crate::clientd::cron::CronWorker::with_timeout_handle(
+            request_timeout_ms,
+            Arc::clone(&cron_timeout),
+        )
+        .run(cron_endpoints, cron_reload, cron_tx, tasks.clone()),
+    );
 
     let mut engine = Engine {
         // The initial document was already published at generation 1 below, so
@@ -401,9 +408,11 @@ impl Hub {
     }
 }
 
-/// The live `EggPool` worker together with the entry it was spawned for.
+/// The live `EggPool` worker together with the entry and timeout it was
+/// spawned for.
 struct EggpoolWorkerHandle {
     endpoint: crate::config::EggpoolEntry,
+    timeout: Duration,
     control: eggpool::EggpoolControl,
 }
 
@@ -444,14 +453,15 @@ struct Engine {
     /// frontend-supplied one, so no frontend can redirect the daemon onto a
     /// different configuration.
     store: ConfigStore,
-    /// The newest endpoint replacement the bounded scheduler channel refused.
+    /// The newest endpoint replacement and polling settings the bounded
+    /// scheduler channel refused.
     ///
     /// Retained rather than dropped: a config reload must eventually reach the
     /// poll task even when a generation is in flight and the channel is full.
-    /// Only the latest list matters, so a newer refused replacement supersedes
-    /// an older one, and engine turns retry delivery until a slot opens or the
+    /// Only the latest reload matters, so a newer refused reload supersedes an
+    /// older one, and engine turns retry delivery until a slot opens or the
     /// channel closes.
-    pending_scheduler_replacement: Option<Vec<crate::endpoint::Endpoint>>,
+    pending_scheduler_replacement: Option<SchedulerReload>,
 }
 
 impl Engine {
@@ -746,7 +756,13 @@ impl Engine {
         eggpool_results: &mut Option<mpsc::Receiver<eggpool::EggpoolResult>>,
     ) {
         let wanted = fleet.eggpool.as_ref().map(|state| state.endpoint.clone());
-        if self.eggpool_worker.as_ref().map(|w| &w.endpoint) == wanted.as_ref() {
+        let timeout = self.eggpool_client.timeout();
+        if self
+            .eggpool_worker
+            .as_ref()
+            .map(|w| (&w.endpoint, w.timeout))
+            == wanted.as_ref().map(|entry| (entry, timeout))
+        {
             return;
         }
         self.eggpool_worker = None;
@@ -760,6 +776,7 @@ impl Engine {
         *eggpool_results = Some(worker.results);
         self.eggpool_worker = Some(EggpoolWorkerHandle {
             endpoint: entry,
+            timeout,
             control: worker.control,
         });
     }
@@ -870,9 +887,9 @@ impl Engine {
     fn request_scheduler_replacement(
         &mut self,
         scheduler_tx: &mpsc::Sender<SchedulerCommand>,
-        endpoints: Vec<crate::endpoint::Endpoint>,
+        reload: SchedulerReload,
     ) {
-        self.pending_scheduler_replacement = Some(endpoints);
+        self.pending_scheduler_replacement = Some(reload);
         self.flush_pending_scheduler_replacement(scheduler_tx);
     }
 
@@ -885,13 +902,13 @@ impl Engine {
         &mut self,
         scheduler_tx: &mpsc::Sender<SchedulerCommand>,
     ) {
-        let Some(endpoints) = self.pending_scheduler_replacement.take() else {
+        let Some(reload) = self.pending_scheduler_replacement.take() else {
             return;
         };
-        if let Err(mpsc::error::TrySendError::Full(SchedulerCommand::ReplaceEndpoints(endpoints))) =
-            scheduler_tx.try_send(SchedulerCommand::ReplaceEndpoints(endpoints))
+        if let Err(mpsc::error::TrySendError::Full(SchedulerCommand::Reload(reload))) =
+            scheduler_tx.try_send(SchedulerCommand::Reload(reload))
         {
-            self.pending_scheduler_replacement = Some(endpoints);
+            self.pending_scheduler_replacement = Some(reload);
         }
     }
 
@@ -909,6 +926,10 @@ impl Engine {
                     .iter()
                     .map(crate::config::SystemEntry::to_endpoint)
                     .collect();
+                let request_timeout = Duration::from_millis(config.request_timeout_ms);
+                if self.eggpool_client.timeout() != request_timeout {
+                    self.eggpool_client = eggpool::EggpoolClient::new(request_timeout);
+                }
                 fleet.reconcile_systems(&config);
                 match config.eggpool.clone() {
                     Some(entry) => fleet.adopt_eggpool_endpoint(entry),
@@ -933,11 +954,26 @@ impl Engine {
                 *hub.cron_endpoints
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = for_cron;
+                // Publish the new deadline before waking the worker so its
+                // next read uses the reloaded configuration.
+                hub.cron_timeout
+                    .store(config.request_timeout_ms, Ordering::SeqCst);
                 hub.cron_reload.notify_one();
+                let settings = PollSettings {
+                    refresh_interval: Duration::from_secs(config.refresh_seconds),
+                    request_timeout,
+                    max_concurrent: config.max_concurrent_requests as usize,
+                };
                 // Accepted config that changes endpoints polls immediately
                 // rather than waiting out the remaining cadence. A refused
                 // replacement is retained and retried on later engine turns.
-                self.request_scheduler_replacement(scheduler_tx, endpoints);
+                self.request_scheduler_replacement(
+                    scheduler_tx,
+                    SchedulerReload {
+                        endpoints,
+                        settings,
+                    },
+                );
                 (true, None)
             }
             Err(error) => {
@@ -2228,7 +2264,7 @@ mod tests {
     };
     use super::*;
     use crate::clientd::frontend::FrontendLink;
-    use crate::config::SystemEntry;
+    use crate::config::{Config, SystemEntry};
     use std::time::Duration;
 
     /// A full scheduler channel must not stall the engine's own work.
@@ -2239,6 +2275,7 @@ mod tests {
     /// parked the single engine task, freezing every attached TUI and leaving a
     /// `Shutdown` unread for the rest of the generation.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_full_scheduler_channel_does_not_stop_the_reload_path() {
         let dir = TempDir::new("scheduler-backpressure");
         let store = write_single_system_config(&dir, 1);
@@ -2258,6 +2295,7 @@ mod tests {
             cron_intents: Arc::new(Mutex::new(CronIntents::default())),
             cron_endpoints: Arc::new(Mutex::new(Vec::new())),
             cron_reload: Arc::new(Notify::new()),
+            cron_timeout: Arc::new(AtomicU64::new(1000)),
             daemon_id: "test".to_owned(),
             shutdown: CancellationToken::new(),
         });
@@ -2306,9 +2344,22 @@ mod tests {
             engine.pending_scheduler_replacement.is_some(),
             "the refused endpoint replacement is retained"
         );
-        engine.request_scheduler_replacement(&scheduler_tx, Vec::new());
+        engine.request_scheduler_replacement(
+            &scheduler_tx,
+            SchedulerReload {
+                endpoints: Vec::new(),
+                settings: PollSettings {
+                    refresh_interval: Duration::from_secs(1),
+                    request_timeout: Duration::from_secs(1),
+                    max_concurrent: 1,
+                },
+            },
+        );
         assert_eq!(
-            engine.pending_scheduler_replacement.as_ref().map(Vec::len),
+            engine
+                .pending_scheduler_replacement
+                .as_ref()
+                .map(|reload| reload.endpoints.len()),
             Some(0),
             "a newer refused replacement supersedes the older one"
         );
@@ -2324,8 +2375,8 @@ mod tests {
             .try_recv()
             .expect("the retained replacement is delivered once a slot opens")
         {
-            SchedulerCommand::ReplaceEndpoints(replacement) => assert!(
-                replacement.is_empty(),
+            SchedulerCommand::Reload(reload) => assert!(
+                reload.endpoints.is_empty(),
                 "the newest replacement is the one delivered"
             ),
             SchedulerCommand::Refresh => panic!("expected a replacement, got Refresh"),
@@ -2376,6 +2427,7 @@ mod tests {
             cron_intents: Arc::new(Mutex::new(CronIntents::default())),
             cron_endpoints: Arc::new(Mutex::new(Vec::new())),
             cron_reload: Arc::new(Notify::new()),
+            cron_timeout: Arc::new(AtomicU64::new(1000)),
             daemon_id: "test".to_owned(),
             shutdown: CancellationToken::new(),
         });
@@ -2390,6 +2442,7 @@ mod tests {
             converged: None,
             eggpool_worker: Some(EggpoolWorkerHandle {
                 endpoint: entry,
+                timeout: Duration::from_secs(1),
                 control: worker.control,
             }),
             eggpool_client: eggpool::EggpoolClient::new(Duration::from_secs(1)),
@@ -2459,6 +2512,7 @@ mod tests {
             cron_intents: Arc::new(Mutex::new(CronIntents::default())),
             cron_endpoints: Arc::new(Mutex::new(Vec::new())),
             cron_reload: Arc::new(Notify::new()),
+            cron_timeout: Arc::new(AtomicU64::new(1000)),
             daemon_id: "test".to_owned(),
             shutdown: CancellationToken::new(),
         });
@@ -2496,6 +2550,7 @@ mod tests {
             converged: None,
             eggpool_worker: Some(EggpoolWorkerHandle {
                 endpoint: entry,
+                timeout: Duration::from_secs(1),
                 control: worker.control,
             }),
             eggpool_client: eggpool::EggpoolClient::new(Duration::from_secs(1)),
@@ -3223,6 +3278,7 @@ mod tests {
             cron_intents: Arc::new(Mutex::new(CronIntents::default())),
             cron_endpoints: Arc::new(Mutex::new(Vec::new())),
             cron_reload: Arc::new(Notify::new()),
+            cron_timeout: Arc::new(AtomicU64::new(1000)),
             daemon_id: "test".to_owned(),
             shutdown: CancellationToken::new(),
         });
@@ -4042,6 +4098,7 @@ mod tests {
             cron_intents: Arc::new(Mutex::new(CronIntents::default())),
             cron_endpoints: Arc::new(Mutex::new(Vec::new())),
             cron_reload: Arc::new(Notify::new()),
+            cron_timeout: Arc::new(AtomicU64::new(1000)),
             daemon_id: "test".to_owned(),
             shutdown: CancellationToken::new(),
         });
@@ -4118,6 +4175,7 @@ mod tests {
             cron_intents: Arc::new(Mutex::new(CronIntents::default())),
             cron_endpoints: Arc::new(Mutex::new(Vec::new())),
             cron_reload: Arc::new(Notify::new()),
+            cron_timeout: Arc::new(AtomicU64::new(1000)),
             daemon_id: "test".to_owned(),
             shutdown: CancellationToken::new(),
         });
@@ -4277,6 +4335,271 @@ mod tests {
             "a new window must be observable as Refreshing immediately: {eggpool:?}"
         );
         running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn eggpool_worker_respawns_only_when_endpoint_or_timeout_changes() {
+        let dir = TempDir::new("eggpool-timeout-reload");
+        let store = write_empty_config(&dir);
+        let entry = crate::config::EggpoolEntry {
+            id: "pool".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            scheme: crate::config::EggpoolScheme::Http,
+            name: None,
+            api_key_env: None,
+        };
+        let mut config = store.load_existing().expect("loads");
+        config.eggpool = Some(entry);
+        store.write(&config).expect("writes");
+        let fleet = FleetState::from_config(&config);
+        let tasks = CancellationToken::new();
+        let mut results = None;
+        let mut engine = Engine {
+            generation: 0,
+            converged: None,
+            eggpool_worker: None,
+            eggpool_client: eggpool::EggpoolClient::new(Duration::from_secs(1)),
+            cron_dirty: false,
+            cron_revision: 0,
+            store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
+        };
+
+        engine.sync_eggpool_worker(&fleet, &tasks, &mut results);
+        assert!(results.is_some(), "the configured worker is spawned");
+        assert_eq!(
+            engine.eggpool_worker.as_ref().map(|w| w.timeout),
+            Some(Duration::from_secs(1))
+        );
+
+        let converged = EggpoolDesiredState {
+            active: false,
+            period: EggpoolPeriod::Hour,
+            generation: 1,
+        };
+        engine.converged = Some(converged);
+        engine.sync_eggpool_worker(&fleet, &tasks, &mut results);
+        assert_eq!(
+            engine.converged,
+            Some(converged),
+            "an unchanged timeout must not respawn the worker"
+        );
+
+        engine.eggpool_client = eggpool::EggpoolClient::new(Duration::from_secs(3));
+        engine.sync_eggpool_worker(&fleet, &tasks, &mut results);
+        assert!(
+            engine.converged.is_none(),
+            "a timeout change respawns the worker and clears the converged memo"
+        );
+        assert_eq!(
+            engine.eggpool_worker.as_ref().map(|w| w.timeout),
+            Some(Duration::from_secs(3))
+        );
+        tasks.cancel();
+    }
+
+    #[test]
+    fn reload_hot_applies_polling_settings_and_cron_timeout() {
+        let dir = TempDir::new("reload-hot-settings");
+        let store = ConfigStore::new(dir.config_path());
+        let config = Config {
+            refresh_seconds: 7,
+            request_timeout_ms: 2_500,
+            max_concurrent_requests: 3,
+            systems: vec![SystemEntry {
+                id: "sys-a".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: 1,
+                name: Some("remote".to_owned()),
+            }],
+            ..Config::default()
+        };
+        store.write(&config).expect("writes config");
+        let (snapshots, _) = watch::channel(
+            encode_document(
+                &FleetState::from_config(&config),
+                1,
+                &CronIntents::default(),
+            )
+            .expect("encodes"),
+        );
+        let (requests, _request_rx) = mpsc::channel(1);
+        let cron_timeout = Arc::new(AtomicU64::new(1_000));
+        let hub = Arc::new(Hub {
+            snapshots,
+            requests,
+            intents: Arc::new(Mutex::new(EggpoolIntents::default())),
+            cron_intents: Arc::new(Mutex::new(CronIntents::default())),
+            cron_endpoints: Arc::new(Mutex::new(Vec::new())),
+            cron_reload: Arc::new(Notify::new()),
+            cron_timeout: Arc::clone(&cron_timeout),
+            daemon_id: "test".to_owned(),
+            shutdown: CancellationToken::new(),
+        });
+        let mut fleet = FleetState::from_config(&config);
+        let mut engine = Engine {
+            generation: 0,
+            converged: None,
+            eggpool_worker: None,
+            eggpool_client: eggpool::EggpoolClient::new(Duration::from_secs(1)),
+            cron_dirty: false,
+            cron_revision: 0,
+            store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
+        };
+        let (scheduler_tx, mut scheduler_rx) = mpsc::channel::<SchedulerCommand>(4);
+
+        let (accepted, detail) = engine.reload_config(&mut fleet, &hub, &scheduler_tx);
+        assert!(accepted, "reload succeeds: {detail:?}");
+        match scheduler_rx
+            .try_recv()
+            .expect("the reload command is delivered immediately")
+        {
+            SchedulerCommand::Reload(reload) => {
+                assert_eq!(reload.endpoints.len(), 1);
+                assert_eq!(reload.settings.refresh_interval, Duration::from_secs(7));
+                assert_eq!(
+                    reload.settings.request_timeout,
+                    Duration::from_millis(2_500)
+                );
+                assert_eq!(reload.settings.max_concurrent, 3);
+            }
+            SchedulerCommand::Refresh => panic!("expected a reload, got Refresh"),
+        }
+        assert_eq!(cron_timeout.load(Ordering::SeqCst), 2_500);
+        assert_eq!(
+            engine.eggpool_client.timeout(),
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            hub.cron_endpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reload_applies_cron_history_depths_and_shrinks_retained_records() {
+        use gregg_protocol::{
+            SchedulerEpochV2, SchedulerHistoryV2, SchedulerJobHistoryV2, SchedulerOutcomeV2,
+            SchedulerOutputV2, SchedulerRunRecordV2,
+        };
+        let dir = TempDir::new("reload-cron-depths");
+        let store = ConfigStore::new(dir.config_path());
+        let mut config = Config {
+            cron: crate::config::CronConfig {
+                display_history: 4,
+                cache_history: 5,
+            },
+            systems: vec![SystemEntry {
+                id: "sys-a".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: 1,
+                name: None,
+            }],
+            ..Config::default()
+        };
+        store.write(&config).expect("writes");
+        let mut fleet = FleetState::from_config(&config);
+        let epoch = SchedulerEpochV2 {
+            started_at_unix_ms: 1_000,
+            nonce: 7,
+        };
+        let record = |sequence: u64| SchedulerRunRecordV2 {
+            sequence,
+            scheduled_unix_ms: 1_700_000_000_000 + sequence,
+            started_unix_ms: Some(1_700_000_000_500 + sequence),
+            finished_unix_ms: 1_700_000_001_000 + sequence,
+            outcome: SchedulerOutcomeV2::Success,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(500),
+            delay_ms: 0,
+            coalesced: false,
+            stdout: SchedulerOutputV2::new(String::new(), false),
+            stderr: SchedulerOutputV2::new(String::new(), false),
+        };
+        fleet.cron.apply_history(
+            "sys-a",
+            &SchedulerHistoryV2 {
+                schema_version: 2,
+                generated_at_unix_ms: 1_700_000_000_000,
+                epoch,
+                history_revision: 1,
+                jobs: vec![SchedulerJobHistoryV2 {
+                    name: "backup".to_owned(),
+                    records: (1..=5).map(record).collect(),
+                }],
+            },
+        );
+        assert_eq!(
+            fleet
+                .cron
+                .system("sys-a")
+                .expect("system")
+                .job_records("backup")
+                .len(),
+            5,
+            "the initial cache depth retains all five records"
+        );
+        assert_eq!(fleet.cron_display_history, 4);
+
+        let (snapshots, _) =
+            watch::channel(encode_document(&fleet, 1, &CronIntents::default()).expect("encodes"));
+        let (requests, _request_rx) = mpsc::channel(1);
+        let hub = Arc::new(Hub {
+            snapshots,
+            requests,
+            intents: Arc::new(Mutex::new(EggpoolIntents::default())),
+            cron_intents: Arc::new(Mutex::new(CronIntents::default())),
+            cron_endpoints: Arc::new(Mutex::new(Vec::new())),
+            cron_reload: Arc::new(Notify::new()),
+            cron_timeout: Arc::new(AtomicU64::new(1_000)),
+            daemon_id: "test".to_owned(),
+            shutdown: CancellationToken::new(),
+        });
+        let mut engine = Engine {
+            generation: 0,
+            converged: None,
+            eggpool_worker: None,
+            eggpool_client: eggpool::EggpoolClient::new(Duration::from_secs(1)),
+            cron_dirty: false,
+            cron_revision: 0,
+            store: ConfigStore::new(dir.config_path()),
+            pending_scheduler_replacement: None,
+        };
+        config.cron = crate::config::CronConfig {
+            display_history: 2,
+            cache_history: 2,
+        };
+        store.write(&config).expect("writes narrower depths");
+        let (scheduler_tx, _scheduler_rx) = mpsc::channel::<SchedulerCommand>(4);
+        let (accepted, detail) = engine.reload_config(&mut fleet, &hub, &scheduler_tx);
+        assert!(accepted, "reload succeeds: {detail:?}");
+        assert_eq!(fleet.cron_display_history, 2);
+        assert_eq!(fleet.cron.per_job(), 2);
+        let retained: Vec<u64> = fleet
+            .cron
+            .system("sys-a")
+            .expect("system")
+            .job_records("backup")
+            .iter()
+            .map(|record| record.record.sequence)
+            .collect();
+        assert_eq!(
+            retained,
+            vec![4, 5],
+            "the oldest retained records shrink away"
+        );
+        let published = fleet.to_dto(std::time::Instant::now(), 1_700_000_002_000, 2);
+        assert_eq!(
+            published.cron_display_history, 2,
+            "the published document carries the reloaded display depth"
+        );
     }
 }
 

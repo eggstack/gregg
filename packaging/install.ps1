@@ -281,7 +281,9 @@ function Invoke-CargoFallback {
         if ($StrippedVersion) {
             $cargoArgs += @("--version", "=$StrippedVersion")
         }
-        $cargoArgs += @("--root", $CargoRoot, $Program)
+        # Start-Process joins ArgumentList with spaces without quoting elements,
+        # so a staging root containing spaces must carry its own quotes.
+        $cargoArgs += @("--root", "`"$CargoRoot`"", $Program)
 
         Write-Host "No prebuilt $Program asset for $($Target ? $Target : 'unknown'); building from source (staged): cargo $($cargoArgs -join ' ')"
         $proc = Start-Process -FilePath "cargo" -ArgumentList $cargoArgs -NoNewWindow -Wait -PassThru

@@ -55,10 +55,18 @@ service lifecycle. For platform metric collection itself, use the
   Never add an implicit shell, secret
   environment map, missed-job replay, remote execution route, or sandbox
   weakening. Unix root requires the explicit `allow_privileged_jobs` opt-in;
-  Windows rejects load-gated jobs. Configuration validation rejects a schedule
-  that no Gregorian date can satisfy (for example `0 0 31 2 *`) before the
-  listener binds; a later schedule-arithmetic failure propagates to the
+  Windows rejects load-gated jobs. Configuration validation bounds each
+  schedule to 128 raw UTF-8 bytes and 128 JSON-escaped bytes, and rejects a
+  schedule that no Gregorian date can satisfy (for example `0 0 31 2 *`) before
+  the listener binds — Vixie day semantics: explicit non-wildcard
+  day-of-month/day-of-week match OR, while a wildcard day field (including
+  `*/n`) intersects. A later schedule-arithmetic failure propagates to the
   scheduler's fatal task boundary instead of substituting a fallback date.
+  Every tick refreshes every pending occurrence's load gate before slot
+  selection (and for the chosen winner); selection requires an unexpired
+  `retry_at` and a non-delaying gate, and publication derives state/load/retry
+  from that current gate relation so no stale past retry or load-delayed label
+  on a slot-waiting job is published.
 - Scheduler observability is **additive, read-only, and never merged into
   `/v2/status`**. `GET/HEAD /v2/scheduler` and `GET/HEAD /v2/scheduler/history`
   are the only scheduler routes; other methods are 405 and anything else under a
@@ -69,8 +77,9 @@ service lifecycle. For platform metric collection itself, use the
   serving already-serialized bytes — no serialization, no awaiting mutation, no
   scheduler lock held across an await, no config/telemetry/process access.
   History is memory-only (`scheduler_history_limit`, default 5, hard max 10,
-  `0` = no retention) with no file, database, or replay. `spawn_failed` and
-  `load_expired` are terminal records, not omissions.
+  `0` = no retention) with no file, database, or replay. With `0` retention,
+  terminal occurrences still advance `sequence` but `history_revision` does not
+  change. `spawn_failed` and `load_expired` are terminal records, not omissions.
 - **The direct child's wait result is the terminal execution event.** Pipe
   stdout/stderr only when history is enabled and take both handles right after
   the spawn, but treat output as bounded *after* the child exits: freeze
@@ -149,7 +158,7 @@ cache preparation falls back to request-time serialization without panic.
 | `croncheck` | Watchdog for non-systemd supervisors: bounded raw HTTP `/v2/healthz` probe on the configured **local** bind (wildcards normalized to loopback). The fetch has a per-read timeout *and* a 5s total deadline, so a slow-loris peer cannot hold it open. Valid Gregg Ready/Warming/Failed means running; refusal alone permits detached `<current_exe> run`; unrelated, malformed, silent, or ambiguous peers return nonzero without spawning |
 | `configprint` | Read-only print of the canonical bind `host:port`; wildcards resolve to the primary local IP. No probe, no bind, no config mutation, no service management |
 | `status` | Read-only local diagnostics: version, config path, canonical bind `host:port`, bounded `/v2/healthz` classification (`ready`/`warming`/`failed`/`unreachable`/`not-gregg`, same probe authority as `croncheck`), detected startup-manager state. Exit 0 only when a valid Gregg endpoint answered; never starts/stops/restarts/installs, never infers process ownership, never invokes `sudo` |
-| `startup install` | Install and enable automatic startup (`auto` default; `--method systemd|launchd|cron`). Systemd uses `/usr/local/bin/greggd` + the **selected `--config`** (default `/etc/gregg/greggd.toml`, rendered into `ExecStart`) + `greggd` user/group + `/etc/systemd/system/greggd.service` (atomic, `daemon-reload`/`enable`/`start`/`restart`); launchd uses `/Library/LaunchDaemons/com.eggstack.greggd.plist` with the selected `--config` rendered into `ProgramArguments`; cron uses idempotent `# greggd managed watchdog` block with `@reboot` + `* * * * *` `croncheck` (shell-quoted, preserves unrelated crontab). Auto picks Windows→SCM, macOS→launchd, Linux systemd→systemd else cron. Identified systemd/launchd never silently falls back to cron; prints exact `sudo <exe> startup install --method <...>` and returns `PermissionDenied` without internal `sudo` |
+| `startup install` | Install and enable automatic startup (`auto` default; `--method systemd|launchd|cron`). Systemd uses `/usr/local/bin/greggd` + the **selected `--config`** (default `/etc/gregg/greggd.toml`, rendered into `ExecStart`) + `greggd` user/group + `/etc/systemd/system/greggd.service` (atomic, `daemon-reload`/`enable`/`start`/`restart`); launchd uses `/Library/LaunchDaemons/com.eggstack.greggd.plist` with the selected `--config` rendered into `ProgramArguments`; cron uses idempotent `# greggd managed watchdog` block with `@reboot` + `* * * * *` `croncheck` (shell-quoted, preserves unrelated crontab). Auto picks Windows→SCM, macOS→launchd, Linux systemd→systemd else cron. Identified systemd/launchd never silently falls back to cron; prints exact `sudo <exe> startup install --method <...>` and returns `PermissionDenied` without internal `sudo`. Systemd/launchd/cron writers and ownership parsers round-trip spaces, quotes, `%`/`$`, C escapes/control bytes, XML predefined/numeric entities, and POSIX single-quoted words; cron ownership scans all managed blocks and compares executable/config by path equivalence, with config-aware ownership preferring Owned over Unknown/Foreign/Absent and exe-scoped uninstall removing only matching blocks |
 | `startup instructions` | Read-only: prints exact commands/paths for the detected or specified method without mutating state |
 | `restart` | Exact-executable-aware manager restart: only owned systemd/launchd/SCM registrations receive manager mutation; foreign same-config or unknown Unix ownership fails closed, a foreign different-known-config registration permits only the selected config's direct path, and Windows has no direct fallback for missing/foreign/unknown SCM. Otherwise Unix uses control `stop` + definitive endpoint-absence check + detached `run`; success requires a bounded valid Gregg health response, not merely process creation. Permission failures print exact platform-correct elevated guidance and return `PermissionDenied` without competing fallback |
 | `host` / `port` | Atomic persisted mutation; applies on next start |

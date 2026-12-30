@@ -305,6 +305,11 @@ impl FleetState {
         for id in repointed {
             self.cron.reset_system(&id);
         }
+        // Cron depths are live configuration too: a reload that lowers the
+        // cache depth must shrink records already retained and publish the new
+        // display depth to frontends, not only affect future history merges.
+        self.cron_display_history = config.cron.display_history();
+        self.cron.set_per_job(config.cron.cache_history());
     }
 
     /// Whether a scheduler observation still describes a configured endpoint.
@@ -2433,6 +2438,18 @@ impl AppState {
                 self.viewport_top_id = None;
             }
         }
+        // A reload can remove the current pane's content. `pane_before` already
+        // feeds the visible-change result below, so repairing it here repaints
+        // instead of leaving the operator on a pane that no longer exists —
+        // while preserving the first-document EggPool-only placement above.
+        if self.active_pane == Pane::Eggpool && self.eggpool.is_none() {
+            self.active_pane = Pane::Systems;
+        } else if self.active_pane == Pane::Systems
+            && self.systems.is_empty()
+            && self.eggpool.is_some()
+        {
+            self.active_pane = Pane::Eggpool;
+        }
         // The fleet has been replaced, so a host that failed may now be at
         // the bottom of the display order. The selection is repaired first,
         // because the retained cron job is derived from the selected system
@@ -2883,18 +2900,13 @@ impl AppState {
         ensure_selected_visible(self);
     }
 
-    fn cycle_pane(&mut self, next: bool) {
+    fn cycle_pane(&mut self, _next: bool) {
         let before = self.active_pane;
-        match (
-            self.active_pane,
-            self.systems.is_empty(),
-            self.eggpool.is_some(),
-            next,
-        ) {
-            (Pane::Systems, false, true, _) => self.active_pane = Pane::Eggpool,
-            (Pane::Eggpool, _, true, _) if !self.systems.is_empty() => {
-                self.active_pane = Pane::Systems;
-            }
+        match self.active_pane {
+            // EggPool is reachable whenever it exists — an empty fleet is a
+            // valid companion and must not make the pane unreachable.
+            Pane::Systems if self.eggpool.is_some() => self.active_pane = Pane::Eggpool,
+            Pane::Eggpool if !self.systems.is_empty() => self.active_pane = Pane::Systems,
             _ => {}
         }
         // Leaving the Systems pane must drop the visual
@@ -4221,6 +4233,58 @@ mod tests {
         assert_eq!(both.active_pane, Pane::Eggpool);
         both.apply_action(Action::PreviousPane);
         assert_eq!(both.active_pane, Pane::Systems);
+    }
+
+    #[test]
+    fn removing_eggpool_while_on_the_pane_repairs_to_systems_and_is_visible() {
+        let config = eggpool_config(true);
+        let mut fleet = FleetState::from_config(&config);
+        let document = fleet.to_dto(std::time::Instant::now(), 1_700_000_000_000, 1);
+        let mut app = AppState::from_snapshot(&document);
+        app.apply_action(Action::NextPane);
+        assert_eq!(app.active_pane, Pane::Eggpool);
+
+        fleet.clear_eggpool();
+        let next = fleet.to_dto(std::time::Instant::now(), 1_700_000_001_000, 2);
+        assert!(
+            app.adopt_snapshot(&next),
+            "repairing the pane away from a removed EggPool must repaint"
+        );
+        assert_eq!(app.active_pane, Pane::Systems);
+        assert!(app.eggpool.is_none());
+    }
+
+    #[test]
+    fn an_empty_fleet_can_still_reach_eggpool() {
+        let empty = FleetState::from_config(&Config::default()).to_dto(
+            std::time::Instant::now(),
+            1_700_000_000_000,
+            1,
+        );
+        let mut app = AppState::from_snapshot(&empty);
+        assert_eq!(app.active_pane, Pane::Systems);
+
+        let with_eggpool = FleetState::from_config(&eggpool_config(false)).to_dto(
+            std::time::Instant::now(),
+            1_700_000_001_000,
+            2,
+        );
+        assert!(
+            app.adopt_snapshot(&with_eggpool),
+            "adding EggPool to an empty fleet must repaint onto the pane"
+        );
+        assert_eq!(app.active_pane, Pane::Eggpool);
+        assert!(app.systems.is_empty());
+
+        // There is no Systems content to return to, so cycling stays put.
+        app.apply_action(Action::PreviousPane);
+        assert_eq!(app.active_pane, Pane::Eggpool);
+
+        // Systems -> EggPool works whenever EggPool exists, even with no
+        // systems at all.
+        app.active_pane = Pane::Systems;
+        app.apply_action(Action::NextPane);
+        assert_eq!(app.active_pane, Pane::Eggpool);
     }
 
     #[test]

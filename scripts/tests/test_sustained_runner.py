@@ -526,10 +526,11 @@ class ExitCodeDetectionTests(unittest.TestCase):
 
 
 class SummaryFieldValidationTests(unittest.TestCase):
-    """Integration tests for summary field completeness checking.
+    """Drive the production summary validator with synthetic summaries.
 
-    These exercise the same validation logic the runner uses, but with
-    synthetic summaries to verify that missing fields are detected.
+    Every required field, the concurrency bounds, and the panic/shutdown
+    invariants are exercised through `validate_sustained_summary`, so the
+    tests cannot drift from the runner's actual contract.
     """
 
     REQUIRED_FIELDS = [
@@ -539,11 +540,13 @@ class SummaryFieldValidationTests(unittest.TestCase):
         "completed_generations",
         "first_generation",
         "last_generation",
-        "max_concurrent_polls",
+        "configured_max_concurrent_polls",
+        "observed_max_concurrent_polls",
         "online_results",
         "offline_results",
         "observed_transitions",
         "clean_shutdown",
+        "panic_or_join_failure",
     ]
 
     def _valid_summary(self) -> dict:
@@ -554,7 +557,8 @@ class SummaryFieldValidationTests(unittest.TestCase):
             "completed_generations": 14,
             "first_generation": 1,
             "last_generation": 14,
-            "max_concurrent_polls": 10,
+            "configured_max_concurrent_polls": 4,
+            "observed_max_concurrent_polls": 2,
             "online_results": 80,
             "offline_results": 60,
             "observed_transitions": ["ep-3:offline->online"],
@@ -562,50 +566,182 @@ class SummaryFieldValidationTests(unittest.TestCase):
             "panic_or_join_failure": None,
         }
 
+    def _validate(self, summary: object) -> dict:
+        return runner_mod.validate_sustained_summary(
+            summary,
+            requested_secs=30.0,
+            configured_endpoint_count=10,
+            configured_max_concurrent_polls=4,
+            externally_observed_secs=30.0,
+        )
+
     def test_valid_summary_passes(self) -> None:
-        summary = self._valid_summary()
-        missing = [f for f in self.REQUIRED_FIELDS if f not in summary]
-        self.assertEqual(missing, [])
+        self.assertEqual(self._validate(self._valid_summary())["endpoint_count"], 10)
 
-    def test_missing_requested_duration_detected(self) -> None:
-        summary = self._valid_summary()
-        del summary["requested_duration_secs"]
-        missing = [f for f in self.REQUIRED_FIELDS if f not in summary]
-        self.assertIn("requested_duration_secs", missing)
-
-    def test_missing_observed_duration_detected(self) -> None:
-        summary = self._valid_summary()
-        del summary["observed_duration_secs"]
-        missing = [f for f in self.REQUIRED_FIELDS if f not in summary]
-        self.assertIn("observed_duration_secs", missing)
-
-    def test_missing_endpoint_count_detected(self) -> None:
-        summary = self._valid_summary()
-        del summary["endpoint_count"]
-        missing = [f for f in self.REQUIRED_FIELDS if f not in summary]
-        self.assertIn("endpoint_count", missing)
-
-    def test_missing_transitions_detected(self) -> None:
-        summary = self._valid_summary()
-        del summary["observed_transitions"]
-        missing = [f for f in self.REQUIRED_FIELDS if f not in summary]
-        self.assertIn("observed_transitions", missing)
-
-    def test_missing_clean_shutdown_detected(self) -> None:
-        summary = self._valid_summary()
-        del summary["clean_shutdown"]
-        missing = [f for f in self.REQUIRED_FIELDS if f not in summary]
-        self.assertIn("clean_shutdown", missing)
-
-    def test_multiple_missing_fields_detected(self) -> None:
-        summary = {"completed_generations": 5}
-        missing = [f for f in self.REQUIRED_FIELDS if f not in summary]
-        self.assertEqual(len(missing), len(self.REQUIRED_FIELDS) - 1)
+    def test_every_required_field_is_enforced(self) -> None:
+        for field in self.REQUIRED_FIELDS:
+            with self.subTest(field=field):
+                summary = self._valid_summary()
+                del summary[field]
+                with self.assertRaises(runner_mod.SustainedEvidenceError) as ctx:
+                    self._validate(summary)
+                self.assertIn(field, str(ctx.exception))
 
     def test_empty_summary_all_fields_missing(self) -> None:
-        summary: dict = {}
-        missing = [f for f in self.REQUIRED_FIELDS if f not in summary]
-        self.assertEqual(missing, self.REQUIRED_FIELDS)
+        with self.assertRaises(runner_mod.SustainedEvidenceError) as ctx:
+            self._validate({})
+        message = str(ctx.exception)
+        for field in self.REQUIRED_FIELDS:
+            self.assertIn(field, message)
+
+    def test_concurrency_violations_are_rejected(self) -> None:
+        cases = [
+            ("configured_max_concurrent_polls", 8, "configured concurrency"),
+            ("observed_max_concurrent_polls", 0, "observed concurrency"),
+            ("observed_max_concurrent_polls", 5, "observed concurrency"),
+        ]
+        for field, value, expected in cases:
+            with self.subTest(field=field, value=value):
+                summary = self._valid_summary()
+                summary[field] = value
+                with self.assertRaises(runner_mod.SustainedEvidenceError) as ctx:
+                    self._validate(summary)
+                self.assertIn(expected, str(ctx.exception))
+
+    def test_panic_or_join_failure_and_unclean_shutdown_are_rejected(self) -> None:
+        cases = [
+            ("panic_or_join_failure", "worker panicked", "panic_or_join_failure"),
+            ("panic_or_join_failure", {"task": "cron"}, "panic_or_join_failure"),
+            ("clean_shutdown", False, "clean_shutdown"),
+        ]
+        for field, value, expected in cases:
+            with self.subTest(field=field, value=value):
+                summary = self._valid_summary()
+                summary[field] = value
+                with self.assertRaises(runner_mod.SustainedEvidenceError) as ctx:
+                    self._validate(summary)
+                self.assertIn(expected, str(ctx.exception))
+
+
+class SamplingScheduleValidationTests(unittest.TestCase):
+    """Bounds for the sustained resource-sampling schedule."""
+
+    def _sample(self, index: int, seconds: float) -> dict:
+        return {
+            "sample_index": index,
+            "monotonic_ns": int(seconds * 1e9),
+            "pid": 42,
+            "rss_bytes": 10_000_000,
+            "virtual_bytes": 100_000_000,
+            "thread_count": 7,
+            "process_alive": True,
+        }
+
+    def test_minimum_samples_follow_the_achievable_schedule(self) -> None:
+        self.assertEqual(runner_mod.minimum_resource_samples(30.0, 5.0), 5)
+        self.assertEqual(runner_mod.minimum_resource_samples(10.0, 4.0), 2)
+        self.assertEqual(runner_mod.minimum_resource_samples(10.0, 5.0), 1)
+        self.assertEqual(runner_mod.minimum_resource_samples(10.0, 10.0), 1)
+        self.assertEqual(runner_mod.minimum_resource_samples(0.4, 5.0), 1)
+
+    def test_schedule_validation_accepts_covering_pairs(self) -> None:
+        runner_mod.validate_sampling_schedule(30.0, 5.0)
+        runner_mod.validate_sampling_schedule(10.0, 4.0)
+        runner_mod.validate_sampling_schedule(10.0, 2.5)
+
+    def test_schedule_validation_rejects_impossible_pairs(self) -> None:
+        for requested, interval in ((10.0, 10.0), (10.0, 5.0), (3.0, 1.5)):
+            with self.subTest(requested=requested, interval=interval):
+                with self.assertRaises(runner_mod.SustainedEvidenceError) as ctx:
+                    runner_mod.validate_sampling_schedule(requested, interval)
+                self.assertIn("sample interval", str(ctx.exception))
+
+    def test_main_rejects_incompatible_duration_interval_before_running(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        stderr = io.StringIO()
+        with patch(
+            "sys.argv",
+            ["runner", "--duration-seconds", "10", "--sample-interval-seconds", "10"],
+        ):
+            with redirect_stderr(stderr):
+                result = runner_mod.main()
+        self.assertEqual(result, 1)
+        self.assertIn("sample interval", stderr.getvalue())
+
+    def test_validate_resource_samples_accepts_achievable_ten_second_run(self) -> None:
+        samples = [self._sample(0, 0.5), self._sample(1, 4.5), self._sample(2, 8.5)]
+        self.assertEqual(
+            len(
+                runner_mod.validate_resource_samples(
+                    samples,
+                    pid=42,
+                    workload_started_ns=0,
+                    workload_completed_ns=10_000_000_000,
+                    requested_secs=10.0,
+                    sample_interval_secs=4.0,
+                )
+            ),
+            3,
+        )
+
+    def test_validate_resource_samples_rejects_missing_sampler(self) -> None:
+        with self.assertRaises(runner_mod.SustainedEvidenceError) as ctx:
+            runner_mod.validate_resource_samples(
+                [],
+                pid=42,
+                workload_started_ns=0,
+                workload_completed_ns=10_000_000_000,
+                requested_secs=10.0,
+                sample_interval_secs=10.0,
+            )
+        self.assertIn("need at least 1", str(ctx.exception))
+
+    def test_validate_resource_samples_catches_one_missed_wakeup(self) -> None:
+        missed = [self._sample(0, 0.5), self._sample(1, 5.5), self._sample(2, 10.5)]
+        with self.assertRaises(runner_mod.SustainedEvidenceError) as ctx:
+            runner_mod.validate_resource_samples(
+                missed,
+                pid=42,
+                workload_started_ns=0,
+                workload_completed_ns=30_000_000_000,
+                requested_secs=30.0,
+                sample_interval_secs=5.0,
+            )
+        self.assertIn("only 3 resource samples, need at least 5", str(ctx.exception))
+        tolerated = [
+            self._sample(0, 0.5),
+            self._sample(1, 5.5),
+            self._sample(2, 10.5),
+            self._sample(3, 15.5),
+            self._sample(4, 25.5),
+        ]
+        self.assertEqual(
+            len(
+                runner_mod.validate_resource_samples(
+                    tolerated,
+                    pid=42,
+                    workload_started_ns=0,
+                    workload_completed_ns=30_000_000_000,
+                    requested_secs=30.0,
+                    sample_interval_secs=5.0,
+                )
+            ),
+            5,
+        )
+
+    def test_ten_second_ten_second_single_sample_fails_coverage(self) -> None:
+        with self.assertRaises(runner_mod.SustainedEvidenceError) as ctx:
+            runner_mod.validate_resource_samples(
+                [self._sample(0, 0.5)],
+                pid=42,
+                workload_started_ns=0,
+                workload_completed_ns=10_000_000_000,
+                requested_secs=10.0,
+                sample_interval_secs=10.0,
+            )
+        self.assertIn("80%", str(ctx.exception))
 
 
 class ResourceSampleValidationTests(unittest.TestCase):

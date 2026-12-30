@@ -348,6 +348,17 @@ service-management) are untouched. `Cargo.lock` is intentionally
 re-resolved under the new floor and all `--locked` repository/install
 paths remain valid.
 
+### Dependency dispositions (Plan 190, eggfetch `advanced-routing`)
+
+Plan 190 enables `eggfetch-core 0.2`'s `advanced-routing` feature in
+`crates/gregg/Cargo.toml` alongside the existing `standard-http1` +
+`tls-rustls`. It is an empty feature flag in eggfetch-core 0.2 whose enabled
+client surface lets a request carry pinned `resolved_addresses`; Gregg uses it
+solely to poll an IPv6 link-local endpoint with a zone identifier as a
+zone-free HTTP URL plus an interface-scoped socket address. No new dependency
+is added, and redirect/retry/Basic/proxy/json/tracing features stay off. Plans
+147, 125, and 119 remain historical adoption records.
+
 ### Dependency dispositions (Plan 147, eggfetch 0.2 patch refresh)
 
 `Cargo.lock` now resolves published `eggfetch-core 0.2.2` while
