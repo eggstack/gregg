@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -85,10 +86,20 @@ type Transcript = Arc<Mutex<Vec<String>>>;
 /// This is deliberately minimal, but it is not a stub: `ksni` refuses to
 /// register an item unless `IsStatusNotifierHostRegistered` is `true`, so a
 /// host that lies about that property would make the whole exercise vacuous.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Watcher {
     /// The bus names of the registered items, in registration order.
     items: ItemList,
+    registered: Arc<AtomicBool>,
+}
+
+impl Default for Watcher {
+    fn default() -> Self {
+        Self {
+            items: Arc::new(Mutex::new(Vec::new())),
+            registered: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
@@ -135,7 +146,7 @@ impl Watcher {
     /// register its item and the tray never appears.
     #[zbus(property)]
     fn is_status_notifier_host_registered(&self) -> bool {
-        true
+        self.registered.load(Ordering::Acquire)
     }
 
     /// `ProtocolVersion` — 0 is the version every host in the wild speaks.
@@ -159,6 +170,7 @@ enum Mode {
     WithHost,
     /// Own nothing: the GUI must find no tray host and must survive it.
     NoHost,
+    WatcherLifecycle,
 }
 
 /// The command line.
@@ -208,9 +220,10 @@ fn parse_args() -> Result<Args, String> {
                 mode = Some(match value.as_str() {
                     "with-host" => Mode::WithHost,
                     "no-host" => Mode::NoHost,
+                    "watcher-lifecycle" => Mode::WatcherLifecycle,
                     other => {
                         return Err(format!(
-                            "--mode must be `with-host` or `no-host`, not `{other}`"
+                            "--mode must be `with-host`, `no-host`, or `watcher-lifecycle`, not `{other}`"
                         ))
                     }
                 });
@@ -429,17 +442,18 @@ fn spawn_gui(
     gui: &Path,
     gregg: &Path,
     config: &Path,
+    panel: bool,
 ) -> Result<(Child, Receiver<String>, Transcript), String> {
-    let mut child = Command::new(gui)
+    let mut command = Command::new(gui);
+    command
         .arg("--config")
         .arg(config)
         .arg("--gregg")
-        .arg(gregg)
-        // The pulldown is the GUI's only window, and it opens from the tray.
-        // This exercise drives the tray, so the panel is opened at startup
-        // instead: that way the panel really is rendered on a real X11
-        // session while the tray is checked.
-        .arg("--panel")
+        .arg(gregg);
+    if panel {
+        command.arg("--panel");
+    }
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -739,7 +753,7 @@ async fn run_with_host(args: &Args) -> Result<(), String> {
     );
 
     let deadline = Instant::now() + args.timeout;
-    let (mut child, receiver, transcript) = spawn_gui(&args.gui, &args.gregg, &args.config)?;
+    let (mut child, receiver, transcript) = spawn_gui(&args.gui, &args.gregg, &args.config, true)?;
     wait_for_tray_line(&receiver, &mut child, &transcript, deadline, true)?;
     pass(
         "gui-reported-tray-available",
@@ -792,10 +806,7 @@ async fn run_with_host(args: &Args) -> Result<(), String> {
                 "the tray never carried the live fleet state: the tooltip was {:?} \
                  (expected it to contain {:?}) and the menu labels were {:?} \
                  (expected one to mention {:?})",
-                candidate.tooltip_title,
-                args.expect_status,
-                candidate.labels,
-                QUIT_ENTRY
+                candidate.tooltip_title, args.expect_status, candidate.labels, QUIT_ENTRY
             ));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -911,8 +922,13 @@ async fn run_no_host(args: &Args) -> Result<(), String> {
     );
 
     let deadline = Instant::now() + args.timeout;
-    let (mut child, receiver, transcript) = spawn_gui(&args.gui, &args.gregg, &args.config)?;
+    let (mut child, receiver, transcript) = spawn_gui(&args.gui, &args.gregg, &args.config, false)?;
     let line = wait_for_tray_line(&receiver, &mut child, &transcript, deadline, false)?;
+    let _ = wait_for_placement(&receiver, &transcript, deadline)?;
+    pass(
+        "fallback-opened-without-panel-flag",
+        "the GUI opened its only reachable surface",
+    );
     pass(
         "gui-reported-tray-unavailable",
         format!("the GUI printed `{line}`"),
@@ -943,6 +959,69 @@ async fn run_no_host(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// An owned watcher is not itself a registered tray host.
+async fn run_watcher_lifecycle(args: &Args) -> Result<(), String> {
+    if watcher_owner().await?.is_some() {
+        return Err("watcher already owned".into());
+    }
+    let watcher = Watcher::default();
+    watcher.registered.store(false, Ordering::Release);
+    let registered = Arc::clone(&watcher.registered);
+    let items = Arc::clone(&watcher.items);
+    let connection = zbus::connection::Builder::session()
+        .map_err(|e| e.to_string())?
+        .serve_at(WATCHER_PATH, watcher)
+        .map_err(|e| e.to_string())?
+        .name(WATCHER_NAME)
+        .map_err(|e| e.to_string())?
+        .build()
+        .await
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + args.timeout;
+    let (mut child, receiver, transcript) = spawn_gui(&args.gui, &args.gregg, &args.config, false)?;
+    let outcome = async {
+        wait_for_tray_line(&receiver, &mut child, &transcript, deadline, false)?;
+        let _ = wait_for_placement(&receiver, &transcript, deadline)?;
+        if !items.lock().expect("items").is_empty() {
+            return Err("registered to watcher without host".into());
+        }
+        pass(
+            "watcher-only-fallback",
+            "watcher name owned; registered host false; fallback visible",
+        );
+        let mut previous_item = None;
+        for cycle in 0..2 {
+            registered.store(true, Ordering::Release);
+            wait_for_tray_line(&receiver, &mut child, &transcript, deadline, true)?;
+            let item = wait_for_registered_item(&items, &transcript, deadline).await?;
+            let proxy = zbus::Proxy::new(&connection, item.as_str(), ITEM_PATH, ITEM_INTERFACE)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _: String = proxy
+                .get_property("Title")
+                .await
+                .map_err(|e| e.to_string())?;
+            if previous_item.as_ref() == Some(&item) {
+                return Err("tray reappearance reused the old native item".into());
+            }
+            previous_item = Some(item.clone());
+            pass("actual-host-registration", format!("cycle {cycle}: {item}"));
+            registered.store(false, Ordering::Release);
+            wait_for_tray_line(&receiver, &mut child, &transcript, deadline, false)?;
+            items.lock().expect("items").clear();
+            pass(
+                "host-disappearance",
+                format!("cycle {cycle}: tray unavailable"),
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    outcome
+}
+
 /// The entry point.
 #[tokio::main]
 async fn main() {
@@ -957,6 +1036,7 @@ async fn main() {
     let outcome = match args.mode {
         Mode::WithHost => run_with_host(&args).await,
         Mode::NoHost => run_no_host(&args).await,
+        Mode::WatcherLifecycle => run_watcher_lifecycle(&args).await,
     };
 
     match outcome {

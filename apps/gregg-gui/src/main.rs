@@ -230,6 +230,7 @@ struct UiState {
     tray_health: Option<TrayHealth>,
     /// Whether the panel is on screen.
     panel_visible: bool,
+    panel_epoch: u64,
     /// Where the operator last put the panel, relative to the display's
     /// anchor corner.
     ///
@@ -278,6 +279,7 @@ impl Default for UiState {
             eggpool_visible: true,
             tray_health: None,
             panel_visible: false,
+            panel_epoch: 0,
             panel_offset: None,
             panel_position: None,
             view_mode: ViewMode::default(),
@@ -497,12 +499,6 @@ fn main() {
         }
     };
 
-    let tray = TrayIcon::new().expect("the tray component is constructible");
-    tray.set_tray_icon(tray_icon(TrayHealth::Pending));
-    // macOS carries no native menu: a menu attached to the status item
-    // swallows the click that opens the pulldown.
-    tray.set_native_menu(platform::native_tray_menu());
-
     // Where the operator left the pulldown is remembered across restarts: it
     // is read from a small file beside the configuration. What is remembered
     // is the placement *relative to the display's anchor corner*, so it still
@@ -534,14 +530,14 @@ fn main() {
     // The pulldown does not exist until the operator opens it, so the
     // notification path reads its handle from a slot rather than holding one.
     let notify_panel: Arc<Mutex<Option<slint::Weak<Pulldown>>>> = Arc::new(Mutex::new(None));
-    let notify_tray = tray.as_weak();
+    let tray_slot: Arc<Mutex<slint::Weak<TrayIcon>>> = Arc::new(Mutex::new(slint::Weak::default()));
+    let notify_tray = Arc::clone(&tray_slot);
     let notify_slot = Arc::clone(&bridge_slot);
     let notify_panel_slot = Arc::clone(&notify_panel);
     let notify = Arc::new(move || {
         let state = Arc::clone(&notify_state);
         let panel_slot = Arc::clone(&notify_panel_slot);
-        let panel = panel_slot.lock().ok().and_then(|panel| panel.clone());
-        let tray = notify_tray.clone();
+        let tray_slot = Arc::clone(&notify_tray);
         let slot = Arc::clone(&notify_slot);
         // `invoke_from_event_loop` fails when the event loop is not running
         // yet. The message stays queued in the bridge, and the first drain
@@ -550,23 +546,14 @@ fn main() {
             let Some(bridge) = slot.get() else {
                 return;
             };
+            let panel = panel_slot.lock().ok().and_then(|slot| slot.clone());
+            let tray = tray_slot.lock().expect("tray slot").clone();
             apply_pending(bridge, &state, panel.as_ref(), &tray);
         });
     });
 
     let bridge = Arc::new(Bridge::spawn(options.config.clone(), daemon, notify));
     let _ = bridge_slot.set(Arc::clone(&bridge));
-
-    // The `EggPool` plane is **always shown**, so the GUI always asks for it:
-    // the intent is what the daemon *transmits*, and a plane nobody is shown
-    // is a plane the operator cannot read. The daemon fetches it on its own
-    // period, and a configuration with no `EggPool` entry has nothing to
-    // fetch.
-    bridge.set_eggpool_intent(Some(EggpoolDesired {
-        active: true,
-        period: gregg::eggpool::EggpoolPeriod::Hour,
-        refresh: false,
-    }));
 
     // Everything the pulldown's own callbacks need, in one place: the panel
     // is built on demand, so its wiring cannot be registered at start-up.
@@ -575,33 +562,15 @@ fn main() {
         bridge: Arc::clone(&bridge),
         manager: Arc::clone(&manager),
         geometry_path: geometry_path.clone(),
-        tray_support: tray_support.clone(),
     };
 
-    // ------------------------------------------------------- the tray's click
-    // The tray's **click** opens the pulldown, and the pulldown carries the
-    // content: the fleet, the metrics, the cron, the records, the `EggPool`
-    // plane and the forms. The native menu is the context menu where there is
-    // one, and it carries `Quit` and nothing else.
-    //
-    // The pulldown is **built on the first click**, not at start-up. A window
-    // costs about thirty megabytes of resident set before it draws anything —
-    // twelve of physical footprint, which is what the machine really pays —
-    // and a background GUI that the operator has not opened yet should not be
-    // paying for it.
-    let callback_context = context.clone();
-    let callback_panel = Arc::clone(&notify_panel);
     let host = PulldownHost {
-        context: callback_context.clone(),
-        slot: callback_panel.clone(),
+        context: context.clone(),
+        slot: Arc::clone(&notify_panel),
     };
-    tray.on_tray_clicked(move || {
-        host.toggle();
-    });
-
-    tray.on_quit_requested(move || {
-        let _ = slint::quit_event_loop();
-    });
+    if tray_support == platform::TraySupport::Available {
+        install_tray(&host, &tray_slot);
+    }
 
     // A desktop with no tray service still needs a usable surface, and a
     // process the operator can always quit. The panel is shown either way:
@@ -626,6 +595,69 @@ fn main() {
             host.open();
         });
     }
+
+    // Linux tray hosts can appear and disappear during the process lifetime.
+    // A single in-flight bounded probe refreshes the current panel generation.
+    #[cfg(target_os = "linux")]
+    let _tray_watch = {
+        let timer = slint::Timer::default();
+        let probe_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host = PulldownHost {
+            context: context.clone(),
+            slot: Arc::clone(&notify_panel),
+        };
+        let tray_slot = Arc::clone(&tray_slot);
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(5),
+            move || {
+                if probe_in_flight.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    return;
+                }
+                let in_flight = Arc::clone(&probe_in_flight);
+                let host = host.clone();
+                let tray_slot = Arc::clone(&tray_slot);
+                platform::tray_support_async(move |support| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let (changed, show_fallback) = {
+                            let mut state = host.context.state.lock().expect("state lock");
+                            let changed = state.tray_support != support;
+                            state.tray_support = support.clone();
+                            (
+                                changed,
+                                changed
+                                    && !state.panel_visible
+                                    && support != platform::TraySupport::Available,
+                            )
+                        };
+                        if changed {
+                            println!("{}", platform::tray_status_line(&support));
+                            if let Some(panel) = host
+                                .slot
+                                .lock()
+                                .expect("panel slot")
+                                .as_ref()
+                                .and_then(slint::Weak::upgrade)
+                            {
+                                panel
+                                    .set_tray_warning(platform::tray_warning_text(&support).into());
+                            }
+                            if support == platform::TraySupport::Available {
+                                install_tray(&host, &tray_slot);
+                            } else {
+                                remove_tray(&tray_slot);
+                            }
+                            if show_fallback {
+                                host.open();
+                            }
+                        }
+                        in_flight.store(false, std::sync::atomic::Ordering::Release);
+                    });
+                });
+            },
+        );
+        timer
+    };
 
     // A pre-loop notification may have failed. Since the mailbox coalesces
     // until drained, explicitly consume it once after all UI slots exist.
@@ -655,6 +687,7 @@ fn main() {
     // thread's own storage is emptied after `main` returns, which is too
     // late for a component that belongs to the platform.
     PANEL.with(|panel| panel.borrow_mut().take());
+    remove_tray(&tray_slot);
 }
 
 thread_local! {
@@ -664,6 +697,7 @@ thread_local! {
     /// not `Send`, and it is reached through the thread's storage rather than
     /// captured by the closures that need it.
     static PANEL: RefCell<Option<Pulldown>> = const { RefCell::new(None) };
+    static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
 }
 
 /// Build the pulldown if it does not exist yet, and run `action` with it.
@@ -685,7 +719,7 @@ fn with_or_create_panel(
     PANEL.with(|panel_slot| {
         let mut panel_slot = panel_slot.borrow_mut();
         if panel_slot.is_none() {
-            let panel = create_panel(context);
+            let panel = create_panel(context, slot);
             *slot.lock().expect("the panel slot lock") = Some(panel.as_weak());
             *panel_slot = Some(panel);
         }
@@ -708,8 +742,6 @@ struct PanelContext {
     manager: Arc<dyn HostMutations + Send + Sync>,
     /// Where the operator left the pulldown.
     geometry_path: PathBuf,
-    /// Whether this desktop has a tray.
-    tray_support: platform::TraySupport,
 }
 
 /// The pulldown's own lifecycle: what it is built from, and where its
@@ -756,10 +788,18 @@ impl PulldownHost {
         let context = self.context.clone();
         let slot = Arc::clone(&self.slot);
         let host = self.clone();
+        let epoch = context.state.lock().expect("state lock").panel_epoch;
         // The rebuild runs on the next tick: the pulldown is held in a cell,
         // and the cell cannot be taken while the callback that is opening it
         // still holds it.
         slint::Timer::single_shot(Duration::ZERO, move || {
+            {
+                let mut state = context.state.lock().expect("state lock");
+                if !panel_epoch_is_current(&state, epoch) {
+                    return;
+                }
+                state.panel_visible = false;
+            }
             // The stranded window is hidden first. A visible window keeps its
             // own component alive, and the component is what owns the native
             // window — so a component that is only dropped is not destroyed,
@@ -801,6 +841,27 @@ impl PulldownHost {
     }
 }
 
+fn install_tray(host: &PulldownHost, slot: &Arc<Mutex<slint::Weak<TrayIcon>>>) {
+    let tray = TrayIcon::new().expect("tray component");
+    tray.set_native_menu(platform::native_tray_menu());
+    let callback_host = host.clone();
+    tray.on_tray_clicked(move || callback_host.toggle());
+    tray.on_quit_requested(|| {
+        let _ = slint::quit_event_loop();
+    });
+    let mut state = host.context.state.lock().expect("state lock");
+    state.tray_health = None;
+    update_tray(&mut state, &tray);
+    drop(state);
+    *slot.lock().expect("tray slot") = tray.as_weak();
+    TRAY.with(|current| *current.borrow_mut() = Some(tray));
+}
+
+fn remove_tray(slot: &Arc<Mutex<slint::Weak<TrayIcon>>>) {
+    *slot.lock().expect("tray slot") = slint::Weak::default();
+    TRAY.with(|tray| tray.borrow_mut().take());
+}
+
 /// What the GUI does once the pulldown has been opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AfterOpen {
@@ -833,14 +894,16 @@ fn after_open(may_recover: bool, on_active_space: bool) -> AfterOpen {
 /// The panel is created on demand, so this is where its own wiring lives.
 /// Everything it needs is in the context, and the context is `Clone`, so the
 /// caller keeps one.
-fn create_panel(ctx: &PanelContext) -> Pulldown {
+fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown>>>>) -> Pulldown {
     let panel = Pulldown::new().expect("the panel component is constructible");
     panel.set_transparent_window(platform::transparent_window());
     panel.set_pointer_at_top(matches!(
         placement::Anchor::for_platform(),
         placement::Anchor::TopRight
     ));
-    panel.set_tray_warning(platform::tray_warning_text(&ctx.tray_support).into());
+    panel.set_tray_warning(
+        platform::tray_warning_text(&ctx.state.lock().expect("state lock").tray_support).into(),
+    );
 
     let state = Arc::clone(&ctx.state);
     let bridge = Arc::clone(&ctx.bridge);
@@ -870,13 +933,15 @@ fn create_panel(ctx: &PanelContext) -> Pulldown {
     // set again — and a GUI that decided at startup would keep quitting
     // the panel on a desktop that has a tray by now.
     let callback_state = Arc::clone(&state);
+    let callback_bridge = Arc::clone(&bridge);
     panel.window().on_close_requested(move || {
         let Ok(mut guard) = callback_state.lock() else {
             return slint::CloseRequestResponse::HideWindow;
         };
         match platform::close_action(&guard.tray_support) {
             platform::CloseAction::HideToTray => {
-                guard.panel_visible = false;
+                dismiss_state(&mut guard);
+                release_panel_intents(&callback_bridge);
                 drop(guard);
                 slint::CloseRequestResponse::HideWindow
             }
@@ -909,11 +974,16 @@ fn create_panel(ctx: &PanelContext) -> Pulldown {
     // and it is the *selected* host whose detail it is.
     let callback_state = Arc::clone(&state);
     let callback_panel = panel.as_weak();
+    let callback_bridge = Arc::clone(&bridge);
     panel.on_view_toggled(move || {
         let Ok(mut state) = callback_state.lock() else {
             return;
         };
         state.view_mode = state.view_mode.toggled();
+        if state.view_mode == ViewMode::Fleet {
+            state.selection.cron_job = None;
+            callback_bridge.set_cron_intent(None);
+        }
         push_view(&mut state, &callback_panel);
     });
 
@@ -1074,11 +1144,12 @@ fn create_panel(ctx: &PanelContext) -> Pulldown {
     // ------------------------------------------------------ the panel itself
     let callback_state = Arc::clone(&state);
     let callback_panel = panel.as_weak();
+    let callback_bridge = Arc::clone(&bridge);
     panel.on_close_requested(move || {
         let Some(panel) = callback_panel.upgrade() else {
             return;
         };
-        dismiss_pulldown(&panel, &callback_state);
+        dismiss_pulldown(&panel, &callback_state, &callback_bridge);
     });
 
     // The click away: the pulldown is dismissed when the operator clicks
@@ -1091,22 +1162,33 @@ fn create_panel(ctx: &PanelContext) -> Pulldown {
     // application's mouse, so they watch the **keyboard focus** instead: a
     // window that loses the focus has lost it to a click somewhere else.
     let callback_state = Arc::clone(&state);
-    let callback_panel = panel.as_weak();
+    let callback_slot = Arc::clone(slot);
+    let callback_bridge = Arc::clone(&bridge);
     platform::install_click_away_monitor(panel.get_window_title().to_string(), move || {
-        let panel = callback_panel.clone();
+        let slot = Arc::clone(&callback_slot);
         let state = Arc::clone(&callback_state);
+        let bridge = Arc::clone(&callback_bridge);
+        let epoch = state.lock().expect("state lock").panel_epoch;
         let _ = slint::invoke_from_event_loop(move || {
-            dismiss_pulldown_if_visible(&panel, &state, "the operator clicked away");
+            if !panel_epoch_is_current(&state.lock().expect("state lock"), epoch) {
+                return;
+            }
+            // Resolve at dispatch time, never retain a destroyed panel generation.
+            if let Some(panel) = slot.lock().expect("panel slot").clone() {
+                dismiss_pulldown_if_visible(&panel, &state, &bridge, "the operator clicked away");
+            }
         });
     });
 
     if platform::click_away_is_the_focus() {
         let callback_state = Arc::clone(&state);
         let callback_panel = panel.as_weak();
+        let callback_bridge = Arc::clone(&bridge);
         panel.on_focus_left(move || {
             dismiss_pulldown_if_visible(
                 &callback_panel,
                 &callback_state,
+                &callback_bridge,
                 "it lost the keyboard focus",
             );
         });
@@ -1174,6 +1256,7 @@ fn create_panel(ctx: &PanelContext) -> Pulldown {
 fn dismiss_pulldown_if_visible(
     panel: &slint::Weak<Pulldown>,
     state: &Arc<Mutex<UiState>>,
+    bridge: &Bridge,
     reason: &str,
 ) {
     let Some(panel) = panel.upgrade() else {
@@ -1186,12 +1269,12 @@ fn dismiss_pulldown_if_visible(
         let Ok(guard) = state.lock() else {
             return;
         };
-        if !guard.panel_visible {
+        if !automatic_dismiss_allowed(&guard) {
             return;
         }
     }
     eprintln!("gregg-gui: the pulldown was dismissed: {reason}");
-    dismiss_pulldown(&panel, state);
+    dismiss_pulldown(&panel, state, bridge);
 }
 
 /// Dismiss the pulldown.
@@ -1204,14 +1287,16 @@ fn dismiss_pulldown_if_visible(
 ///
 /// Every dismissal goes through here — `Esc`, the tray's click and the click
 /// away — so they all leave the same thing behind.
-fn dismiss_pulldown(panel: &Pulldown, state: &Arc<Mutex<UiState>>) {
+fn dismiss_pulldown(panel: &Pulldown, state: &Arc<Mutex<UiState>>, bridge: &Bridge) {
     let Ok(mut guard) = state.lock() else {
         return;
     };
     match platform::close_action(&guard.tray_support) {
         platform::CloseAction::HideToTray => {
             dismiss_state(&mut guard);
+            release_panel_intents(bridge);
             drop(guard);
+            panel.set_about_text(SharedString::new());
             let _ = panel.hide();
         }
         platform::CloseAction::Quit => {
@@ -1231,8 +1316,23 @@ fn dismiss_pulldown(panel: &Pulldown, state: &Arc<Mutex<UiState>>) {
 /// detail and not to a half-typed form.
 fn dismiss_state(state: &mut UiState) {
     state.panel_visible = false;
+    state.panel_epoch = state.panel_epoch.wrapping_add(1);
     state.view_mode = ViewMode::Fleet;
     state.form = HostForm::default();
+    state.selection.cron_job = None;
+}
+
+fn panel_epoch_is_current(state: &UiState, epoch: u64) -> bool {
+    state.panel_visible && state.panel_epoch == epoch
+}
+
+fn automatic_dismiss_allowed(state: &UiState) -> bool {
+    state.panel_visible && state.tray_support == platform::TraySupport::Available
+}
+
+fn release_panel_intents(bridge: &Bridge) {
+    bridge.set_cron_intent(None);
+    bridge.set_eggpool_intent(None);
 }
 
 /// Bring the pulldown up, and place it on the display.
@@ -1242,16 +1342,23 @@ fn dismiss_state(state: &mut UiState) {
 /// tray application is a background application — so without this, the
 /// pulldown does not come to the front when the tray's click opens it.
 ///
-/// The tray state is re-probed when the panel comes back: a
-/// `StatusNotifierItem` host can start after the GUI did, and the panel must
-/// not keep claiming there is no tray when there is one by now. The probe
-/// runs off the UI thread, so a slow session bus never freezes the panel.
+/// Linux tray support is refreshed by one bounded background probe, independent
+/// of the currently opened panel.
 fn show_pulldown(panel: &Pulldown, host: &PulldownHost, may_recover: bool) {
     let state = &host.context.state;
     platform::activate();
     if let Ok(mut state) = state.lock() {
         state.panel_visible = true;
+        state.panel_epoch = state.panel_epoch.wrapping_add(1);
+        if state.eggpool_visible {
+            host.context.bridge.set_eggpool_intent(Some(EggpoolDesired {
+                active: true,
+                period: gregg::eggpool::EggpoolPeriod::Hour,
+                refresh: false,
+            }));
+        }
     }
+    panel.set_about_text(SharedString::new());
     let _ = panel.show();
     {
         // The panel is rebuilt as it opens. While it was hidden it was not
@@ -1268,26 +1375,6 @@ fn show_pulldown(panel: &Pulldown, host: &PulldownHost, may_recover: bool) {
     // The panel is only useful if the operator can see it, and a window that
     // is not on the space they are looking at is not on the screen at all.
     host.recover_if_stranded(panel, may_recover);
-
-    let weak = panel.as_weak();
-    let probe_state = Arc::clone(state);
-    platform::tray_support_async(move |support| {
-        let text = platform::tray_warning_text(&support);
-        {
-            // The answer is kept, so that a dismissal does not have to ask
-            // the desktop again: the probe runs off the UI thread, and a
-            // dismissal must not freeze the pulldown while the session bus
-            // is asked.
-            if let Ok(mut guard) = probe_state.lock() {
-                guard.tray_support = support.clone();
-            }
-        }
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(panel) = weak.upgrade() {
-                panel.set_tray_warning(text.into());
-            }
-        });
-    });
 }
 
 /// Whether the pulldown is ready to be placed, and to float over another
@@ -1322,6 +1409,10 @@ fn place_pulldown(panel: &Pulldown, host: &PulldownHost, attempts_left: u8) {
     let Ok(mut guard) = state.lock() else {
         return;
     };
+    if !guard.panel_visible {
+        return;
+    }
+    let epoch = guard.panel_epoch;
     let area = placement::work_area(panel.window());
     let overlay_ready = platform::prepare_overlay(panel.get_window_title().as_str());
     let content = (
@@ -1369,6 +1460,9 @@ fn place_pulldown(panel: &Pulldown, host: &PulldownHost, attempts_left: u8) {
         let host = host.clone();
         // The next tick is after the event loop has resumed the window.
         slint::Timer::single_shot(PLACEMENT_RETRY, move || {
+            if !panel_epoch_is_current(&host.context.state.lock().expect("state lock"), epoch) {
+                return;
+            }
             let Some(panel) = weak.upgrade() else {
                 return;
             };
@@ -1379,13 +1473,12 @@ fn place_pulldown(panel: &Pulldown, host: &PulldownHost, attempts_left: u8) {
 
 /// Show the pulldown, or hide it if it is already up.
 fn toggle_pulldown(panel: &Pulldown, host: &PulldownHost) {
-    let Ok(mut guard) = host.context.state.lock() else {
+    let Ok(guard) = host.context.state.lock() else {
         return;
     };
     if guard.panel_visible {
-        guard.panel_visible = false;
         drop(guard);
-        let _ = panel.hide();
+        dismiss_pulldown(panel, &host.context.state, &host.context.bridge);
         return;
     }
     drop(guard);
@@ -2591,6 +2684,45 @@ mod tests {
             state.form.endpoint.is_empty(),
             "the form is not left half-typed behind the pulldown"
         );
+    }
+
+    #[test]
+    fn fallback_ignores_automatic_dismiss_and_stale_panel_epoch() {
+        let mut state = UiState {
+            panel_visible: true,
+            panel_epoch: 5,
+            tray_support: platform::classify_tray_support(true, false),
+            ..UiState::default()
+        };
+        assert!(!automatic_dismiss_allowed(&state));
+        assert!(panel_epoch_is_current(&state, 5));
+        state.tray_support = platform::TraySupport::Available;
+        assert!(automatic_dismiss_allowed(&state));
+        state.selection.cron_job = Some(("host".into(), "job".into()));
+        dismiss_state(&mut state);
+        assert!(state.selection.cron_job.is_none());
+        assert!(!panel_epoch_is_current(&state, 5));
+        state.panel_visible = true;
+        assert!(!panel_epoch_is_current(&state, 5));
+    }
+
+    #[test]
+    fn dismiss_releases_both_daemon_display_intents() {
+        let (bridge, _, desired) = Bridge::with_publisher_and_desired();
+        bridge.set_cron_intent(Some(CronDesired {
+            system_id: "host".into(),
+            job: "job".into(),
+            display_history: 5,
+        }));
+        bridge.set_eggpool_intent(Some(EggpoolDesired {
+            active: true,
+            period: gregg::eggpool::EggpoolPeriod::Hour,
+            refresh: false,
+        }));
+        release_panel_intents(&bridge);
+        let intent = desired.borrow();
+        assert!(intent.cron.is_none() && intent.cron_dirty);
+        assert!(intent.eggpool.is_none() && intent.eggpool_dirty);
     }
 
     /// A desktop with a tray hides the pulldown; one without ends the GUI.
