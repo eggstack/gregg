@@ -411,6 +411,7 @@ fn acquire_config_lock(config_path: &std::path::Path) -> ConfigLockGuard {
 }
 
 /// Why a configured endpoint did not become absent.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EndpointAbsence {
     /// Nothing is serving the endpoint.
@@ -426,6 +427,7 @@ pub(crate) enum EndpointAbsence {
 /// `Occupied` and `Unproven` are distinct outcomes and neither is ever
 /// treated as "absent": the first means another process still holds the
 /// endpoint, the second means the probe could not tell.
+#[cfg(unix)]
 pub(crate) fn wait_for_endpoint_absence(
     target: SocketAddr,
     timeout: std::time::Duration,

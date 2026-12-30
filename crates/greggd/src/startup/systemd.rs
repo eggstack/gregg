@@ -166,11 +166,7 @@ fn parse_command_target(value: &str) -> Option<(PathBuf, Option<PathBuf>)> {
 pub fn systemd_artifact_ownership(exe: &Path) -> (ArtifactOwnership, bool, Option<PathBuf>) {
     let unit_path = standard_systemd_unit_path();
     let unit_exists = unit_path.exists();
-    let active = if unit_exists || is_systemd_environment() {
-        systemd_is_active()
-    } else {
-        false
-    };
+    let active = (unit_exists || is_systemd_environment()) && systemd_is_active();
     let command = if unit_exists {
         fs::read_to_string(&unit_path).ok()
     } else if active {

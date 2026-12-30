@@ -2985,11 +2985,8 @@ impl AppState {
         // transition is published even when it changed nothing visible, so a
         // frontend's one-time selection placement cannot be deferred onto an
         // unrelated later change.
-        if visible || was_initialized != (self.test_fleet.last_applied_generation != 0) {
-            self.republish()
-        } else {
-            false
-        }
+        (visible || was_initialized != (self.test_fleet.last_applied_generation != 0))
+            && self.republish()
     }
 
     /// Apply an owned poll batch through the real daemon path.
@@ -2999,11 +2996,7 @@ impl AppState {
 
     /// Owned batch application reporting render-visible change.
     pub fn apply_batch_owned_changed(&mut self, batch: PollBatch) -> bool {
-        if self.test_fleet.apply_batch_owned_changed(batch) {
-            self.republish()
-        } else {
-            false
-        }
+        self.test_fleet.apply_batch_owned_changed(batch) && self.republish()
     }
 
     /// The poll generation the daemon's fleet has accepted.
@@ -3045,11 +3038,7 @@ impl AppState {
 
     /// `EggPool` result application reporting render-visible change.
     pub fn apply_eggpool_result_changed(&mut self, result: &EggpoolResult) -> bool {
-        if self.test_fleet.apply_eggpool_result_changed(result) {
-            self.republish()
-        } else {
-            false
-        }
+        self.test_fleet.apply_eggpool_result_changed(result) && self.republish()
     }
 
     /// Perform the daemon half of an `EggPool` intent request.
