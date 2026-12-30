@@ -2182,7 +2182,11 @@ mod tests {
 
     #[test]
     fn resolve_config_path_explicit() {
-        let explicit = PathBuf::from("/custom/path.toml");
+        let explicit = std::env::current_dir()
+            .unwrap()
+            .join("custom")
+            .join("path.toml");
+        assert!(explicit.is_absolute(), "{explicit:?}");
         let resolved = resolve_config_path(Some(&explicit));
         assert_eq!(resolved, explicit);
     }
