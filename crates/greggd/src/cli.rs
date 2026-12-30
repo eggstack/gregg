@@ -598,13 +598,28 @@ fn fetch_health_bytes(target: SocketAddr) -> FetchOutcome {
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
             return FetchOutcome::Refused
         }
-        Err(_) => return FetchOutcome::Failed,
+        Err(error) => {
+            tracing::debug!(
+                %target,
+                kind = ?error.kind(),
+                os_error = ?error.raw_os_error(),
+                elapsed_ms = ?started.elapsed().as_millis(),
+                "health probe connect failed"
+            );
+            return FetchOutcome::Failed;
+        }
     };
     let _ = stream.set_write_timeout(Some(CRONCHECK_TIMEOUT));
-    if stream
+    if let Err(error) = stream
         .write_all(b"GET /v2/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .is_err()
     {
+        tracing::debug!(
+            %target,
+            kind = ?error.kind(),
+            os_error = ?error.raw_os_error(),
+            elapsed_ms = ?started.elapsed().as_millis(),
+            "health probe write failed"
+        );
         return FetchOutcome::Failed;
     }
     let mut response = Vec::new();
@@ -629,7 +644,16 @@ fn fetch_health_bytes(target: SocketAddr) -> FetchOutcome {
                 }
                 response.extend_from_slice(&chunk[..read]);
             }
-            Err(_) => return FetchOutcome::Failed,
+            Err(error) => {
+                tracing::debug!(
+                    %target,
+                    kind = ?error.kind(),
+                    os_error = ?error.raw_os_error(),
+                    elapsed_ms = ?started.elapsed().as_millis(),
+                    "health probe read failed"
+                );
+                return FetchOutcome::Failed;
+            }
         }
     }
     FetchOutcome::Responded(response)
@@ -670,7 +694,10 @@ pub(crate) fn classify_endpoint_absence(outcome: &FetchOutcome) -> EndpointAbsen
 /// The uninstall deletion gate relies on this: only
 /// [`EndpointAbsence::Absent`] (a connection refusal) permits deletion.
 pub(crate) fn probe_endpoint_absence(target: SocketAddr) -> EndpointAbsence {
-    classify_endpoint_absence(&fetch_health_bytes(target))
+    let outcome = fetch_health_bytes(target);
+    let absence = classify_endpoint_absence(&outcome);
+    tracing::debug!(%target, ?absence, "endpoint absence probe completed");
+    absence
 }
 
 /// Detailed local health classification used by `greggd status`.
