@@ -455,15 +455,14 @@ mod tests {
         let link = FrontendLink::connect(std::slice::from_ref(&path)).expect("connects");
         let (_sender, mut frames) = link.split();
         let mut peer = listener.accept().await.expect("accepts");
-        let encoded = crate::clientd::protocol::encode_frame(&FrontendFrame::Hello(Box::new(
-            HelloPayload {
+        let encoded =
+            crate::clientd::protocol::encode_frame(&FrontendFrame::Hello(Box::new(HelloPayload {
                 protocol_version: PROTOCOL_VERSION,
                 version: "test".to_owned(),
                 daemon_id: "0123456789abcdef".to_owned(),
                 current_generation: 0,
-            },
-        )))
-        .expect("encode hello");
+            })))
+            .expect("encode hello");
         peer.write_encoded(&encoded[..LEN_PREFIX_BYTES])
             .expect("write prefix");
         let before = tokio::time::Instant::now();
