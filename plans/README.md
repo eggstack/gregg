@@ -1528,4 +1528,4 @@ Plans 010-035 describing retired staged release/evidence work remain archived un
 
 [Plan 200: cycle 9 repository bug audit corrective pass](200-cycle-9-repository-bugfix-corrective-pass.md) — complete at `65f5973`; closes the 17 confirmed cycle-9 findings.
 
-[Plan 201: cycle 10 repository bug audit corrective pass](201-cycle-10-repository-bugfix-corrective-pass.md) — in progress; closes the 10 confirmed cycle-10 findings.
+[Plan 201: cycle 10 repository bug audit corrective pass](201-cycle-10-repository-bugfix-corrective-pass.md) — complete at `de64893`; closes the 10 confirmed cycle-10 findings.

@@ -1,6 +1,6 @@
 # Plan 201: cycle 10 repository bug audit corrective pass
 
-Status: in progress.
+Status: complete.
 
 Depends on: baseline `add7fd6` (main, Plan 200 closure).
 This is the tenth cycle of the repeated "interrogate the repo for bugs, write
@@ -171,3 +171,98 @@ tests, GUI bridge/main tests, and a local LF/CRLF checksum validation check.
 record native CI/Windows/macOS limits truthfully in the closure. Increase the
 gate count from cycle 9 as appropriate: `cargo test` should include the new
 tests and `sni-host` still has its one test.
+
+## Closure record
+
+Implementation commit: `de6489331f8876786f280ed5970322b0b4bb4796` (`de64893`,
+`fix: close cycle-10 repository audit findings`).
+
+All 10 confirmed cycle-10 findings from the deleted `bugs.md` are fixed:
+
+- `.github/workflows/release-binaries.yml`: Windows `.sha256` assets are
+  written with `[System.IO.File]::WriteAllText` as one ASCII LF-terminated
+  `<hash>  <asset>` line instead of CRLF-producing `Set-Content`.
+- `.github/workflows/ci.yml`, `packaging/install.ps1`: the Windows job parses
+  `install.ps1` in Windows PowerShell 5.1; the installer uses PS5-compatible
+  `$TargetLabel`/`$TagLabel` labels and no PS7 ternaries.
+- `packaging/install.ps1`, `scripts/smoke-windows.ps1`: Administrator
+  same-scope `gregg` replacements stop the positively identified client daemon
+  before the copy and restart it from the new image (no `$IsAdmin` gate in the
+  pre-copy stop or transition) while `Register-UserLocalClientdStartup` still
+  skips Administrator registration; the smoke test asserts both.
+- `apps/gregg-gui/src/bridge.rs`, `main.rs`: desired state carries monotonic
+  `reload_revision`/`eggpool_revision`/`cron_revision` fields; the bridge worker
+  tracks delivered revisions (`PublishedRevisions`), resets EggPool/cron
+  delivery per attachment for a full republish, persists the delivered reload
+  revision across reconnects, and leaves rejected writes undelivered for retry;
+  tests cover reconnect/reattachment and revision behavior.
+- `crates/gregg-host/src/linux/source.rs`: `/sys/class/net/<if>/type` is read
+  and known tunnel/pseudo ARPHRD types are excluded from the aggregate while
+  missing/unrecognised types stay members; `/proc/net/dev` is read as raw bytes
+  and each record decoded independently so a non-UTF-8 name skips only that
+  record; tests added for both.
+- `crates/gregg-host/src/macos/ffi.rs`: `IOObjectRelease(iterator)` on every
+  early CFString failure path after `IOServiceGetMatchingServices`; source-only
+  verified on Linux, macOS CI is authority.
+- `crates/gregg-update/src/stage.rs`: `windows_shell_quote` emits `2n+1`
+  backslashes before an embedded quote; regression test added.
+- `crates/greggd/src/startup/systemd.rs`: renders hardening from the resolved
+  config directory (including a symlinked default config), canonicalizes an
+  existing parent when the config file is missing, and keeps the normal default
+  unit byte-identical; Unix temp-symlink test added.
+- `crates/greggd/src/scheduler/observation.rs`: `OutputTail::push` uses `>`
+  for the one-shot fast path so exact capacity is not marked truncated;
+  exact-capacity/overflow test added.
+- Documentation and skills updated: `CHANGELOG.md`, `plans/README.md`,
+  `AGENTS.md`, `README.md`, crate and GUI READMEs,
+  `docs/{client,daemon,installation}.md`, architecture deep dives
+  (`collectors`, `gregg-client`, `gregg-update`, `greggd-daemon`,
+  `scripts-and-packaging`), skills (`gregg-client`, `greggd-daemon`,
+  `platform-collectors`, `protocol-wire`, `release-process`), and the appended
+  correction in `plans/200-cycle-9-repository-bugfix-corrective-pass.md`.
+
+### Verification (closure tree)
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1097 passed / 2 ignored, gregg main 11, gregg lock_helper 0, gregg-host 65,
+  gregg-protocol 132 + 62 integration, gregg-update 60, greggd lib 611, greggd
+  main 3, installer rerun / linux collector / schedule validation 1 each,
+  windows_smoke 0; 2,044 passed, 0 failed, 2 ignored).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh scripts/check-gui.sh
+  apps/gregg-gui/native/linux-tray.sh scripts/release-check-assets.sh
+  scripts/release-preflight.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=130 fail=0`.
+- `bash scripts/test-verify-installed-daemon.sh` — passed (fake-daemon path;
+  real-daemon path skipped without `GREGGD_BINARY`).
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 50 tests
+  passed.
+- `cargo fmt --manifest-path apps/gregg-gui/Cargo.toml -- --check` and
+  `cargo fmt --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml --
+  --check` — passed.
+- `cargo clippy --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml
+  --all-targets -- -D warnings` — passed; `cargo test --manifest-path
+  apps/gregg-gui/native/sni-host/Cargo.toml` — 1 test passed.
+- `PATH="/tmp/gregg-pkgshim/bin:$PATH" ./scripts/check-gui.sh` — passed (fmt,
+  Clippy `-D warnings`, 217 GUI tests, release build 17,309,840 bytes, and the
+  Linux-guarded `sni-host` checks with 1 test passed). The local host has
+  `libfontconfig.so.1` but lacks the `pkg-config` binary and fontconfig
+  development headers, so the script ran with the recorded temporary local
+  `pkg-config` shim in `PATH`; CI installs `pkg-config` and
+  `libfontconfig1-dev` normally.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`; Windows, macOS, and FreeBSD cfg-gated paths
+(including the Windows PowerShell 5.1 parse gate, the macOS IOKit change,
+and Windows SCM/pipe paths) were source-verified only — native CI remains
+authority. The host lacks `shellcheck`, `pytest`, `pwsh`, and a systemd bus,
+so shellcheck, pytest, PowerShell execution, live systemd checks, and the
+Windows `smoke-windows.ps1` structural assertions were not run locally (the
+Python tests ran through `unittest`). `bugs.md` remains deleted.

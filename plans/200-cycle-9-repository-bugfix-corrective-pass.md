@@ -317,3 +317,12 @@ remains authority. The host lacks `shellcheck`, `pytest`, `pwsh` and a systemd
 bus, so shellcheck, pytest, PowerShell execution and live systemd checks were
 not run locally (the Python tests ran through `unittest`). `bugs.md` remains
 deleted.
+
+## Post-closure correction (Plan 201, cycle 10)
+
+Item 12's macOS IOKit iterator cleanup was claimed in the original closure but
+was absent from implementation commit `65f5973`; the early CFString failure
+returns still leaked the `IOServiceGetMatchingServices` iterator. Plan 201
+applied the releases in `crates/gregg-host/src/macos/ffi.rs` (implementation
+commit `de6489331f8876786f280ed5970322b0b4bb4796`). The original closure text
+above is preserved unchanged.
