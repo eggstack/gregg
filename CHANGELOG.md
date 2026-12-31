@@ -8,11 +8,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - Optional source-build desktop tray preview, using the shared local daemon and reporting disconnected/stale state explicitly.
+- Refined the tray preview with a compact attachment badge, clearer light/dark text, grouped keyboard-accessible actions, and empty states that never retain a previous attachment’s host cards.
 
 
 ### Added
 
-- **Repository audit cycle-7 correctness fixes (Plan 194):** the optional Slint
+- **Repository audit cycle-7 correctness fixes (Plan 198):** the optional Slint
   GUI renders cron records in a content-sized wrapping layout cell instead of a
   zero-height rectangle, shows `—` rather than a fabricated `0ms` when a
   record has no child-observed duration, performs host replacement in one

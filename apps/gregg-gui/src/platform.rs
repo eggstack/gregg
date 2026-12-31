@@ -179,16 +179,68 @@ fn flatten(reason: &str) -> String {
         .join(" ")
 }
 
-/// Ask the desktop whether it has a system tray, off the UI thread.
-///
-/// The probe is bounded, so the answer always arrives: a desktop with no tray
-/// answers "unavailable" rather than nothing at all.
 #[cfg(target_os = "linux")]
-pub fn tray_support_async(apply: impl FnOnce(TraySupport) + Send + 'static) {
-    std::thread::spawn(move || {
-        let support = tray_support();
-        apply(support);
-    });
+type TrayProbeCallback = Box<dyn FnOnce(TraySupport) + Send + 'static>;
+
+#[cfg(target_os = "linux")]
+pub struct TrayProbeWorker {
+    requests: Option<std::sync::mpsc::SyncSender<TrayProbeCallback>>,
+    _thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl TrayProbeWorker {
+    pub fn new() -> Self {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<TrayProbeCallback>(1);
+        let thread = std::thread::Builder::new()
+            .name("gregg-tray-probe".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok();
+                let mut connection = None;
+                while let Ok(callback) = receiver.recv() {
+                    let support = runtime.as_ref().map_or_else(
+                        || classify_tray_support(false, false),
+                        |runtime| linux_tray_support(runtime, &mut connection),
+                    );
+                    callback(support);
+                }
+            })
+            .ok();
+        Self {
+            requests: thread.as_ref().map(|_| sender),
+            _thread: thread,
+        }
+    }
+
+    pub fn initial_support(&self) -> TraySupport {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        self.request(move |support| {
+            let _ = sender.send(support);
+        });
+        receiver
+            .recv_timeout(TRAY_PROBE_TIMEOUT)
+            .unwrap_or_else(|_| TraySupport::Unavailable {
+                reason: SESSION_BUS_TIMEOUT.to_owned(),
+            })
+    }
+
+    pub fn request(&self, callback: impl FnOnce(TraySupport) + Send + 'static) {
+        let callback: TrayProbeCallback = Box::new(callback);
+        if let Some(sender) = &self.requests {
+            if let Err(error) = sender.try_send(callback) {
+                let callback = match error {
+                    std::sync::mpsc::TrySendError::Full(callback)
+                    | std::sync::mpsc::TrySendError::Disconnected(callback) => callback,
+                };
+                callback(classify_tray_support(false, false));
+            }
+        } else {
+            callback(classify_tray_support(false, false));
+        }
+    }
 }
 
 /// Bring the application to the front, so a window it raises is really
@@ -675,10 +727,11 @@ pub fn install_click_away_monitor(_title: String, _on_click: impl Fn() + Send + 
 /// macOS and Windows have a native tray that always works: the desktop has a
 /// tray, and there is no host to look for. Linux has a `StatusNotifierItem`
 /// host, and the probe asks the session bus whether one is running there.
+#[cfg(any(not(target_os = "linux"), test))]
 pub fn tray_support() -> TraySupport {
     #[cfg(target_os = "linux")]
     {
-        linux_tray_support()
+        TrayProbeWorker::new().initial_support()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -686,44 +739,52 @@ pub fn tray_support() -> TraySupport {
     }
 }
 
-/// Probe the watcher and its registered host property with one total deadline.
+/// Probe the watcher with a single total deadline. A failed connection is not reused.
 #[cfg(target_os = "linux")]
-fn linux_tray_support() -> TraySupport {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return classify_tray_support(false, false);
-    };
-    match runtime
-        .block_on(async { tokio::time::timeout(TRAY_PROBE_TIMEOUT, probe_linux_now()).await })
-    {
+fn linux_tray_support(
+    runtime: &tokio::runtime::Runtime,
+    connection: &mut Option<zbus::Connection>,
+) -> TraySupport {
+    match runtime.block_on(async {
+        tokio::time::timeout(TRAY_PROBE_TIMEOUT, probe_linux_now(connection)).await
+    }) {
         Ok(Ok(registered)) => classify_tray_support(true, registered),
-        Ok(Err(_)) => classify_tray_support(false, false),
-        Err(_) => TraySupport::Unavailable {
-            reason: SESSION_BUS_TIMEOUT.to_owned(),
-        },
+        Ok(Err(_)) => {
+            *connection = None;
+            classify_tray_support(false, false)
+        }
+        Err(_) => {
+            *connection = None;
+            TraySupport::Unavailable {
+                reason: SESSION_BUS_TIMEOUT.to_owned(),
+            }
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn probe_linux_now() -> zbus::Result<bool> {
-    let connection = zbus::connection::Builder::session()?
-        .method_timeout(TRAY_PROBE_TIMEOUT)
-        .build()
-        .await?;
-    let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
+async fn probe_linux_now(connection: &mut Option<zbus::Connection>) -> zbus::Result<bool> {
+    if connection.is_none() {
+        *connection = Some(
+            zbus::connection::Builder::session()?
+                .method_timeout(TRAY_PROBE_TIMEOUT)
+                .build()
+                .await?,
+        );
+    }
+    let connection = connection.as_ref().expect("connected");
+    let dbus = zbus::fdo::DBusProxy::new(connection).await?;
     let name = zbus::names::BusName::try_from(STATUS_NOTIFIER_WATCHER)?;
     if !dbus.name_has_owner(name).await? {
         return Ok(false);
     }
-    let watcher = zbus::Proxy::new(
-        &connection,
-        STATUS_NOTIFIER_WATCHER,
-        "/StatusNotifierWatcher",
-        STATUS_NOTIFIER_WATCHER,
-    )
-    .await?;
+    let watcher: zbus::Proxy<'_> = zbus::proxy::Builder::new(connection)
+        .destination(STATUS_NOTIFIER_WATCHER)?
+        .path("/StatusNotifierWatcher")?
+        .interface(STATUS_NOTIFIER_WATCHER)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
     watcher
         .get_property::<bool>("IsStatusNotifierHostRegistered")
         .await
@@ -892,6 +953,30 @@ mod tests {
             }),
             "no system tray on this desktop - closing this window quits Gregg"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tray_probe_reuses_its_worker_and_stops_after_sender_drop() {
+        let mut worker = TrayProbeWorker::new();
+        let thread = worker._thread.take().expect("worker started");
+        let mut previous = None;
+        for _ in 0..3 {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            worker.request(move |_| {
+                sender.send(std::thread::current().id()).unwrap();
+            });
+            let id = receiver
+                .recv_timeout(TRAY_PROBE_TIMEOUT + std::time::Duration::from_secs(1))
+                .unwrap();
+            assert_ne!(id, std::thread::current().id());
+            if let Some(previous) = previous {
+                assert_eq!(id, previous);
+            }
+            previous = Some(id);
+        }
+        drop(worker);
+        thread.join().expect("worker stopped when sender dropped");
     }
 
     #[test]

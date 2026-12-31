@@ -1,4 +1,4 @@
-# Plan 194: cycle 7 repository bug audit corrective pass
+# Plan 198: cycle 7 repository bug audit corrective pass
 
 Status: complete at `ea9ed0c`; see the closure record at the end.
 

@@ -856,3 +856,7 @@ chokepoint *and* locally in the renderer, and the line bound in `sanitize` is
 never used to shorten stored data — only the viewport may truncate.
 
 The optional source-only tray frontend lives in `apps/gregg-gui` with an independent lock/toolchain. Use the same local client daemon and configuration mutation APIs; never create a second polling plane. Native GUI CI and visible desktop acceptance are separate gates.
+
+Keep the tray a compact popup, with bounded shared-panel sizing and focus-aware action links. On daemon reattachment, clear previous snapshot content in the renderer but retain internal stable selection. A software-rendered fixture proves UI state and palette layout, not native interactive desktop placement.
+
+Linux tray host probing must remain bounded and independent of the daemon bridge; reuse the local connection but never cache the registered-host property, and reset on a failed or timed-out probe.

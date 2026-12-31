@@ -91,7 +91,7 @@ pub mod metrics {
     ///
     /// It is the links' own height plus the padding that keeps them off the
     /// card's bottom edge.
-    pub const FOOTER: f32 = 24.0;
+    pub const FOOTER: f32 = 48.0;
 
     /// The padding inside the card, on each side.
     pub const PANE_PADDING: f32 = 12.0;
@@ -129,12 +129,12 @@ pub mod metrics {
     ///
     /// The header is the host's name and the readings that are not used
     /// shares: the I/O wait, the load, the core count and the frequency.
-    pub const HOST_HEADER: f32 = 16.0;
+    pub const HOST_HEADER: f32 = 20.0;
 
     /// The height of one measured row in a host's block.
     ///
     /// A row is a label, a bar and the bar's share, so it is one line.
-    pub const FLEET_ROW: f32 = 13.0;
+    pub const FLEET_ROW: f32 = 15.0;
 
     /// The height of one host's block: its header and its five rows.
     pub const HOST_BLOCK: f32 = HOST_HEADER + 5.0 * FLEET_ROW;
@@ -148,7 +148,7 @@ pub mod metrics {
     /// the desktop. The bound is a number of pixels, so the list scrolls when
     /// the fleet is larger than the bound, and a block at the edge may be
     /// half in view — which is the scroll's own sign that there is more.
-    pub const HOST_LIST_MAX_HEIGHT: f32 = 4.0 * (HOST_BLOCK + HOST_BLOCK_GAP);
+    pub const HOST_LIST_MAX_HEIGHT: f32 = 348.0;
 
     /// The attribution text, which takes four lines.
     pub const ABOUT_LINES: f32 = 4.0;
@@ -1382,11 +1382,11 @@ mod tests {
             ("the gap between the body's groups", "body-gap: 6px"),
             ("the spacing", "spacing: 6px"),
             ("the header", "height: 28px"),
-            ("the footer", "height: 24px"),
-            ("the footer's bottom padding", "padding-bottom: 6px"),
-            ("the host's header line", "header-height: 16px"),
+            ("the footer", "height: 48px"),
+            ("the footer's bottom padding", "padding-bottom: 4px"),
+            ("the host's header line", "header-height: 20px"),
             ("the gap between two hosts", "host-block-gap: 6px"),
-            ("the fleet's row", "row-height: 13px"),
+            ("the fleet's row", "row-height: 15px"),
             ("the fleet's bar", "bar-height: 6px"),
             ("the label's width", "label-width: 64px"),
             ("the share's width", "pct-width: 32px"),
@@ -1409,10 +1409,10 @@ mod tests {
         assert_eq!(metrics::PANE_PADDING_BOTTOM, 12.0);
         assert_eq!(metrics::BODY_SPACING, 6.0);
         assert_eq!(metrics::HEADER, 28.0);
-        assert_eq!(metrics::FOOTER, 24.0);
-        assert_eq!(metrics::HOST_HEADER, 16.0);
-        assert_eq!(metrics::FLEET_ROW, 13.0);
-        assert_eq!(metrics::HOST_BLOCK, 81.0);
+        assert_eq!(metrics::FOOTER, 48.0);
+        assert_eq!(metrics::HOST_HEADER, 20.0);
+        assert_eq!(metrics::FLEET_ROW, 15.0);
+        assert_eq!(metrics::HOST_BLOCK, 95.0);
         assert_eq!(metrics::HOST_BLOCK_GAP, 6.0);
         assert_eq!(metrics::HOST_LIST_MAX_HEIGHT, 348.0);
         assert_eq!(metrics::MIN_BOX_HEIGHT, 120.0);

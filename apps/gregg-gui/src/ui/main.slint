@@ -59,6 +59,7 @@
 // operated with the pointer already over it cannot do without.
 
 import { Button, LineEdit, Palette, ScrollView } from "std-widgets.slint";
+export { Palette }
 
 /// One measured row of a host's block.
 ///
@@ -172,18 +173,27 @@ component Link inherits Rectangle {
 
     /// The operator followed the link.
     callback activated();
+    out property <bool> has-focus: link-focus.has-focus;
+    forward-focus: link-focus;
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-action-default => { if (root.enabled) { root.activated(); } }
 
-    background: link-touch.has-hover && root.enabled ? Palette.alternate-background : #00000000;
+    border-width: root.has-focus ? 1px : 0px;
+    border-color: Palette.accent-background;
+    background: link-touch.pressed && root.enabled ? Palette.foreground.with-alpha(0.15) : link-touch.has-hover && root.enabled ? Palette.foreground.with-alpha(0.08) : #00000000;
     border-radius: 4px;
     horizontal-stretch: 0;
     vertical-stretch: 0;
-    preferred-width: label-text.preferred-width + 10px;
-    preferred-height: 18px;
+    width: root.visible ? label-text.preferred-width + 10px : 0px;
+    height: root.visible ? 22px : 0px;
 
     label-text := Text {
         text: root.label;
-        font-size: 11px;
-        color: root.enabled ? Palette.accent-background : Palette.foreground;
+        font-size: 12px;
+        font-weight: 500;
+        color: root.enabled ? Palette.foreground : Palette.foreground.with-alpha(0.45);
         wrap: no-wrap;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -193,6 +203,17 @@ component Link inherits Rectangle {
         enabled: root.enabled;
         clicked => {
             root.activated();
+        }
+    }
+    link-focus := FocusScope {
+        width: 0px;
+        enabled: root.enabled && root.visible;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.activated();
+                return accept;
+            }
+            return reject;
         }
     }
 }
@@ -272,7 +293,7 @@ component FleetMetricRow inherits Rectangle {
         height: root.height;
         text: root.metric.label;
         font-size: 11px;
-        font-weight: 700;
+        font-weight: 500;
         color: root.quiet-color;
         vertical-alignment: center;
         overflow: elide;
@@ -338,9 +359,9 @@ component HostBlock inherits Rectangle {
     /// The height of every bar.
     private property <length> bar-height: 6px;
     /// The height of one measured row.
-    private property <length> row-height: 13px;
+    private property <length> row-height: 15px;
     /// The height of the header line.
-    private property <length> header-height: 16px;
+    private property <length> header-height: 20px;
     /// The width of the bar: the whole row less the label, the share and the
     /// gaps between them.
     private property <length> bar-width: root.content-width - root.label-width - root.pct-width - 3 * root.gap;
@@ -349,16 +370,14 @@ component HostBlock inherits Rectangle {
     /// alone, when the host is not online and has no readings to show.
     height: root.host.online ? root.header-height + 5 * root.row-height : root.header-height;
 
-    // The selection is a **quiet** tint, not the platform's selection
-    // colour: that colour is a saturated accent, and the palette's own
-    // foreground for it is black on macOS — a bar drawn in it reads as a hole
-    // rather than as a measurement. The host's name carries the accent
-    // instead.
-    background: root.host.selected ? Palette.foreground.with-alpha(0.07) : #00000000;
+    // Keep numeric values legible against a quiet selection tint.
+    background: root.host.selected ? Palette.foreground.with-alpha(0.09) : host-touch.has-hover ? Palette.foreground.with-alpha(0.05) : #00000000;
+    border-radius: 5px;
 
     // Under the block's contents, so the block's own contents still get their
     // clicks.
-    TouchArea {
+    host-touch := TouchArea {
+        enabled: root.host.id != "";
         clicked => {
             root.host-clicked(root.host.id);
         }
@@ -378,7 +397,8 @@ component HostBlock inherits Rectangle {
             text: root.host.name;
             font-size: 13px;
             font-weight: 700;
-            color: root.host.selected ? Palette.accent-background : Palette.foreground;
+            color: Palette.foreground;
+            max-width: root.content-width * 0.42;
             horizontal-stretch: 0;
             vertical-alignment: center;
             overflow: elide;
@@ -571,7 +591,7 @@ export component Pulldown inherits Window {
     ///
     /// The Rust side owns it: it knows how many hosts the fleet has and how
     /// many of them answered, and a block's height depends on both.
-    in property <length> pane-box-height: 81px;
+    in property <length> pane-box-height: 120px;
 
     /// The height of the form.
     in property <length> form-height: 220px;
@@ -584,6 +604,8 @@ export component Pulldown inherits Window {
 
     /// The one-line fleet summary. It is also the header strip's title.
     in property <string> fleet-summary: "";
+    in property <string> connection-badge: "Connecting";
+    in property <bool> connection-live: false;
 
     /// The fleet, in display order.
     in property <[FleetHost]> hosts;
@@ -671,7 +693,10 @@ export component Pulldown inherits Window {
         || add-endpoint-field.has-focus
         || add-name-field.has-focus
         || edit-endpoint-field.has-focus
-        || edit-name-field.has-focus;
+        || edit-name-field.has-focus
+        || view-link.has-focus || add-link.has-focus || edit-link.has-focus
+        || remove-link.has-focus || eggpool-link.has-focus || reload-link.has-focus
+        || reset-link.has-focus || about-link.has-focus || quit-link.has-focus;
 
     /// The operator asked for a configuration reload.
     callback refresh-requested();
@@ -811,13 +836,9 @@ export component Pulldown inherits Window {
     private property <color> hairline:
         Palette.color-scheme == ColorScheme.dark ? #FFFFFF19 : #00000019;
 
-    /// The colour of the text that is not the subject: a heading, a label.
-    ///
-    /// It is `NSColor.secondaryLabelColor`, the colour macOS uses for
-    /// everything that is not the label of a control: `rgba(0, 0, 0, 0.498)`
-    /// in the light scheme and `rgba(255, 255, 255, 0.549)` in the dark one.
+    /// Secondary text remains readable in both palette modes.
     private property <color> secondary-text:
-        Palette.color-scheme == ColorScheme.dark ? #FFFFFF8C : #0000007F;
+        Palette.color-scheme == ColorScheme.dark ? #FFFFFFBC : #000000A8;
 
     /// How dark the card's shadow is at its darkest.
     ///
@@ -834,7 +855,7 @@ export component Pulldown inherits Window {
     /// width the two views could disagree about.
 
     /// The height of a host's header line.
-    private property <length> host-header-height: 16px;
+    private property <length> host-header-height: 20px;
 
     /// The gap between two hosts' blocks.
     private property <length> host-block-gap: 6px;
@@ -958,7 +979,7 @@ export component Pulldown inherits Window {
             // that the panel belongs to the desktop rather than sitting on
             // it, and little enough that the text stays legible over any
             // wallpaper.
-            background: Palette.background.with-alpha(0.94);
+            background: Palette.background.with-alpha(0.98);
 
             VerticalLayout {
                 padding: 0px;
@@ -1004,14 +1025,34 @@ export component Pulldown inherits Window {
                         spacing: 8px;
 
                         Text {
-                            text: root.fleet-summary;
-                            font-size: 12px;
+                            text: "Gregg";
+                            font-size: 13px;
                             font-weight: 700;
                             color: Palette.foreground;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.fleet-summary;
+                            font-size: 11px;
+                            color: root.secondary-text;
                             horizontal-stretch: 1;
                             overflow: elide;
                             wrap: no-wrap;
                             vertical-alignment: center;
+                        }
+                        Rectangle {
+                            width: badge-label.preferred-width + 14px;
+                            height: 20px;
+                            border-radius: 10px;
+                            background: Palette.foreground.with-alpha(root.connection-live ? 0.07 : 0.13);
+                            badge-label := Text {
+                                text: root.connection-badge;
+                                color: Palette.foreground;
+                                font-size: 11px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }
@@ -1061,10 +1102,10 @@ export component Pulldown inherits Window {
                             width: root.pane-width;
                             height: root.message-height;
                             visible: root.has-message;
-                            text: root.panel-message;
+                            text: root.panel-message-is-error ? "Error: " + root.panel-message : root.panel-message;
                             font-size: 11px;
                             font-weight: root.panel-message-is-error ? 700 : 400;
-                            color: root.panel-message-is-error ? Palette.accent-background : Palette.foreground;
+                            color: Palette.foreground;
                             wrap: word-wrap;
                             overflow: elide;
                         }
@@ -1128,6 +1169,30 @@ export component Pulldown inherits Window {
                                 // the two views cannot drift apart and there
                                 // is one bar per used share in the whole
                                 // panel.
+                                if root.hosts.length == 0 : Rectangle {
+                                    height: 84px;
+                                    border-radius: 7px;
+                                    background: Palette.foreground.with-alpha(0.04);
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 4px;
+                                        alignment: center;
+                                        Text {
+                                            text: root.connection-live ? "No hosts configured" : "Waiting for fleet data";
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            color: Palette.foreground;
+                                            horizontal-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.connection-live ? "Add a host to start monitoring." : "Connection status is shown above.";
+                                            font-size: 11px;
+                                            color: root.secondary-text;
+                                            horizontal-alignment: center;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
                                 for host in root.hosts : HostBlock {
                                     host: host;
                                     content-width: root.list-content-width;
@@ -1177,7 +1242,15 @@ export component Pulldown inherits Window {
                                 // rendering of it: there is no second set of
                                 // bars, and the one set there is looks the
                                 // same in both views.
-                                HostBlock {
+                                if root.detail-host.id == "" : Text {
+                                    text: "Select a host in Fleet to see its details.";
+                                    height: 32px;
+                                    color: root.secondary-text;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                }
+                                if root.detail-host.id != "" : HostBlock {
                                     host: root.detail-host;
                                     content-width: root.list-content-width;
                                     quiet-color: root.secondary-text;
@@ -1510,103 +1583,63 @@ export component Pulldown inherits Window {
                     }
                 }
 
-                // --------------------------------------------------- the footer
-                // The pulldown's own actions. They are links, not buttons:
-                // they are menu entries, and a dropdown's entries are quiet.
-                // On macOS the native tray menu is detached, so `Quit` is
-                // here or nowhere.
-                //
-                // The strip is a little taller than the links it holds, so
-                // that they are not flush against the card's bottom edge:
-                // a row of links that touches the edge reads as cropped.
+                // Group view and host actions separately from utility actions.
                 Rectangle {
-                    height: 24px;
-                    background: #00000000;
-
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 6px;
-                        padding-bottom: 6px;
-                        spacing: 4px;
-                        alignment: start;
-
-                        Link {
-                            label: "Reload";
-                            activated => {
-                                root.refresh-requested();
+                    height: 48px;
+                    background: Palette.foreground.with-alpha(0.025);
+                    VerticalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-bottom: 4px;
+                        spacing: 0px;
+                        HorizontalLayout {
+                            spacing: 2px;
+                            alignment: start;
+                            view-link := Link {
+                                label: root.mode == PanelMode.Detail ? "Fleet" : "Detail";
+                                enabled: root.selected-host-id != "" || root.mode == PanelMode.Detail;
+                                visible: root.mode == PanelMode.Fleet || root.mode == PanelMode.Detail;
+                                activated => { root.view-toggled(); }
+                            }
+                            add-link := Link {
+                                label: "Add host";
+                                visible: root.mode == PanelMode.Fleet || root.mode == PanelMode.Detail;
+                                activated => { root.add-host-requested(); }
+                            }
+                            edit-link := Link {
+                                label: "Edit";
+                                enabled: root.selected-host-id != "";
+                                activated => { root.edit-host-requested(root.selected-host-id); }
+                            }
+                            remove-link := Link {
+                                label: "Remove";
+                                enabled: root.selected-host-id != "";
+                                activated => { root.remove-host-requested(root.selected-host-id); }
+                            }
+                            eggpool-link := Link {
+                                label: "EggPool";
+                                activated => { root.eggpool-toggled(); }
                             }
                         }
-
-                        Link {
-                            label: "Add host";
-                            visible: root.mode == PanelMode.Fleet || root.mode == PanelMode.Detail;
-                            activated => {
-                                root.add-host-requested();
+                        HorizontalLayout {
+                            spacing: 2px;
+                            alignment: start;
+                            reload-link := Link {
+                                label: "Reload";
+                                activated => { root.refresh-requested(); }
                             }
-                        }
-
-                        // The `EggPool` plane. It is shown in **every**
-                        // view, so the link that opens and closes it is
-                        // there in every view too — a control that appears
-                        // and disappears with the view is a control the
-                        // operator has to find.
-                        Link {
-                            label: "EggPool";
-                            activated => {
-                                root.eggpool-toggled();
+                            reset-link := Link {
+                                label: "Reset";
+                                visible: root.placement-customized;
+                                activated => { root.reset-placement(); }
                             }
-                        }
-
-                        // The two views. The fleet is a list of hosts and
-                        // their bars; the detail is the selected host's own
-                        // numbers, its drives, its interfaces and its
-                        // scheduler. The control says which one the other
-                        // one is.
-                        Link {
-                            label: root.mode == PanelMode.Detail ? "Fleet" : "Detail";
-                            visible: root.mode == PanelMode.Fleet || root.mode == PanelMode.Detail;
-                            activated => {
-                                root.view-toggled();
+                            about-link := Link {
+                                label: "About";
+                                activated => { root.about-requested(); }
                             }
-                        }
-
-                        // The selected host's own actions. They live in the
-                        // pulldown's own affordances, and not on every row: a
-                        // button on every row crowds the row and blurs into
-                        // the selection tint.
-                        Link {
-                            label: "Edit";
-                            enabled: root.selected-host-id != "";
-                            activated => {
-                                root.edit-host-requested(root.selected-host-id);
-                            }
-                        }
-
-                        Link {
-                            label: "Remove";
-                            enabled: root.selected-host-id != "";
-                            activated => {
-                                root.remove-host-requested(root.selected-host-id);
-                            }
-                        }
-
-                        Link {
-                            label: "Reset";
-                            visible: root.placement-customized;
-                            activated => { root.reset-placement(); }
-                        }
-
-                        Link {
-                            label: "About";
-                            activated => {
-                                root.about-requested();
-                            }
-                        }
-
-                        Link {
-                            label: "Quit";
-                            activated => {
-                                root.quit-requested();
+                            quit-link := Link {
+                                label: "Quit";
+                                activated => { root.quit-requested(); }
                             }
                         }
                     }
@@ -1642,7 +1675,7 @@ export component Pulldown inherits Window {
             height: root.pointer-height - 2px;
             fit: ImageFit.fill;
             commands: "M 1 5 L 6 0 L 11 5 Z";
-            fill: Palette.background.with-alpha(0.94);
+            fill: Palette.background.with-alpha(0.98);
         }
 
         Path {
@@ -1664,12 +1697,16 @@ export component Pulldown inherits Window {
             height: root.pointer-height - 2px;
             fit: ImageFit.fill;
             commands: "M 1 0 L 11 0 L 6 5 Z";
-            fill: Palette.background.with-alpha(0.94);
+            fill: Palette.background.with-alpha(0.98);
         }
 
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 root.close-requested();
+                return accept;
+            }
+            if (event.text == Key.F5) {
+                root.refresh-requested();
                 return accept;
             }
             return reject;
