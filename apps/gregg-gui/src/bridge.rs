@@ -199,6 +199,12 @@ pub struct Bridge {
     next_generation: AtomicU64,
 }
 
+fn bridge_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 impl Bridge {
     /// Attach to the client daemon for `config_path` on a background thread.
     ///
@@ -227,10 +233,7 @@ impl Bridge {
         std::thread::Builder::new()
             .name("gregg-gui-bridge".to_owned())
             .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                {
+                let runtime = match bridge_runtime() {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         publisher.publish(BridgeMessage::Failed {
@@ -670,6 +673,26 @@ mod tests {
         assert!(attach_failure_is_retryable(&EnsureError::NotReady {
             seconds: 1
         }));
+    }
+
+    #[test]
+    fn bridge_runtime_keeps_async_work_on_owner_and_supports_blocking_lock_tasks() {
+        let runtime = bridge_runtime().unwrap();
+        assert_eq!(
+            runtime.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
+        let owner = std::thread::current().id();
+        runtime.block_on(async {
+            let async_thread = tokio::spawn(async { std::thread::current().id() })
+                .await
+                .unwrap();
+            let blocking_thread = tokio::task::spawn_blocking(|| std::thread::current().id())
+                .await
+                .unwrap();
+            assert_eq!(async_thread, owner);
+            assert_ne!(blocking_thread, owner);
+        });
     }
 
     #[test]
