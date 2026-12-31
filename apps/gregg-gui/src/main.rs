@@ -481,6 +481,11 @@ fn main() {
     // The desktop is asked about its system tray before anything else: the
     // answer decides what closing the panel means, and it is reported on one
     // machine-readable line.
+    #[cfg(target_os = "linux")]
+    let tray_probe = platform::TrayProbeWorker::new();
+    #[cfg(target_os = "linux")]
+    let tray_support = tray_probe.initial_support();
+    #[cfg(not(target_os = "linux"))]
     let tray_support = platform::tray_support();
     println!("{}", platform::tray_status_line(&tray_support));
 
@@ -620,7 +625,7 @@ fn main() {
                 let in_flight = Arc::clone(&probe_in_flight);
                 let host = host.clone();
                 let tray_slot = Arc::clone(&tray_slot);
-                platform::tray_support_async(move |support| {
+                tray_probe.request(move |support| {
                     let _ = slint::invoke_from_event_loop(move || {
                         let (changed, show_fallback) = {
                             let mut state = host.context.state.lock().expect("state lock");

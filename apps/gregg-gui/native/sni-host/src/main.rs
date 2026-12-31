@@ -91,6 +91,8 @@ struct Watcher {
     /// The bus names of the registered items, in registration order.
     items: ItemList,
     registered: Arc<AtomicBool>,
+    probe_calls: Arc<Mutex<Vec<(String, bool, bool)>>>,
+    fail_probe: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for Watcher {
@@ -98,6 +100,8 @@ impl Default for Watcher {
         Self {
             items: Arc::new(Mutex::new(Vec::new())),
             registered: Arc::new(AtomicBool::new(true)),
+            probe_calls: Arc::new(Mutex::new(Vec::new())),
+            fail_probe: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -145,8 +149,24 @@ impl Watcher {
     /// `IsStatusNotifierHostRegistered` — must be `true`, or `ksni` refuses to
     /// register its item and the tray never appears.
     #[zbus(property)]
-    fn is_status_notifier_host_registered(&self) -> bool {
-        self.registered.load(Ordering::Acquire)
+    fn is_status_notifier_host_registered(
+        &self,
+        #[zbus(header)] header: Option<zbus::message::Header<'_>>,
+    ) -> zbus::fdo::Result<bool> {
+        let registered = self.registered.load(Ordering::Acquire);
+        if let Some(sender) = header.as_ref().and_then(zbus::message::Header::sender) {
+            let sender = sender.to_string();
+            let failed =
+                self.fail_probe.lock().expect("failure selector").as_ref() == Some(&sender);
+            let mut calls = self.probe_calls.lock().expect("probe calls");
+            if calls.len() < 256 {
+                calls.push((sender, registered, failed));
+            }
+            if failed {
+                return Err(zbus::fdo::Error::Failed("injected watcher failure".into()));
+            }
+        }
+        Ok(registered)
     }
 
     /// `ProtocolVersion` — 0 is the version every host in the wild speaks.
@@ -972,6 +992,8 @@ async fn run_watcher_lifecycle(args: &Args) -> Result<(), String> {
     watcher.registered.store(false, Ordering::Release);
     let registered = Arc::clone(&watcher.registered);
     let items = Arc::clone(&watcher.items);
+    let probe_calls = Arc::clone(&watcher.probe_calls);
+    let fail_probe = Arc::clone(&watcher.fail_probe);
     let connection = zbus::connection::Builder::session()
         .map_err(|e| e.to_string())?
         .serve_at(WATCHER_PATH, watcher)
@@ -993,8 +1015,15 @@ async fn run_watcher_lifecycle(args: &Args) -> Result<(), String> {
             "watcher-only-fallback",
             "watcher name owned; registered host false; fallback visible",
         );
+        let probe_sender = probe_calls
+            .lock()
+            .expect("probe calls")
+            .first()
+            .map(|(sender, _, _)| sender.clone())
+            .ok_or("initial tray query did not reach the watcher")?;
         let mut previous_item = None;
         for cycle in 0..2 {
+            let begin = probe_calls.lock().expect("probe calls").len();
             registered.store(true, Ordering::Release);
             wait_for_tray_line(&receiver, &mut child, &transcript, deadline, true)?;
             let item = wait_for_registered_item(&items, &transcript, deadline).await?;
@@ -1010,6 +1039,15 @@ async fn run_watcher_lifecycle(args: &Args) -> Result<(), String> {
             }
             previous_item = Some(item.clone());
             pass("actual-host-registration", format!("cycle {cycle}: {item}"));
+            if !probe_calls.lock().expect("probe calls")[begin..]
+                .iter()
+                .any(|(sender, host, failed)| sender == &probe_sender && *host && !failed)
+            {
+                return Err(format!(
+                    "cycle {cycle} did not reuse the initial probe connection"
+                ));
+            }
+            let begin = probe_calls.lock().expect("probe calls").len();
             registered.store(false, Ordering::Release);
             wait_for_tray_line(&receiver, &mut child, &transcript, deadline, false)?;
             items.lock().expect("items").clear();
@@ -1017,7 +1055,48 @@ async fn run_watcher_lifecycle(args: &Args) -> Result<(), String> {
                 "host-disappearance",
                 format!("cycle {cycle}: tray unavailable"),
             );
+            if !probe_calls.lock().expect("probe calls")[begin..]
+                .iter()
+                .any(|(sender, host, failed)| sender == &probe_sender && !*host && !failed)
+            {
+                return Err(format!(
+                    "cycle {cycle} did not reuse the probe connection after host disappearance"
+                ));
+            }
         }
+        pass(
+            "probe-connection-reused",
+            "one actual D-Bus sender for initial query and four host transitions",
+        );
+
+        let begin = probe_calls.lock().expect("probe calls").len();
+        *fail_probe.lock().expect("failure selector") = Some(probe_sender.clone());
+        // A property error changes the unavailable reason; the failed sender must not be reused.
+        wait_for_tray_line(&receiver, &mut child, &transcript, deadline, false)?;
+        if !probe_calls.lock().expect("probe calls")[begin..]
+            .iter()
+            .any(|(sender, _, failed)| sender == &probe_sender && *failed)
+        {
+            return Err("injected error did not reach the reused probe connection".into());
+        }
+        let begin = probe_calls.lock().expect("probe calls").len();
+        registered.store(true, Ordering::Release);
+        wait_for_tray_line(&receiver, &mut child, &transcript, deadline, true)?;
+        let _ = wait_for_registered_item(&items, &transcript, deadline).await?;
+        let calls = probe_calls.lock().expect("probe calls");
+        if !calls[begin..]
+            .iter()
+            .find(|(_, host, failed)| *host && !failed)
+            .is_some_and(|(sender, _, _)| sender != &probe_sender)
+        {
+            return Err(
+                "tray did not recover using a new connection after the injected error".into(),
+            );
+        }
+        pass(
+            "probe-connection-replaced",
+            "new actual D-Bus sender after watcher property error, host registered again",
+        );
         Ok(())
     }
     .await;
