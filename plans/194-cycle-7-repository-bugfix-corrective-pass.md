@@ -1,6 +1,6 @@
 # Plan 194: cycle 7 repository bug audit corrective pass
 
-Status: in progress; see the closure record at the end.
+Status: complete at `ea9ed0c`; see the closure record at the end.
 
 Depends on: baseline `903b1cb` (merged cycle-6 tree including the Plan 193
 tray/GUI forward-port from `ff06231`); independent of Plan 091 and of Plan
@@ -197,3 +197,83 @@ plan and `plans/README.md` status/row/paragraph.
 - The merged Plan 192 invariants and Plan 193 tray behavior remain intact.
 - Closure evidence is recorded truthfully, including any local verification
   limits and unrun native paths.
+
+## Closure record
+
+Implemented in `ea9ed0cfe8eaaa97905d9869b9911b7ec61f5f2a`. All 16 findings are
+addressed: F1 the GUI cron records render in an in-layout conditional
+`HorizontalLayout` with a wrapping `Text` instead of a height-clamped
+rectangle; F2 `record_lines` maps a missing duration to `—` (`MISSING`)
+instead of `0ms`; F3 host replacement parses both endpoints and performs the
+add/remove in one `ConfigStore::mutate_with_result` transaction via
+`gregg::cli::replace_host`, leaving the config byte-identical on any refusal
+or write failure; F4 `content_from_state`/`content_for` compute no-snapshot
+and snapshot content from UI state, and `render_panel` clears every
+model-derived property and resizes when no document is present; F7 the
+host-selection, job-selection, EggPool-toggle and About callbacks re-render and
+resize immediately (with `about_visible` state and clearing on dismissal);
+F5/F6/F14 GUI/native documentation now states EggPool intent/publication timing
+and release on dismissal, the week-vs-hour evidence harness window, three
+Linux passes, counts-only tooltip, `Quit Gregg`-only context menu, pulldown
+About, direct `add_host`/`remove_host`/`replace_host` helpers, and the
+asserted menu label; F8 the executable probe drains stdout through a channel
+and waits only until the shared deadline, killing and reaping on `try_wait`
+error; F9 the architecture, skill and tests record the Windows clean-close
+limitation truthfully (Unix delivers the typed frame); F10 Unix shutdown
+queues all acks plus `ShuttingDown` behind any in-flight frame tail and
+flushes non-blockingly under a bounded budget, with stalled-peer coverage;
+F11 `windows-tray.ps1` quotes every `Start-Process` argument with
+`CommandLineToArgvW` rules and exercises a spaced work directory; F12
+`sni-host` uses `tokio::sync::mpsc` and bounded async waits; F13 its
+`run_with_host`/`run_no_host` paths kill and wait the GUI child on every
+outcome; F15 CI's GUI job runs `scripts/check-gui.sh` and shellcheck covers
+`apps/gregg-gui/native/*.sh`, with the script defaulting `RUSTFLAGS=-D
+warnings`; F16 the Windows installer wraps service stop through post-copy
+failure in rollback that restarts a previously running `greggd` with a
+bounded wait, warning and retry command, preserving the client-daemon restore
+path. Documentation updated in the same pass: `CHANGELOG.md`,
+`.opencode/skills/gregg-client/SKILL.md`, `architecture/gregg-client.md`,
+`apps/gregg-gui/{README,EVIDENCE}.md`, `apps/gregg-gui/native/README.md`,
+and the EggPool evidence-test comment.
+
+Verification recorded on `ea9ed0c`:
+
+- `cargo fmt --all -- --check`, `cargo fmt --manifest-path
+  apps/gregg-gui/Cargo.toml -- --check`, and `cargo fmt --manifest-path
+  apps/gregg-gui/native/sni-host/Cargo.toml -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1091 passed / 2 ignored, gregg main 8, gregg lock_helper 0, gregg-host 62,
+  gregg-protocol 131 + 62 integration, gregg-update 58, greggd lib 607, greggd
+  main 3, installer rerun / linux collector / schedule validation 1 each,
+  windows_smoke 0; 0 failed).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh scripts/check-gui.sh
+  apps/gregg-gui/native/linux-tray.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=121 fail=0`.
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 50 tests
+  passed.
+- `./scripts/check-gui.sh` — passed (fmt, clippy `-D warnings`, 208 GUI tests
+  passed, release build 17,178,768 bytes). The local host has
+  `libfontconfig.so.1` but lacks the `pkg-config` binary and fontconfig
+  development headers, so the script was run with a temporary local
+  `pkg-config` shim in `PATH` pointing at the installed runtime library; CI
+  installs `pkg-config` and `libfontconfig1-dev` normally.
+- `sni-host` `cargo fmt -- --check`, `cargo clippy --all-targets -- -D
+  warnings`, and `cargo test` — passed.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`; Windows, macOS and FreeBSD cfg-gated paths
+(including the Windows named-pipe shutdown close, SCM installer rollback,
+PowerShell tray quoting/exercises and the Windows static smoke assertions)
+were source-verified only — native CI remains authority. The host lacks
+`shellcheck`, `pytest`, `pwsh` and a systemd bus, so shellcheck, pytest,
+PowerShell execution and live systemd checks were not run locally; the
+installer rollback static assertions from `scripts/smoke-windows.ps1` were
+emulated with `python3` against the final `install.ps1`. `bugs.md` remains
+deleted.
