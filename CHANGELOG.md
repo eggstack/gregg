@@ -8,6 +8,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - Optional source-build desktop tray preview, using the shared local daemon and reporting disconnected/stale state explicitly.
+- Refined the tray preview with a compact attachment badge, clearer light/dark text, grouped keyboard-accessible actions, and empty states that never retain a previous attachment’s host cards.
 
 
 ### Added

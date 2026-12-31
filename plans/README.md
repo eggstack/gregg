@@ -1460,3 +1460,5 @@ Preserved exclusions:
 Plans 010-035 describing retired staged release/evidence work remain archived under `plans/archive/v1.0.1-release/` and are not current requirements.
 
 [Plan 193: tray frontend forward-port](193-tray-frontend-forward-port.md) — in progress; original GUI branch evidence is historical, current main keeps Plans 187–191.
+
+[Plan 194: compact tray visual refinement](194-compact-tray-visual-refinement.md) — in progress, following the integrated tray frontend.
