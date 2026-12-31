@@ -126,6 +126,8 @@ impl FrontendLink {
             FrameStream {
                 connection: self.connection,
                 requests: request_rx,
+                #[cfg(test)]
+                read_attempts: 0,
             },
         )
     }
@@ -305,6 +307,8 @@ impl ControlSink for FrontendSender {
 pub struct FrameStream {
     connection: Connection,
     requests: mpsc::Receiver<DaemonRequest>,
+    #[cfg(test)]
+    read_attempts: usize,
 }
 
 impl FrameStream {
@@ -346,6 +350,10 @@ impl FrameStream {
                 return Ok(frame);
             }
             let mut read_buffer = [0_u8; READ_BUFFER_BYTES];
+            #[cfg(test)]
+            {
+                self.read_attempts += 1;
+            }
             match self.connection.read_available(&mut read_buffer) {
                 Ok(count) => self
                     .connection
@@ -435,6 +443,52 @@ mod tests {
     use crate::clientd::ipc;
     use crate::clientd::protocol::{DaemonRequest, HelloPayload};
     use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn witness_partial_frame_stall_repeats_reads_without_time_progress() {
+        let dir = std::env::temp_dir().join(format!(
+            "gregg-frontend-partial-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("gregg-partial.sock");
+        let mut listener = ipc::bind(std::slice::from_ref(&path)).expect("binds");
+        let link = FrontendLink::connect(std::slice::from_ref(&path)).expect("connects");
+        let (_sender, mut frames) = link.split();
+        let mut peer = listener.accept().await.expect("accepts");
+        let encoded = crate::clientd::protocol::encode_frame(&FrontendFrame::Hello(Box::new(
+            HelloPayload {
+                protocol_version: PROTOCOL_VERSION,
+                version: "test".to_owned(),
+                daemon_id: "0123456789abcdef".to_owned(),
+                current_generation: 0,
+            },
+        )))
+        .expect("encode hello");
+        peer.write_encoded(&encoded[..LEN_PREFIX_BYTES])
+            .expect("write prefix");
+        let before = tokio::time::Instant::now();
+        tokio::select! {
+            biased;
+            result = frames.next() => panic!("partial frame completed: {result:?}"),
+            () = async {
+                for _ in 0..64 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert_eq!(tokio::time::Instant::now(), before);
+        assert_eq!(frames.connection.buffered(), LEN_PREFIX_BYTES);
+        eprintln!("partial-frame read attempts with paused time: {}", frames.read_attempts);
+        assert!(frames.read_attempts >= 32);
+        peer.write_encoded(&encoded[LEN_PREFIX_BYTES..])
+            .expect("write body");
+        assert!(matches!(frames.next().await.unwrap(), FrontendFrame::Hello(_)));
+        ipc::cleanup(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Three large requests cannot all fit in the socket at once. A request
     /// that is still in flight must keep the following ones in the bounded
