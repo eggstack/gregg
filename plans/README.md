@@ -1460,3 +1460,5 @@ Preserved exclusions:
 Plans 010-035 describing retired staged release/evidence work remain archived under `plans/archive/v1.0.1-release/` and are not current requirements.
 
 [Plan 193: tray frontend forward-port](193-tray-frontend-forward-port.md) — in progress; original GUI branch evidence is historical, current main keeps Plans 187–191.
+
+[Plan 196: frontend partial-frame backoff](196-frontend-partial-frame-backoff.md) — in progress; old-source real read witness qualified, corrected native gates pending.
