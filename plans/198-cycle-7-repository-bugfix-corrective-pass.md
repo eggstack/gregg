@@ -277,3 +277,63 @@ PowerShell execution and live systemd checks were not run locally; the
 installer rollback static assertions from `scripts/smoke-windows.ps1` were
 emulated with `python3` against the final `install.ps1`. `bugs.md` remains
 deleted.
+
+## Merged verification addendum
+
+After the cycle-7 implementation and closure were committed locally, pushing
+was rejected because `origin/main` had advanced to `4562410` with separate
+in-progress plans: Plan 194 compact tray visual refinement, Plan 195 dedicated
+GUI bridge runtime, and Plan 197 reusable Linux tray probe worker. Because
+`origin/main` already registered Plan 194, the cycle-7 plan was renumbered
+from Plan 194 to **Plan 198**: the plan file was renamed, its title/index/link
+references and the `CHANGELOG.md` reference were updated, and the earlier
+local commits (`ea9ed0c`, `1632b84`) were left unrewritten as history.
+`origin/main` was merged into the cycle-7 history at merge commit
+`c28ebbbc15f544b7d1c8df3e590e6e57d09aabcf` (parents `1632b84` and
+`4562410`), preserving the 16 cycle-7 fixes on the new baseline.
+
+Merge conflicts and their resolutions:
+
+- `apps/gregg-gui/src/main.rs`: kept the cycle-7 state-only
+  `content_from_state`/no-snapshot panel clearing and immediate local
+  redraws, while preserving the remote connection badge/`Last known fleet`
+  summary, Linux `TrayProbeWorker`, and software-renderer/keyboard tests.
+- `plans/README.md`: preserved the remote Plans 194/195/197 links and
+  entries and registered the cycle-7 plan as Plan 198.
+- `apps/gregg-gui/native/sni-host/src/main.rs` (semantic merge conflict):
+  the remote watcher-lifecycle test added two synchronous
+  `wait_for_tray_line` calls while cycle 7 had made that helper async; both
+  call sites now pass `&mut receiver` and `.await?`.
+
+Verification re-run on the merged tree `c28ebbb`:
+
+- `cargo fmt --all -- --check`, GUI `cargo fmt -- --check`, and `sni-host`
+  `cargo fmt -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1091 passed / 2 ignored, gregg main 8, gregg lock_helper 0, gregg-host 62,
+  gregg-protocol 131 + 62 integration, gregg-update 58, greggd lib 607, greggd
+  main 3, installer rerun / linux collector / schedule validation 1 each,
+  windows_smoke 0; 0 failed).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh scripts/check-gui.sh
+  apps/gregg-gui/native/linux-tray.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=121 fail=0`.
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 50 tests
+  passed.
+- `./scripts/check-gui.sh` — passed (fmt, clippy `-D warnings`, 212 GUI tests
+  passed, release build 17,309,840 bytes), run with the same temporary local
+  `pkg-config` shim in `PATH`.
+- `sni-host` `cargo fmt -- --check`, `cargo clippy --all-targets -- -D
+  warnings`, and `cargo test` — passed.
+
+The same local verification limits apply (Linux `aarch64` host;
+Windows/macOS/FreeBSD cfg-gated and PowerShell paths source-verified only; no
+`shellcheck`, `pytest`, `pwsh`, or systemd bus locally). Remote Plans
+194/195/197 remain separate in-progress plans and are not folded into Plan
+198's scope.
