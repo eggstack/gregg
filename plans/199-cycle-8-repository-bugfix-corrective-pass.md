@@ -1,6 +1,6 @@
 # Plan 199: cycle 8 repository bug audit corrective pass
 
-Status: in progress (see closure record at the end).
+Status: complete at `9ce0b4a`; see the closure record at the end.
 
 Depends on: baseline `de3a28c` (main, after merging remote Plans 194/195/197).
 This is the eighth cycle of the operator-requested repeated "interrogate the
@@ -194,3 +194,94 @@ Run every repository gate on the final tree:
 
 `bugs.md` is deleted before commit. Commit and push after all gates pass;
 record native CI/Windows/macOS limits truthfully in the closure.
+
+## Closure record
+
+Implementation commit: `9ce0b4a2cc0fa58b9b0c3394ba4056a368fbb4b4` (`9ce0b4a`,
+`fix: close cycle-8 repository audit findings`).
+
+All 14 confirmed cycle-8 findings B1-B14 from the deleted `bugs.md` are fixed:
+
+- `apps/gregg-gui`: initial selection commits only when the state holds no
+  selection while a stale id is preserved; cron display intent is released on
+  every exit from the selected detail/job state (host selection, Fleet toggle,
+  AddHost, successful EditHost, form cancel, and successful mutation/removal);
+  the AddHost hint note spacing is corrected; action links keep their FocusScope
+  so `FocusOut` clears focus while navigation/click/activation stay gated; and
+  form cancel/apply buttons participate in focus ownership.
+- `crates/gregg/src/clientd/startup.rs`: non-UTF-8 executable/config paths fail
+  before any cron access, and XML-1.0-invalid launchd paths fail before any
+  plist write.
+- `crates/gregg/src/clientd/ipc.rs`: outbound frames use an ordered pending
+  queue where control/acknowledgement frames remain in order, only the newest
+  queued state is coalesced at the back, and shutdown drops state while
+  preserving controls ahead of shutdown acknowledgements.
+- `crates/gregg/src/cli.rs`, `crates/gregg/src/main.rs`,
+  `packaging/install.sh`, `packaging/install.ps1`,
+  `scripts/tests/test-install-rerun.sh`: `gregg daemon status` exits 0 when
+  running, 4 for definite absence, and 6 for an uncertain probe/status runtime
+  failure; installers fail closed on uncertain status before mutating, with the
+  Unix installer leaving the binary unchanged and the Windows installer probing
+  before copy and throwing with retry guidance.
+- `crates/greggd/src/cli.rs`: a relative explicit `--config` path is
+  absolutized once at resolution so startup artifacts inherit the absolute path.
+- `scripts/release-preflight.sh`: missing internal dependency versions report
+  the actionable `has no ... version` diagnostic instead of exiting silently
+  through a failed pipeline.
+- `scripts/release-check-assets.sh`: checksum files must be the exact single
+  `<64 lowercase hex>  <expected asset>` line (optional single trailing
+  newline), rejecting wrong names, multiple lines, short lines, uppercase hex,
+  extra content, and extra newlines.
+- Documentation and skills updated for EggServe 0.5 versions, CI/development
+  shellcheck and GUI matrix coverage, macOS swap fixture labeling, daemon status
+  exit codes, fail-closed installers, relative greggd config resolution, and the
+  ordered client-daemon outbound queue.
+
+### Verification (closure tree)
+
+- `cargo fmt --all -- --check`,
+  `cargo fmt --manifest-path apps/gregg-gui/Cargo.toml -- --check`, and
+  `cargo fmt --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml -- --check`
+  — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed (after replacing a test-only cloned slice with
+  `std::slice::from_ref`).
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1097 passed / 2 ignored, gregg main 8, gregg lock_helper 0, gregg-host 62,
+  gregg-protocol 131 + 62 integration, gregg-update 58, greggd lib 608, greggd
+  main 3, installer rerun / linux collector / schedule validation 1 each,
+  windows_smoke 0; 0 failed).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh scripts/check-gui.sh
+  apps/gregg-gui/native/linux-tray.sh scripts/release-check-assets.sh
+  scripts/release-preflight.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=124 fail=0`.
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 50 tests
+  passed.
+- `sni-host` `cargo clippy --all-targets -- -D warnings` and `cargo test` —
+  passed (0 unit tests).
+- `PATH="/tmp/gregg-pkgshim/bin:$PATH" ./scripts/check-gui.sh` — passed (fmt,
+  clippy `-D warnings`, 215 GUI tests passed, release build 17,309,840 bytes).
+  The local host has `libfontconfig.so.1` but lacks the `pkg-config` binary
+  and fontconfig development headers, so the script was run with a temporary
+  local `pkg-config` shim in `PATH` pointing at the installed runtime
+  library; CI installs `pkg-config` and `libfontconfig1-dev` normally.
+- Manual temporary-directory checks: `scripts/release-preflight.sh` with the
+  `gregg-protocol` dependency removed from `crates/greggd/Cargo.toml` exited
+  nonzero and printed `error: crates/greggd/Cargo.toml has no gregg-protocol
+  version`; `scripts/release-check-assets.sh` accepted a valid asset/checksum
+  set both with and without the optional trailing newline and rejected
+  wrong-name, multiple-line, short-line, uppercase-hex, extra-content, and
+  double-newline checksum files with the `bad checksum format` diagnostic.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`; Windows, macOS and FreeBSD cfg-gated paths
+(including the PowerShell installer, Windows named-pipe IPC, SCM lifecycle, and
+macOS/FreeBSD collectors) were source-verified only — native CI remains
+authority. The host lacks `shellcheck`, `pytest`, `pwsh` and a systemd bus,
+so shellcheck, pytest, PowerShell execution and live systemd checks were not run
+locally. `bugs.md` remains deleted.

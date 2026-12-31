@@ -391,6 +391,22 @@ verification limits (Linux `aarch64` host, GUI verified with a temporary
 pkg-config shim, Windows/macOS/FreeBSD and PowerShell paths source-verified
 only, no `shellcheck`/`pytest`/`pwsh`/systemd bus). The merge of `origin/main` at `4562410` was verified at merge commit `c28ebbb` with all merged-tree gates re-run green; see the plan's merged-verification addendum.
 
+Plan 199 is complete at `9ce0b4a`: it is the eighth cycle of the
+operator-requested repeated repository bug-audit cycle and closes all 14
+concrete cycle-8 findings from the deleted cycle-8 `bugs.md` in the optional
+Slint GUI's initial selection commit, cron-intent release, AddHost note spacing,
+and focus ownership; the `gregg` client-daemon startup path validation
+ordering, outbound control/state frame ordering, and daemon-status exit-code
+and fail-closed installer contract; `greggd` relative explicit `--config`
+resolution; release preflight dependency diagnostics and release asset checksum
+validation; and EggServe 0.5, CI/development, and macOS swap-fixture
+documentation. It preserves the root MSRV 1.89 / GUI Rust >= 1.92 workspace
+split, protocol schema, and existing architecture contracts. All workspace, GUI
+and script gates passed on the closure tree; the closure record records
+truthful local verification limits (Linux `aarch64` host, GUI verified with a
+temporary pkg-config shim, Windows/macOS/FreeBSD and PowerShell paths
+source-verified only, no `shellcheck`/`pytest`/`pwsh`/systemd bus).
+
 Plan 176 is complete: the Windows EggPool full-result-channel cancellation
 regression no longer synthesizes its own precondition. The worker already
 delivered inside a cancellation-biased select; the test asked four requests to
@@ -1508,4 +1524,4 @@ Plans 010-035 describing retired staged release/evidence work remain archived un
 
 [Plan 198: cycle 7 repository bug audit corrective pass](198-cycle-7-repository-bugfix-corrective-pass.md) — complete at `ea9ed0c` (merged-tree verification at `c28ebbb`); closes the 16 confirmed cycle-7 findings.
 
-[Plan 199: cycle 8 repository bug audit corrective pass](199-cycle-8-repository-bugfix-corrective-pass.md) — in progress; closes the 14 confirmed cycle-8 findings.
+[Plan 199: cycle 8 repository bug audit corrective pass](199-cycle-8-repository-bugfix-corrective-pass.md) — complete at `9ce0b4a`; closes the 14 confirmed cycle-8 findings.
