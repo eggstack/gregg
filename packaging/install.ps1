@@ -181,96 +181,120 @@ stale_after_ms = 10000
     }
 
     $serviceWasRunning = $false
-    if ($Program -eq "greggd" -and $IsAdmin) {
-        $svc = Get-Service -Name greggd -ErrorAction SilentlyContinue
-        if ($svc -and $svc.Status -eq 'Running') {
-            Write-Host "Stopping existing greggd service..."
-            Stop-Service -Name greggd -Force -ErrorAction SilentlyContinue
-            try {
-                $svc.WaitForStatus("Stopped", (New-TimeSpan -Seconds 30)) | Out-Null
-            } catch {
-                throw "greggd did not reach Stopped within 30s; aborting install: $($_.Exception.Message)"
-            }
-            $serviceWasRunning = $true
-        }
-    }
-
-    # A detached user-local client daemon maps this executable on Windows, so
-    # stop the positively identified daemon from the existing image before
-    # replacing the path, then relaunch it from the new image after the copy.
-    if ($Program -eq "gregg" -and -not $IsAdmin -and $Scope -eq "replace" -and (Test-Path -LiteralPath $DestPath -PathType Leaf)) {
-        & $DestPath daemon status *> $null
-        if ($LASTEXITCODE -eq 0) {
-            & $DestPath daemon stop
-            if ($LASTEXITCODE -ne 0) {
-                throw "client-daemon stop was not confirmed; binary not replaced. Retry: `"$DestPath`" daemon stop"
-            }
-            $clientDaemonWasStopped = $true
-        }
-    }
-
     try {
-        Copy-Item -Path $Candidate -Destination $DestPath -Force
-    } catch {
-        if ($clientDaemonWasStopped) {
-            & $DestPath daemon restart
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "binary replacement failed and the previous client daemon could not be restarted. Retry: `"$DestPath`" daemon restart"
+        if ($Program -eq "greggd" -and $IsAdmin) {
+            $svc = Get-Service -Name greggd -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -eq 'Running') {
+                Write-Host "Stopping existing greggd service..."
+                $serviceWasRunning = $true
+                Stop-Service -Name greggd -Force -ErrorAction SilentlyContinue
+                try {
+                    $svc.WaitForStatus("Stopped", (New-TimeSpan -Seconds 30)) | Out-Null
+                } catch {
+                    throw "greggd did not reach Stopped within 30s; aborting install: $($_.Exception.Message)"
+                }
             }
         }
-        throw
-    }
-    if ($Scope -eq "replace") {
-        $NewVersion = Get-ExistingVersion -DestPath $DestPath
-        Write-Host "Updated $Program at $DestPath ($ExistingVersion -> $NewVersion)"
-    } else {
-        Write-Host "Installed $Program to $DestPath"
-    }
-
-    if ($Program -eq "greggd" -and $IsAdmin) {
-        $InstalledExe = $DestPath
-        $ProgramDataDir = Join-Path $env:ProgramData "gregg"
-        $DefaultConfigPath = Join-Path $ProgramDataDir "greggd.toml"
-        $ImagePath = "`"$InstalledExe`" service --config `"$DefaultConfigPath`""
-        $svc = Get-Service -Name greggd -ErrorAction SilentlyContinue
-        if ($svc) {
-            Write-Host "Updating service registration..."
-            sc.exe config greggd binPath= $ImagePath start= auto | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed" }
-        } else {
-            Write-Host "Registering service..."
-            sc.exe create greggd binPath= $ImagePath start= auto DisplayName= "Gregg Metrics Daemon" | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed" }
+        # A detached user-local client daemon maps this executable on Windows, so
+        # stop the positively identified daemon from the existing image before
+        # replacing the path, then relaunch it from the new image after the copy.
+        if ($Program -eq "gregg" -and -not $IsAdmin -and $Scope -eq "replace" -and (Test-Path -LiteralPath $DestPath -PathType Leaf)) {
+            & $DestPath daemon status *> $null
+            if ($LASTEXITCODE -eq 0) {
+                & $DestPath daemon stop
+                if ($LASTEXITCODE -ne 0) {
+                    throw "client-daemon stop was not confirmed; binary not replaced. Retry: `"$DestPath`" daemon stop"
+                }
+                $clientDaemonWasStopped = $true
+            }
         }
-        sc.exe config greggd obj= "NT AUTHORITY\LocalService" | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "sc.exe config obj= failed" }
-        sc.exe failure greggd reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed" }
-        Write-Host "Starting service..."
-        Start-Service -Name greggd -ErrorAction SilentlyContinue
-        $svc2 = Get-Service -Name greggd
+
         try {
-            $svc2.WaitForStatus("Running", (New-TimeSpan -Seconds 30)) | Out-Null
+            Copy-Item -Path $Candidate -Destination $DestPath -Force
         } catch {
-            throw "greggd did not reach Running within 30s; service installed but not running: $($_.Exception.Message)"
+            if ($clientDaemonWasStopped) {
+                & $DestPath daemon restart
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning "binary replacement failed and the previous client daemon could not be restarted. Retry: `"$DestPath`" daemon restart"
+                }
+            }
+            throw
         }
-        Write-Host "Service running"
-        Write-Host "Service: greggd (Gregg Metrics Daemon) Automatic, LocalService"
-    } elseif ($Program -eq "greggd" -and -not $IsAdmin) {
-        Write-Host "note: greggd installed to $DestDir\$Program.exe (user-local)." -ForegroundColor Yellow
-        Write-Host "For a system service, rerun as Administrator:" -ForegroundColor Yellow
-        if ($Tag) {
-            Write-Host "  irm https://github.com/$Repo/releases/download/$Tag/install.ps1 | iex  # then -Component Greggd" -ForegroundColor Yellow
+        if ($Scope -eq "replace") {
+            $NewVersion = Get-ExistingVersion -DestPath $DestPath
+            Write-Host "Updated $Program at $DestPath ($ExistingVersion -> $NewVersion)"
         } else {
-            Write-Host "  irm https://github.com/$Repo/releases/latest/download/install.ps1 | iex  # then -Component Greggd" -ForegroundColor Yellow
+            Write-Host "Installed $Program to $DestPath"
         }
-        Write-Host "No service was registered; rerun as Administrator to register the greggd service." -ForegroundColor Yellow
-    }
 
-    if (-not (Test-OnPath $DestDir)) {
-        Write-Host "note: $DestDir is not in PATH; add it to your PATH or use the full path." -ForegroundColor Yellow
+        if ($Program -eq "greggd" -and $IsAdmin) {
+            $InstalledExe = $DestPath
+            $ProgramDataDir = Join-Path $env:ProgramData "gregg"
+            $DefaultConfigPath = Join-Path $ProgramDataDir "greggd.toml"
+            $ImagePath = "`"$InstalledExe`" service --config `"$DefaultConfigPath`""
+            $svc = Get-Service -Name greggd -ErrorAction SilentlyContinue
+            if ($svc) {
+                Write-Host "Updating service registration..."
+                sc.exe config greggd binPath= $ImagePath start= auto | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed" }
+            } else {
+                Write-Host "Registering service..."
+                sc.exe create greggd binPath= $ImagePath start= auto DisplayName= "Gregg Metrics Daemon" | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed" }
+            }
+            sc.exe config greggd obj= "NT AUTHORITY\LocalService" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe config obj= failed" }
+            sc.exe failure greggd reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed" }
+            Write-Host "Starting service..."
+            Start-Service -Name greggd -ErrorAction SilentlyContinue
+            $svc2 = Get-Service -Name greggd
+            try {
+                $svc2.WaitForStatus("Running", (New-TimeSpan -Seconds 30)) | Out-Null
+            } catch {
+                throw "greggd did not reach Running within 30s; service installed but not running: $($_.Exception.Message)"
+            }
+            Write-Host "Service running"
+            Write-Host "Service: greggd (Gregg Metrics Daemon) Automatic, LocalService"
+        } elseif ($Program -eq "greggd" -and -not $IsAdmin) {
+            Write-Host "note: greggd installed to $DestDir\$Program.exe (user-local)." -ForegroundColor Yellow
+            Write-Host "For a system service, rerun as Administrator:" -ForegroundColor Yellow
+            if ($Tag) {
+                Write-Host "  irm https://github.com/$Repo/releases/download/$Tag/install.ps1 | iex  # then -Component Greggd" -ForegroundColor Yellow
+            } else {
+                Write-Host "  irm https://github.com/$Repo/releases/latest/download/install.ps1 | iex  # then -Component Greggd" -ForegroundColor Yellow
+            }
+            Write-Host "No service was registered; rerun as Administrator to register the greggd service." -ForegroundColor Yellow
+        }
+
+        if (-not (Test-OnPath $DestDir)) {
+            Write-Host "note: $DestDir is not in PATH; add it to your PATH or use the full path." -ForegroundColor Yellow
+        }
+        return $clientDaemonWasStopped
+    } catch {
+        $installFailure = $_
+        # Any failure after stopping the service must not leave a previously
+        # running greggd stopped; restore it before rethrowing the original error.
+        if ($serviceWasRunning) {
+            try {
+                $restoreSvc = Get-Service -Name greggd -ErrorAction Stop
+                if ($restoreSvc.Status -ne 'Running') {
+                    if ($restoreSvc.Status -eq 'Stopped') {
+                        Start-Service -Name greggd -ErrorAction Stop
+                        $restoreSvc = Get-Service -Name greggd -ErrorAction Stop
+                    }
+                    if ($restoreSvc.Status -ne 'Running') {
+                        $restoreSvc.WaitForStatus("Running", (New-TimeSpan -Seconds 30)) | Out-Null
+                    }
+                    Write-Host "Restored previously running greggd service."
+                }
+            } catch {
+                Write-Warning "install failed after stopping the previously running greggd service, and the service could not be restarted: $($_.Exception.Message)"
+                Write-Warning "Retry: Start-Service -Name greggd"
+            }
+        }
+        throw $installFailure
     }
-    return $clientDaemonWasStopped
 }
 
 function Invoke-CargoFallback {

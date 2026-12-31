@@ -625,9 +625,10 @@ is an application the operator can no longer reach.
 The pulldown can **add**, **remove**, **rename** and **re-point** the hosts in
 the configuration file.
 
-It writes that file through the **CLI's own library code** — `gregg::cli::dispatch`
-against the same `ConfigStore` the daemon reads — so the pulldown inherits the
-CLI's exact behaviour rather than a second copy of its rules:
+It writes that file through the **CLI's own library code** — the narrow
+`gregg::cli::add_host`, `gregg::cli::remove_host` and `gregg::cli::replace_host`
+helpers, against the same `ConfigStore` the daemon reads — so the pulldown
+inherits the CLI's exact behaviour rather than a second copy of its rules:
 
 | Rule | Where it comes from |
 | ---- | ------------------- |
@@ -646,9 +647,13 @@ at its own reload boundary, and the daemon republishes.
 part of a host's identity, so the host gets a new stable id and its selection
 and history do not follow it. The pulldown says so before it applies one, and
 the confirming button is labelled **Replace endpoint** rather than Save, so the
-replacement is the operator's explicit choice. The new endpoint is added
-**before** the old one is removed, so a refusal — a malformed endpoint, or one
-that is already configured — happens before anything is removed.
+replacement is the operator's explicit choice. It is **one transaction**:
+`replace_host` parses both endpoints, adds the new one and removes the old one
+inside a single `ConfigStore::mutate_with_result` call, and verifies the result
+before the store writes. A refusal — a malformed endpoint, or one that is
+already configured — or a failed validation or write leaves the configuration
+**byte-identical**, with no intermediate state that has both endpoints
+configured.
 
 **Renaming is in place.** The same endpoint with a different name keeps the
 host's identity, because the endpoint — the thing the identity is made of —
@@ -934,9 +939,10 @@ detail to find it.
 The plane is a plane of its own: it describes the service, and not a host.
 So it is now **pinned below the scrolling box**, shown in **every** view, and
 never scrolled out of reach. The link that opens and closes it is in the
-footer in every view too, and the plane is **open from the first frame** — the
-GUI publishes the `EggPool` intent when it attaches, so the daemon is already
-sending the plane the panel shows.
+footer in every view too. The plane is **open by default**: the panel publishes
+the `EggPool` intent when it opens and releases it when the panel is dismissed,
+so hidden panels ask the daemon for nothing and the plane's data appears once
+the daemon publishes it. The intent governs transmission, never fetching.
 
 Two things came with it:
 
@@ -1138,14 +1144,19 @@ has a job of its own. The `gui` job in `.github/workflows/ci.yml` runs on
 - checks the format, the lints (`-D warnings`), the tests and a release build
   of this workspace;
 - on **Linux**, runs a native tray exercise against a **real
-  `StatusNotifierItem` host**: `apps/gregg-gui/native/sni-host` owns
-  `org.kde.StatusNotifierWatcher`, starts the GUI, and asserts that the GUI
-  registered an item whose **tooltip carries the live fleet status** — the
-  counts and the host names — and whose menu carries `Quit Gregg`; and it
-  checks the GUI's own `pulldown=placed` line, so the exercise asserts the
-  pulldown's **position** and not only that a window exists. Then, in a
-  second pass on a bus with **no** host, it asserts that the GUI reports
-  `tray=unavailable` and keeps running;
+  `StatusNotifierItem` host**: `apps/gregg-gui/native/linux-tray.sh` runs
+  `sni-host` in three passes, each under its own `dbus-run-session`:
+  `--mode with-host`, where `sni-host` owns `org.kde.StatusNotifierWatcher`,
+  starts the GUI, and asserts that the GUI registered an item whose
+  **counts-only tooltip** carries the live fleet status (and must **not** name
+  a host), whose native context menu carries `Quit Gregg` and nothing else,
+  and that the GUI's `pulldown=placed` line puts the pulldown **inside** the
+  work area it reported; `--mode no-host`, on a bus with **no** host, where it
+  asserts that the GUI reports `tray=unavailable` and keeps running; and
+  `--mode watcher-lifecycle`, which owns the watcher name without a registered
+  host, runs two host registration/disappearance cycles, requires a **new live
+  D-Bus tray item** on each reappearance, and checks that the fallback opens
+  without the explicit panel flag;
 - on **Windows**, proves the **core** client-daemon launch path first, with
   the CLI and no GUI involved: `gregg daemon restart` takes the launch lock and
   spawns a daemon, `gregg daemon status` identifies it through the daemon's own
@@ -1362,10 +1373,10 @@ never overwrite a `gregg` or `greggd` installation.
 
 The Slint licence path is `LicenseRef-Slint-Royalty-free-2.0`, **not** the GPL
 path, and no GPL dependency is added. The royalty-free licence requires
-attribution, and the attribution is **in the application**: the `About` button
-and the tray's `About Gregg` item show the Slint name, the licence identifier
-and the download page. It is verified present in the shipped release binary,
-not only in the source.
+attribution, and the attribution is **in the application**: the pulldown's
+`About` button shows the Slint name, the licence identifier and the download
+page; the native tray context menu carries `Quit Gregg` and nothing else. It
+is verified present in the shipped release binary, not only in the source.
 
 ## Measured cost
 
@@ -1448,9 +1459,10 @@ Three things follow, and they are the measurement Plan 191's gate asked for.
    `gregg::cli::dispatch` from the GUI cost **2,864,992 bytes more**, because
    the dispatcher also reaches the daemon commands, and the daemon reaches
    the HTTP client and its TLS stack. The GUI calls
-   `gregg::cli::add_host` and `gregg::cli::remove_host` instead — the same
-   code paths `gregg add` and `gregg remove` take — and those crates are
-   absent from the binary it builds.
+   `gregg::cli::add_host`, `gregg::cli::remove_host` and
+   `gregg::cli::replace_host` instead — the same grammar and store helpers
+   `gregg add` and `gregg remove` use — and those crates are absent from the
+   binary it builds.
 
 **The earlier baseline, for the record.** Before Plan 191 the comparison was
 against a throwaway crate with the same Slint features, the same `main.slint`
@@ -1563,9 +1575,9 @@ Gregg is MIT. This crate is MIT, and it adds:
 
   **That attribution surface exists.** The text lives in the application, not
   in a README nobody reads: `SLINT_ATTRIBUTION` in `src/main.rs` names Slint,
-  the licence identifier and the download page, and the window's **About**
-  button (and the tray's **About Gregg** item) show it. The GUI must not ship
-  without it.
+  the licence identifier and the download page, and the pulldown's **About**
+  button shows it; the native tray context menu carries `Quit Gregg` and
+  nothing else. The GUI must not ship without it.
 - **`annotate-snippets`** (vendored, build-time only) — MIT OR Apache-2.0.
 
 No GPL dependency is added.

@@ -1133,8 +1133,9 @@ async fn an_opened_cron_job_grows_the_local_document_but_not_the_remote_budget()
 /// active when any frontend has the pane open, and the **shortest** window any
 /// of them asked for.
 ///
-/// The counting proof is the window the remote is asked for. The GUI asks for
-/// the week window and the terminal-style frontend asks for the month window;
+/// The counting proof is the window the remote is asked for. This harness sets
+/// the GUI bridge to the week window (production defaults to hour) and the
+/// terminal-style frontend asks for the month window;
 /// a worker per frontend would ask the remote for *both* windows, while one
 /// converged worker only ever asks for the shortest one. So the remote must
 /// never see the month window — and when the last pane closes, the request

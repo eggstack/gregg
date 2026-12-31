@@ -36,10 +36,10 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
@@ -379,8 +379,8 @@ fn find_placement(transcript: &Transcript) -> Option<Placement> {
 ///
 /// The transcript is the whole of the GUI's output, so it is still what a
 /// failure quotes.
-fn wait_for_placement(
-    receiver: &Receiver<String>,
+async fn wait_for_placement(
+    receiver: &mut UnboundedReceiver<String>,
     transcript: &Transcript,
     deadline: Instant,
 ) -> Result<Placement, String> {
@@ -398,18 +398,18 @@ fn wait_for_placement(
         if remaining.is_zero() {
             return Err(never());
         }
-        match receiver.recv_timeout(remaining) {
+        match tokio::time::timeout(remaining, receiver.recv()).await {
             // The line is in the transcript by the time the channel hands it
             // over, so the next turn finds it.
-            Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) => return Err(never()),
-            Err(RecvTimeoutError::Disconnected) => {
+            Ok(Some(_)) => {}
+            Ok(None) => {
                 return Err(format!(
                     "the GUI exited before reporting where it put the pulldown; \
                      its output was:\n{}",
                     transcript_text(transcript)
                 ));
             }
+            Err(_) => return Err(never()),
         }
     }
 }
@@ -418,7 +418,7 @@ fn wait_for_placement(
 fn pipe_lines<R: Read + Send + 'static>(
     stream: R,
     name: &'static str,
-    sender: mpsc::Sender<String>,
+    sender: mpsc::UnboundedSender<String>,
     transcript: Transcript,
 ) {
     std::thread::spawn(move || {
@@ -443,7 +443,7 @@ fn spawn_gui(
     gregg: &Path,
     config: &Path,
     panel: bool,
-) -> Result<(Child, Receiver<String>, Transcript), String> {
+) -> Result<(Child, UnboundedReceiver<String>, Transcript), String> {
     let mut command = Command::new(gui);
     command
         .arg("--config")
@@ -459,7 +459,7 @@ fn spawn_gui(
         .spawn()
         .map_err(|err| format!("cannot start the GUI at {}: {err}", gui.display()))?;
 
-    let (sender, receiver) = mpsc::channel::<String>();
+    let (sender, receiver) = mpsc::unbounded_channel::<String>();
     let transcript = Arc::new(Mutex::new(Vec::new()));
 
     if let Some(stdout) = child.stdout.take() {
@@ -478,8 +478,8 @@ fn spawn_gui(
 /// `want_available` says which value the line must carry. A GUI that prints
 /// the *other* value is a failure, not something to shrug at: the whole point
 /// of the two passes is that the value tracks the presence of a tray host.
-fn wait_for_tray_line(
-    receiver: &Receiver<String>,
+async fn wait_for_tray_line(
+    receiver: &mut UnboundedReceiver<String>,
     child: &mut Child,
     transcript: &Transcript,
     deadline: Instant,
@@ -504,8 +504,8 @@ fn wait_for_tray_line(
                 transcript_text(transcript)
             ));
         }
-        match receiver.recv_timeout(remaining) {
-            Ok(line) => {
+        match tokio::time::timeout(remaining, receiver.recv()).await {
+            Ok(Some(line)) => {
                 if line.contains(wanted) {
                     return Ok(line);
                 }
@@ -517,13 +517,7 @@ fn wait_for_tray_line(
                     ));
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(format!(
-                    "timed out waiting for `{wanted}` from the GUI; its output was:\n{}",
-                    transcript_text(transcript)
-                ));
-            }
-            Err(RecvTimeoutError::Disconnected) => {
+            Ok(None) => {
                 let status = child
                     .try_wait()
                     .ok()
@@ -531,6 +525,12 @@ fn wait_for_tray_line(
                     .map_or_else(|| "unknown".to_string(), |status| status.to_string());
                 return Err(format!(
                     "the GUI exited ({status}) before printing `{wanted}`; its output was:\n{}",
+                    transcript_text(transcript)
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "timed out waiting for `{wanted}` from the GUI; its output was:\n{}",
                     transcript_text(transcript)
                 ));
             }
@@ -753,164 +753,169 @@ async fn run_with_host(args: &Args) -> Result<(), String> {
     );
 
     let deadline = Instant::now() + args.timeout;
-    let (mut child, receiver, transcript) = spawn_gui(&args.gui, &args.gregg, &args.config, true)?;
-    wait_for_tray_line(&receiver, &mut child, &transcript, deadline, true)?;
-    pass(
-        "gui-reported-tray-available",
-        "the GUI printed `gregg-gui: tray=available` with a tray host present",
-    );
+    let (mut child, mut receiver, transcript) =
+        spawn_gui(&args.gui, &args.gregg, &args.config, true)?;
+    let outcome = async {
+        wait_for_tray_line(&mut receiver, &mut child, &transcript, deadline, true).await?;
+        pass(
+            "gui-reported-tray-available",
+            "the GUI printed `gregg-gui: tray=available` with a tray host present",
+        );
 
-    let item_bus_name = wait_for_registered_item(&items, &transcript, deadline).await?;
-    pass(
-        "gui-registered-an-item",
-        format!("the GUI registered {item_bus_name}"),
-    );
+        let item_bus_name = wait_for_registered_item(&items, &transcript, deadline).await?;
+        pass(
+            "gui-registered-an-item",
+            format!("the GUI registered {item_bus_name}"),
+        );
 
-    // The watcher's own property must report the item, so the registration
-    // really went through the interface and not through some side channel.
-    let watcher_proxy = zbus::Proxy::new(&connection, WATCHER_NAME, WATCHER_PATH, WATCHER_NAME)
-        .await
-        .map_err(|err| format!("cannot reach the watcher interface: {err}"))?;
-    let listed: Vec<String> = watcher_proxy
-        .get_property("RegisteredStatusNotifierItems")
-        .await
-        .map_err(|err| format!("cannot read RegisteredStatusNotifierItems: {err}"))?;
-    if !listed.contains(&item_bus_name) {
-        return Err(format!(
-            "RegisteredStatusNotifierItems is {listed:?}, which does not contain {item_bus_name}"
-        ));
-    }
-    pass(
-        "watcher-lists-the-item",
-        format!("RegisteredStatusNotifierItems is {listed:?}"),
-    );
-
-    // The tray item starts out carrying a placeholder tooltip and an empty
-    // menu; the live fleet state only lands once the first fleet document
-    // has arrived. So the properties are polled, not read once.
-    let state = loop {
-        let candidate = read_item_state(&connection, item_bus_name.as_str()).await?;
-        // The tooltip carries the fleet's *counts*, and the counts only
-        // appear once the first fleet document has arrived: that is what
-        // proves the tray carries the fleet and not a placeholder.
-        let tooltip_carries = candidate.tooltip_title.contains(&args.expect_status);
-        let menu_carries = candidate
-            .labels
-            .iter()
-            .any(|label| label.contains(QUIT_ENTRY));
-        if tooltip_carries && menu_carries {
-            break candidate;
-        }
-        if Instant::now() >= deadline {
+        // The watcher's own property must report the item, so the registration
+        // really went through the interface and not through some side channel.
+        let watcher_proxy = zbus::Proxy::new(&connection, WATCHER_NAME, WATCHER_PATH, WATCHER_NAME)
+            .await
+            .map_err(|err| format!("cannot reach the watcher interface: {err}"))?;
+        let listed: Vec<String> = watcher_proxy
+            .get_property("RegisteredStatusNotifierItems")
+            .await
+            .map_err(|err| format!("cannot read RegisteredStatusNotifierItems: {err}"))?;
+        if !listed.contains(&item_bus_name) {
             return Err(format!(
-                "the tray never carried the live fleet state: the tooltip was {:?} \
-                 (expected it to contain {:?}) and the menu labels were {:?} \
-                 (expected one to mention {:?}); GUI output:\n{}",
-                candidate.tooltip_title,
-                args.expect_status,
-                candidate.labels,
-                QUIT_ENTRY,
-                transcript_text(&transcript)
+                "RegisteredStatusNotifierItems is {listed:?}, which does not contain {item_bus_name}"
             ));
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    };
+        pass(
+            "watcher-lists-the-item",
+            format!("RegisteredStatusNotifierItems is {listed:?}"),
+        );
 
-    println!("sni-host: obs Title={:?}", state.title);
-    println!("sni-host: obs ToolTip.title={:?}", state.tooltip_title);
-    println!(
-        "sni-host: obs ToolTip.description={:?}",
-        state.tooltip_description
-    );
-    println!("sni-host: obs IconName={:?}", state.icon_name);
-    println!("sni-host: obs IconPixmap.entries={}", state.icon_entries);
-    println!("sni-host: obs Menu={:?}", state.menu_path);
-    println!("sni-host: obs Menu.labels={:?}", state.labels);
+        // The tray item starts out carrying a placeholder tooltip and an empty
+        // menu; the live fleet state only lands once the first fleet document
+        // has arrived. So the properties are polled, not read once.
+        let state = loop {
+            let candidate = read_item_state(&connection, item_bus_name.as_str()).await?;
+            // The tooltip carries the fleet's *counts*, and the counts only
+            // appear once the first fleet document has arrived: that is what
+            // proves the tray carries the fleet and not a placeholder.
+            let tooltip_carries = candidate.tooltip_title.contains(&args.expect_status);
+            let menu_carries = candidate
+                .labels
+                .iter()
+                .any(|label| label.contains(QUIT_ENTRY));
+            if tooltip_carries && menu_carries {
+                break candidate;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "the tray never carried the live fleet state: the tooltip was {:?} \
+                     (expected it to contain {:?}) and the menu labels were {:?} \
+                     (expected one to mention {:?}); GUI output:\n{}",
+                    candidate.tooltip_title,
+                    args.expect_status,
+                    candidate.labels,
+                    QUIT_ENTRY,
+                    transcript_text(&transcript)
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
 
-    if state.title.trim().is_empty() {
-        return Err("the tray item has an empty Title".to_string());
-    }
-    if state.tooltip_title.trim().is_empty() {
-        return Err("the tray item has an empty ToolTip title".to_string());
-    }
-    pass(
-        "tray-tooltip-carries-the-fleet-status",
-        format!("the tooltip is {:?}", state.tooltip_title),
-    );
-    // The one line is the fleet's counts and nothing else. A line that also
-    // carried the host names was elided away on any fleet of any size, so
-    // the tooltip must not name a host.
-    if state.tooltip_title.contains(&args.host_name) {
-        return Err(format!(
-            "the tray's tooltip names a host: {:?} (the one line is the fleet's \
-             counts, not a list of names)",
-            state.tooltip_title
-        ));
-    }
-    pass(
-        "tray-tooltip-carries-the-counts-not-the-names",
-        format!(
-            "the tooltip is {:?} and does not name {:?}",
-            state.tooltip_title, args.host_name
-        ),
-    );
-    pass(
-        "tray-menu-is-the-context-menu",
-        format!("a menu label mentions {QUIT_ENTRY:?}"),
-    );
+        println!("sni-host: obs Title={:?}", state.title);
+        println!("sni-host: obs ToolTip.title={:?}", state.tooltip_title);
+        println!(
+            "sni-host: obs ToolTip.description={:?}",
+            state.tooltip_description
+        );
+        println!("sni-host: obs IconName={:?}", state.icon_name);
+        println!("sni-host: obs IconPixmap.entries={}", state.icon_entries);
+        println!("sni-host: obs Menu={:?}", state.menu_path);
+        println!("sni-host: obs Menu.labels={:?}", state.labels);
 
-    // The pulldown's *placement*, asserted rather than assumed.
-    //
-    // The GUI reports where it put the pulldown and where it was allowed to
-    // put it, so the exercise can check that the pulldown is inside the work
-    // area — which is the thing that is easy to get wrong and hard to see.
-    let placement = wait_for_placement(&receiver, &transcript, deadline)?;
-    if !placement.is_inside() {
-        return Err(format!(
-            "the pulldown is not inside the work area it reported: {placement:?}"
-        ));
-    }
-    pass(
-        "pulldown-is-placed-inside-the-work-area",
-        format!("{placement:?}"),
-    );
+        if state.title.trim().is_empty() {
+            return Err("the tray item has an empty Title".to_string());
+        }
+        if state.tooltip_title.trim().is_empty() {
+            return Err("the tray item has an empty ToolTip title".to_string());
+        }
+        pass(
+            "tray-tooltip-carries-the-fleet-status",
+            format!("the tooltip is {:?}", state.tooltip_title),
+        );
+        // The one line is the fleet's counts and nothing else. A line that also
+        // carried the host names was elided away on any fleet of any size, so
+        // the tooltip must not name a host.
+        if state.tooltip_title.contains(&args.host_name) {
+            return Err(format!(
+                "the tray's tooltip names a host: {:?} (the one line is the fleet's \
+                 counts, not a list of names)",
+                state.tooltip_title
+            ));
+        }
+        pass(
+            "tray-tooltip-carries-the-counts-not-the-names",
+            format!(
+                "the tooltip is {:?} and does not name {:?}",
+                state.tooltip_title, args.host_name
+            ),
+        );
+        pass(
+            "tray-menu-is-the-context-menu",
+            format!("a menu label mentions {QUIT_ENTRY:?}"),
+        );
 
-    if state.icon_entries == 0 && state.icon_name.trim().is_empty() {
-        return Err("the tray item has neither an icon name nor an icon pixmap".to_string());
-    }
-    pass(
-        "tray-item-has-an-icon",
-        format!(
-            "IconName={:?}, IconPixmap.entries={}",
-            state.icon_name, state.icon_entries
-        ),
-    );
+        // The pulldown's *placement*, asserted rather than assumed.
+        //
+        // The GUI reports where it put the pulldown and where it was allowed to
+        // put it, so the exercise can check that the pulldown is inside the work
+        // area — which is the thing that is easy to get wrong and hard to see.
+        let placement = wait_for_placement(&mut receiver, &transcript, deadline).await?;
+        if !placement.is_inside() {
+            return Err(format!(
+                "the pulldown is not inside the work area it reported: {placement:?}"
+            ));
+        }
+        pass(
+            "pulldown-is-placed-inside-the-work-area",
+            format!("{placement:?}"),
+        );
 
-    if state.menu_path.trim().is_empty() || state.menu_path == "/" {
-        return Err(format!(
-            "the tray item's Menu property is {:?}",
-            state.menu_path
-        ));
-    }
-    pass(
-        "tray-item-has-a-menu",
-        format!("the menu is at {}", state.menu_path),
-    );
+        if state.icon_entries == 0 && state.icon_name.trim().is_empty() {
+            return Err("the tray item has neither an icon name nor an icon pixmap".to_string());
+        }
+        pass(
+            "tray-item-has-an-icon",
+            format!(
+                "IconName={:?}, IconPixmap.entries={}",
+                state.icon_name, state.icon_entries
+            ),
+        );
 
-    if let Some(status) = child
-        .try_wait()
-        .map_err(|err| format!("cannot poll the GUI process: {err}"))?
-    {
-        return Err(format!("the GUI exited ({status}) while its tray was live"));
-    }
-    pass(
-        "gui-is-still-running",
-        "the GUI is still running with a live tray",
-    );
+        if state.menu_path.trim().is_empty() || state.menu_path == "/" {
+            return Err(format!(
+                "the tray item's Menu property is {:?}",
+                state.menu_path
+            ));
+        }
+        pass(
+            "tray-item-has-a-menu",
+            format!("the menu is at {}", state.menu_path),
+        );
 
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|err| format!("cannot poll the GUI process: {err}"))?
+        {
+            return Err(format!("the GUI exited ({status}) while its tray was live"));
+        }
+        pass(
+            "gui-is-still-running",
+            "the GUI is still running with a live tray",
+        );
+
+        Ok(())
+    }
+    .await;
     let _ = child.kill();
     let _ = child.wait();
-    Ok(())
+    outcome
 }
 
 /// Runs the `no-host` pass: the GUI must find no tray host and survive it.
@@ -926,41 +931,47 @@ async fn run_no_host(args: &Args) -> Result<(), String> {
     );
 
     let deadline = Instant::now() + args.timeout;
-    let (mut child, receiver, transcript) = spawn_gui(&args.gui, &args.gregg, &args.config, false)?;
-    let line = wait_for_tray_line(&receiver, &mut child, &transcript, deadline, false)?;
-    let _ = wait_for_placement(&receiver, &transcript, deadline)?;
-    pass(
-        "fallback-opened-without-panel-flag",
-        "the GUI opened its only reachable surface",
-    );
-    pass(
-        "gui-reported-tray-unavailable",
-        format!("the GUI printed `{line}`"),
-    );
+    let (mut child, mut receiver, transcript) =
+        spawn_gui(&args.gui, &args.gregg, &args.config, false)?;
+    let outcome = async {
+        let line =
+            wait_for_tray_line(&mut receiver, &mut child, &transcript, deadline, false).await?;
+        let _ = wait_for_placement(&mut receiver, &transcript, deadline).await?;
+        pass(
+            "fallback-opened-without-panel-flag",
+            "the GUI opened its only reachable surface",
+        );
+        pass(
+            "gui-reported-tray-unavailable",
+            format!("the GUI printed `{line}`"),
+        );
 
-    // The GUI must degrade to "no tray", not die: the operator still gets a
-    // window. Give it a few seconds to prove it stays up.
-    for _ in 0..15 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|err| format!("cannot poll the GUI process: {err}"))?
-        {
-            return Err(format!(
-                "the GUI exited ({status}) instead of running without a tray; \
-                 its output was:\n{}",
-                transcript_text(&transcript)
-            ));
+        // The GUI must degrade to "no tray", not die: the operator still gets a
+        // window. Give it a few seconds to prove it stays up.
+        for _ in 0..15 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|err| format!("cannot poll the GUI process: {err}"))?
+            {
+                return Err(format!(
+                    "the GUI exited ({status}) instead of running without a tray; \
+                     its output was:\n{}",
+                    transcript_text(&transcript)
+                ));
+            }
         }
-    }
-    pass(
-        "gui-survives-without-a-tray",
-        "the GUI is still running three seconds after reporting `tray=unavailable`",
-    );
+        pass(
+            "gui-survives-without-a-tray",
+            "the GUI is still running three seconds after reporting `tray=unavailable`",
+        );
 
+        Ok(())
+    }
+    .await;
     let _ = child.kill();
     let _ = child.wait();
-    Ok(())
+    outcome
 }
 
 /// An owned watcher is not itself a registered tray host.
@@ -982,10 +993,11 @@ async fn run_watcher_lifecycle(args: &Args) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let deadline = Instant::now() + args.timeout;
-    let (mut child, receiver, transcript) = spawn_gui(&args.gui, &args.gregg, &args.config, false)?;
+    let (mut child, mut receiver, transcript) =
+        spawn_gui(&args.gui, &args.gregg, &args.config, false)?;
     let outcome = async {
-        wait_for_tray_line(&receiver, &mut child, &transcript, deadline, false)?;
-        let _ = wait_for_placement(&receiver, &transcript, deadline)?;
+        wait_for_tray_line(&mut receiver, &mut child, &transcript, deadline, false).await?;
+        let _ = wait_for_placement(&mut receiver, &transcript, deadline).await?;
         if !items.lock().expect("items").is_empty() {
             return Err("registered to watcher without host".into());
         }
@@ -996,7 +1008,7 @@ async fn run_watcher_lifecycle(args: &Args) -> Result<(), String> {
         let mut previous_item = None;
         for cycle in 0..2 {
             registered.store(true, Ordering::Release);
-            wait_for_tray_line(&receiver, &mut child, &transcript, deadline, true)?;
+            wait_for_tray_line(&mut receiver, &mut child, &transcript, deadline, true).await?;
             let item = wait_for_registered_item(&items, &transcript, deadline).await?;
             let proxy = zbus::Proxy::new(&connection, item.as_str(), ITEM_PATH, ITEM_INTERFACE)
                 .await
@@ -1011,7 +1023,7 @@ async fn run_watcher_lifecycle(args: &Args) -> Result<(), String> {
             previous_item = Some(item.clone());
             pass("actual-host-registration", format!("cycle {cycle}: {item}"));
             registered.store(false, Ordering::Release);
-            wait_for_tray_line(&receiver, &mut child, &transcript, deadline, false)?;
+            wait_for_tray_line(&mut receiver, &mut child, &transcript, deadline, false).await?;
             items.lock().expect("items").clear();
             pass(
                 "host-disappearance",

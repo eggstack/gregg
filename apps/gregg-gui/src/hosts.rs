@@ -18,10 +18,11 @@
 //! disagree with the CLI's, and the disagreement would only show up as a
 //! config the CLI refuses and the GUI wrote.
 //!
-//! So the mutation goes through [`gregg::cli::add_host`] and
-//! [`gregg::cli::remove_host`], which are the code paths `gregg add` and
-//! `gregg remove` take. The GUI inherits the grammar, the lock, the
-//! validation and the atomic write unchanged.
+//! So the mutation goes through [`gregg::cli::add_host`],
+//! [`gregg::cli::remove_host`] and [`gregg::cli::replace_host`], which are
+//! the code paths `gregg add` and `gregg remove` take (and a single
+//! transaction for a replacement). The GUI inherits the grammar, the lock,
+//! the validation and the atomic write unchanged.
 //!
 //! Those two functions are exposed on their own rather than reached through
 //! `gregg::cli::dispatch`, and the reason is measured. `dispatch` also
@@ -169,21 +170,6 @@ impl ConfigMutations {
             .map(|config| config.systems.len())
             .unwrap_or(0)
     }
-
-    /// Whether the configuration still holds a host at this endpoint.
-    fn has_endpoint(&self, endpoint: &str) -> bool {
-        let Ok(spec) = gregg::endpoint::EndpointSpec::parse_host_only(endpoint) else {
-            return false;
-        };
-        self.store
-            .load_or_default()
-            .map(|config| {
-                config.systems.iter().any(|system| {
-                    system.port == spec.port && system.host.eq_ignore_ascii_case(&spec.host)
-                })
-            })
-            .unwrap_or(false)
-    }
 }
 
 impl HostMutations for ConfigMutations {
@@ -221,21 +207,12 @@ impl HostMutations for ConfigMutations {
                 })
             }
             HostMutation::Replace { from, to, name } => {
-                // The new endpoint is added **first**, so that a refusal —
-                // a malformed endpoint, or one that is already configured —
-                // happens before anything is removed and leaves the
-                // configuration byte-identical.
-                self.run(cli::add_host(&self.store, to, name.as_deref(), false))?;
-                // The old endpoint is removed afterwards. The removal is
-                // exact: the CLI's `remove` matches the host and the port.
-                self.run(cli::remove_host(&self.store, from))?;
-                if self.has_endpoint(from) {
-                    // The replacement is not complete, and saying so is
-                    // better than claiming a host moved when it did not.
-                    return Err(format!(
-                        "{from} is still configured: the replacement did not complete"
-                    ));
-                }
+                // The add and the remove happen in **one transaction** inside
+                // the CLI's `replace_host`: a malformed endpoint, a target
+                // that is already configured, a source that is not, or a
+                // failed write leaves the configuration byte-identical —
+                // there is no moment when both endpoints are configured.
+                self.run(cli::replace_host(&self.store, from, to, name.as_deref()))?;
                 Ok(format!("replaced {from} with {to}"))
             }
         }
@@ -615,6 +592,32 @@ mod tests {
         );
         let config = seam.store().load_or_default().expect("loads");
         assert_eq!(config.systems.len(), 2, "both hosts are still configured");
+    }
+
+    #[test]
+    fn a_replacement_from_a_host_that_is_gone_changes_nothing() {
+        let dir = TempDir::new("replace-missing-source");
+        seed(&dir, "10.0.0.5", 11310, Some("Deadpool"));
+        let seam = seam(&dir);
+        let before = bytes(&dir);
+
+        let error = seam
+            .apply(&HostMutation::Replace {
+                from: "10.0.0.9:11310".to_owned(),
+                to: "10.0.0.6:11310".to_owned(),
+                name: None,
+            })
+            .expect_err("a replacement from a missing host is refused");
+
+        assert!(!error.is_empty(), "a refusal carries a reason: {error}");
+        assert_eq!(
+            bytes(&dir),
+            before,
+            "the add half is rolled back: the target is not left behind"
+        );
+        let config = seam.store().load_or_default().expect("loads");
+        assert_eq!(config.systems.len(), 1);
+        assert_eq!(config.systems[0].host, "10.0.0.5");
     }
 
     #[test]

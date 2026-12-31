@@ -187,13 +187,21 @@ Frontend B ─┴─────────────────────
   from a refusing one, and the connection is dropped. The handshake reply
   already carries the current state, so withholding the premature write costs
   the frontend nothing.
-- **Shutdown is an explicit frame.** When the hub's shutdown token fires (a stop
-  request, the outer cancellation, or a fatal task failure ending the engine),
-  an attached handshaken frontend receives any queued control acknowledgements
-  first and then `FrontendFrame::ShuttingDown` before the connection closes, so
-  a deliberate stop is distinguishable from a transport failure; a connection
-  that has not completed its handshake gets a clean close rather than a
-  shutdown frame it could mistake for its "Hello".
+- **Shutdown is explicit where the transport can bound the write.** When the
+  hub's shutdown token fires (a stop request, the outer cancellation, or a fatal
+  task failure ending the engine), an attached handshaken Unix frontend
+  receives any queued control acknowledgements first and then
+  `FrontendFrame::ShuttingDown` before the connection closes, so a deliberate
+  stop is distinguishable from a transport failure. The sequence is queued as
+  one ordered outbound buffer behind any in-flight frame tail (replacing an
+  unsent snapshot and never overwriting either an in-flight frame or an earlier
+  acknowledgement) and flushed through a bounded non-blocking retry loop, so a
+  stalled peer cannot hold up a stopped daemon. **Windows closes a verified
+  session cleanly without writing a shutdown frame:** a synchronous byte-mode
+  pipe write cannot be bounded, and a stalled frontend must not hang the daemon
+  while it is stopping; the frontend observes a clean disconnect instead. A
+  connection that has not completed its handshake gets a clean close on both
+  platforms rather than a shutdown frame it could mistake for its "Hello".
 - **Ownership boundary in code.** `FleetState` holds the reducer that consumes
   poll batches, EggPool results, and reloads. `AppState` in a frontend has no
   such entry point; its only fleet writer is `adopt_snapshot`. The

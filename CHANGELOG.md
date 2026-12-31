@@ -12,6 +12,26 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-7 correctness fixes (Plan 194):** the optional Slint
+  GUI renders cron records in a content-sized wrapping layout cell instead of a
+  zero-height rectangle, shows `—` rather than a fabricated `0ms` when a
+  record has no child-observed duration, performs host replacement in one
+  `ConfigStore` transaction through `gregg::cli::replace_host`, computes
+  no-snapshot panel content from UI state and clears stale fleet rows on
+  reattach, and redraws host/job selection, EggPool visibility, and About
+  immediately; GUI and native documentation now matches behavior (EggPool
+  intent timing and daemon publication, week-vs-hour evidence harness window,
+  three Linux passes, counts-only tooltip, `Quit Gregg`-only tray menu,
+  pulldown About, direct CLI helpers); the `gregg` client daemon bounds its
+  executable-probe stdout drain deadline and kills/reaps on wait error,
+  documents the Windows clean-close shutdown limitation, and queues ordered
+  acknowledgements plus `ShuttingDown` behind in-flight Unix frames with a
+  bounded nonblocking flush; the Windows tray exercise quotes `Start-Process`
+  arguments, `sni-host` waits asynchronously and kills/waits its GUI child on
+  every path, `scripts/check-gui.sh` is the single CI/local GUI Rust check
+  definition with shellcheck coverage, and the Windows installer restores a
+  previously running `greggd` service when replacement fails.
+
 - **Repository audit cycle-6 correctness fixes (Plan 192):** scheduler running
   rows keep the admission gate that launched them while other rows publish the
   retained `last gate` and expired occurrences publish the reading that decided

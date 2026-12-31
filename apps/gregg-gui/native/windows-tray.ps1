@@ -59,6 +59,30 @@ function Fail {
     exit 1
 }
 
+# Quotes each argument for a native Windows command line.
+#
+# `Start-Process -ArgumentList` joins array elements with single spaces and
+# applies no quoting of its own, so a path containing a space arrives at the
+# child split into two arguments. These are the `CommandLineToArgvW` rules:
+# leave an argument alone unless it needs quoting; otherwise wrap it in double
+# quotes, escape embedded quotes with a backslash while doubling the
+# backslashes before them, and double a trailing backslash run so it cannot
+# escape the closing quote.
+function ConvertTo-ProcessArgumentList {
+    param([string[]] $Values)
+    $quoted = @()
+    foreach ($value in $Values) {
+        if ($value -match '[\s"]') {
+            $escaped = $value -replace '(\\*)"', '$1$1\"'
+            $escaped = $escaped -replace '(\\+)$', '$1$1'
+            $quoted += '"' + $escaped + '"'
+        } else {
+            $quoted += $value
+        }
+    }
+    return $quoted
+}
+
 # Reads a file that another process is still writing to.
 function Read-SharedFile {
     param([string] $Path)
@@ -158,7 +182,7 @@ if (-not (Test-Path -LiteralPath $FixtureScript)) {
     Fail "the fleet fixture $FixtureScript does not exist"
 }
 
-$workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gregg-gui-tray-" + [guid]::NewGuid().ToString("N"))
+$workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gregg-gui-tray-" + [guid]::NewGuid().ToString("N") + " with space")
 New-Item -ItemType Directory -Path $workDir -Force | Out-Null
 
 $guiProcess = $null
@@ -184,13 +208,14 @@ try {
     Write-Log "starting the fleet fixture"
     $portFile = Join-Path $workDir "fixture.port"
     $errFile = Join-Path $workDir "fixture.err"
+    $fixtureArguments = ConvertTo-ProcessArgumentList -Values @(
+        $FixtureScript,
+        "--port", "0",
+        "--log", (Join-Path $workDir "fixture.log"),
+        "--default-mode", "healthy"
+    )
     $fixtureProcess = Start-Process -FilePath $Python `
-        -ArgumentList @(
-            $FixtureScript,
-            "--port", "0",
-            "--log", (Join-Path $workDir "fixture.log"),
-            "--default-mode", "healthy"
-        ) `
+        -ArgumentList $fixtureArguments `
         -RedirectStandardOutput $portFile `
         -RedirectStandardError $errFile `
         -NoNewWindow -PassThru
@@ -252,8 +277,9 @@ try {
     Write-Log "starting the client daemon in the foreground to see what it says"
     $daemonOut = Join-Path $workDir "daemon.stdout"
     $daemonErr = Join-Path $workDir "daemon.stderr"
+    $daemonArguments = ConvertTo-ProcessArgumentList -Values @("--config", $configPath, "daemon", "run")
     $daemonProcess = Start-Process -FilePath $GreggPath `
-        -ArgumentList @("--config", $configPath, "daemon", "run") `
+        -ArgumentList $daemonArguments `
         -RedirectStandardOutput $daemonOut `
         -RedirectStandardError $daemonErr `
         -NoNewWindow -PassThru
@@ -313,8 +339,9 @@ try {
     # standard streams are a console or a file rather than a pipe.
     $restartOut = Join-Path $workDir "restart.out"
     $restartErr = Join-Path $workDir "restart.err"
+    $restartArguments = ConvertTo-ProcessArgumentList -Values @("--config", $configPath, "daemon", "restart")
     $restartProcess = Start-Process -FilePath $GreggPath `
-        -ArgumentList @("--config", $configPath, "daemon", "restart") `
+        -ArgumentList $restartArguments `
         -RedirectStandardOutput $restartOut `
         -RedirectStandardError $restartErr `
         -NoNewWindow -PassThru
@@ -356,8 +383,9 @@ try {
     # the GUI really created a native top-level window. Without the flag the
     # panel stays hidden until the tray is used, and there is no window to
     # find.
+    $guiArguments = ConvertTo-ProcessArgumentList -Values @("--config", $configPath, "--gregg", $GreggPath, "--panel")
     $guiProcess = Start-Process -FilePath $GuiPath `
-        -ArgumentList @("--config", $configPath, "--gregg", $GreggPath, "--panel") `
+        -ArgumentList $guiArguments `
         -RedirectStandardOutput $stdoutFile `
         -RedirectStandardError $stderrFile `
         -NoNewWindow -PassThru

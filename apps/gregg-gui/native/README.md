@@ -2,7 +2,7 @@
 
 > Historical source and evidence from draft #4 (70223e3, CI 40215718703). The forward-port uses current Gregg main; prior measurements and desktop acceptance do not qualify this candidate. Native packaging and interactive acceptance remain outstanding.
 
-Current stacked native Linux exercise adds a watcher-owned but host-unregistered session and two host registration/disappearance cycles. It requires a new live D-Bus tray item on each host reappearance and opens fallback without the explicit panel flag. This remains a headless native exercise, not visible desktop acceptance.
+Current stacked native Linux exercise runs three passes under `linux-tray.sh`: `with-host` (a counts-only tooltip that must not name a host, a `Quit Gregg`-only native context menu, and the pulldown's `pulldown=placed` position), `no-host`, and `watcher-lifecycle` (a watcher-owned but host-unregistered session and two host registration/disappearance cycles; it requires a new live D-Bus tray item on each host reappearance and opens the fallback without the explicit panel flag). This remains a headless native exercise, not visible desktop acceptance.
 
 
 These are the helpers the `gui` CI job runs against the **built** GUI. They
@@ -13,7 +13,7 @@ product code.
 | Path | What it is |
 | --- | --- |
 | `sni-host/` | A Rust helper crate that acts as a real **StatusNotifierItem host** on a D-Bus session bus, so the GUI's Linux system tray can be exercised for real. It is its own Cargo workspace (`[workspace]` in its `Cargo.toml`), so it never becomes a member of `apps/gregg-gui`. |
-| `linux-tray.sh` | The Linux driver: starts the repository's fleet fixture, writes a Gregg configuration that points at it, and runs `sni-host` twice — once with a tray host present and once without. |
+| `linux-tray.sh` | The Linux driver: starts the repository's fleet fixture, writes a Gregg configuration that points at it, and runs `sni-host` in three modes — `with-host` (a tray host is present), `no-host` (no host on the bus) and `watcher-lifecycle` (a watcher name with no registered host, then two host registration/disappearance cycles). |
 | `windows-tray.ps1` | The Windows driver: proves the **core** client-daemon launch path with the CLI, then starts the GUI, waits for its `tray=` startup line, proves a **native top-level window** was created for that process, and checks that the GUI and its client daemon are still running. |
 
 ## Why a real tray host is needed
@@ -31,26 +31,44 @@ whether that name has an owner) and serves the
 
 **The order matters.** `ksni` registers once when the tray is created and
 gives up if no watcher answers then, so the host has to exist *before* the GUI
-starts. Each of the two passes therefore runs under its own `dbus-run-session`,
-so the second pass is guaranteed to find an unowned watcher name.
+starts. Each of the three passes therefore runs under its own
+`dbus-run-session`, so the `no-host` pass is guaranteed to find an unowned
+watcher name and the `watcher-lifecycle` pass starts from a clean bus.
 
 ## What the Linux exercise asserts
 
-With a tray host present:
+With a tray host present (`--mode with-host`):
 
 - the GUI prints `gregg-gui: tray=available`;
 - the GUI registers a StatusNotifierItem, and the watcher's own
   `RegisteredStatusNotifierItems` property lists it;
-- the item's `ToolTip` carries the live fleet status (not the placeholder), and
-  a tray menu label names the configured host;
+- the item's `ToolTip` carries the live fleet **counts** (not the placeholder)
+  and must **not** name the configured host;
+- the native context menu is the context menu: a menu label mentions
+  `Quit Gregg` (the tray's click opens the pulldown, and the menu carries no
+  launcher entries);
 - the item has an icon and a menu;
+- the GUI's `pulldown=placed` line puts the pulldown inside the work area it
+  reported;
 - the GUI is still running.
 
-With **no** tray host present:
+With **no** tray host present (`--mode no-host`):
 
 - the GUI prints `gregg-gui: tray=unavailable`;
+- the fallback window opens without the explicit panel flag;
 - the GUI is still running three seconds later: a desktop with no tray is a
   degraded desktop, not a dead one.
+
+In the watcher-lifecycle pass (`--mode watcher-lifecycle`) the helper owns
+`org.kde.StatusNotifierWatcher` with no registered host, then runs two host
+registration/disappearance cycles:
+
+- with the watcher name owned but no registered host, the GUI reports
+  `tray=unavailable`, opens its fallback without the explicit panel flag and
+  registers no item;
+- on each host reappearance it reports `tray=available` and registers a
+  **new** live D-Bus tray item (the previous item is never reused);
+- on each host disappearance it reports `tray=unavailable` again.
 
 ## What the Windows exercise asserts
 

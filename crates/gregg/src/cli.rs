@@ -918,22 +918,100 @@ pub fn remove_host(store: &ConfigStore, endpoint: &str) -> Result<(), Box<dyn st
     cmd_remove(store, endpoint)
 }
 
+/// Point a configured host at a different endpoint in one transaction.
+///
+/// The new endpoint is added and the old one removed inside one
+/// [`ConfigStore::mutate_with_result`] call, so a refusal — a malformed
+/// endpoint, a target that is already configured, a source that is not — or a
+/// failed validation or write leaves the configuration byte-identical. There is
+/// no intermediate state in which both endpoints are configured.
+///
+/// The target is added with `replace = false`: colliding with another host is
+/// a refusal, not a silent rename of that host.
+///
+/// # Errors
+///
+/// Returns the reason the host was not replaced.
+pub fn replace_host(
+    store: &ConfigStore,
+    from: &str,
+    to: &str,
+    name: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let remove = parse_remove_request(from)?;
+    let add = parse_add_request(to, name)?;
+    let result = store.mutate_with_result(|config| {
+        // The transaction's own refusal is carried through
+        // [`ConfigError::AtomicWrite`] with
+        // [`crate::config::AtomicWriteError::VerificationFailed`]:
+        // `mutate_with_result`'s closure must return a `ConfigError`, and
+        // that variant is the one that carries a caller-supplied reason
+        // verbatim. Returning `Err` here skips validation and the write, so
+        // the file stays untouched.
+        if count_matching(config, &remove) == 0 {
+            return Err(ConfigError::AtomicWrite {
+                path: store.path().to_path_buf(),
+                source: crate::config::AtomicWriteError::VerificationFailed(format!(
+                    "{from} is not configured; nothing was replaced"
+                )),
+            });
+        }
+        add_request_to_config(config, &add, false)?;
+        let removed = remove_request_from_config(config, &remove);
+        let added_present = config
+            .systems
+            .iter()
+            .any(|s| s.port == add.port && s.host.eq_ignore_ascii_case(&add.host));
+        let source_present = config.systems.iter().any(|s| matches_remove(s, &remove));
+        if removed == 0 || !added_present || source_present {
+            return Err(ConfigError::AtomicWrite {
+                path: store.path().to_path_buf(),
+                source: crate::config::AtomicWriteError::VerificationFailed(format!(
+                    "{from} could not be replaced by {to}; nothing was written"
+                )),
+            });
+        }
+        Ok(())
+    });
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => Err(Box::new(e)),
+    }
+}
+
 fn cmd_add(
     store: &ConfigStore,
     endpoint_str: &str,
     name: Option<&str>,
     replace: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let request = parse_add_request(endpoint_str, name)?;
+    let result =
+        store.mutate_with_result(|config| add_request_to_config(config, &request, replace));
+
+    match result {
+        Ok(()) => {
+            eprintln!("added endpoint {endpoint_str}");
+            Ok(())
+        }
+        Err(e) => Err(Box::new(e)),
+    }
+}
+
+/// Parse one `add` request: the endpoint with its explicit port, and the
+/// configured name it carries.
+fn parse_add_request(endpoint_str: &str, name: Option<&str>) -> Result<AddRequest, EndpointError> {
     let target = parse_add_target(endpoint_str)?;
 
     if let (Some(_), Some(_)) = (target.name.as_deref(), name) {
-        return Err(Box::new(EndpointError::AmbiguousName {
+        return Err(EndpointError::AmbiguousName {
             input: endpoint_str.to_string(),
-        }));
+        });
     }
 
     if !target.endpoint.port_was_explicit {
-        return Err(Box::new(EndpointError::ExplicitPortRequired));
+        return Err(EndpointError::ExplicitPortRequired);
     }
 
     let final_name = target
@@ -945,58 +1023,64 @@ fn cmd_add(
         crate::endpoint::validate_name(final_name)?;
     }
 
-    let result = store.mutate_with_result(|config| {
-        let host = target.endpoint.host.clone();
-        let port = target.endpoint.port;
+    Ok(AddRequest {
+        host: target.endpoint.host,
+        port: target.endpoint.port,
+        name: final_name,
+    })
+}
 
-        // Check for exact duplicate. DNS comparison is case-insensitive
-        // (RFC 1035), matching `Config::validate` and `Endpoint::matches_host`.
-        let existing = config
-            .systems
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.port == port && s.host.eq_ignore_ascii_case(&host))
-            .map(|(idx, s)| (idx, s.id.clone()));
+/// Add one parsed request to a configuration in memory.
+///
+/// The caller owns the transaction: this only edits `config`; validation and
+/// the atomic write happen when the enclosing mutation returns.
+fn add_request_to_config(
+    config: &mut Config,
+    request: &AddRequest,
+    replace: bool,
+) -> Result<(), ConfigError> {
+    let host = request.host.clone();
+    let port = request.port;
 
-        if let Some((idx, existing_id)) = existing {
-            if replace {
-                // Preserve the stable ID and fleet position like EggPool
-                // `--replace` so selection, memoization, and poll state
-                // survive a replace instead of resetting.
-                let entry = crate::config::SystemEntry {
-                    id: existing_id,
-                    host,
-                    port,
-                    name: final_name.clone(),
-                };
-                config.systems[idx] = entry;
-                return Ok(());
-            }
-            return Err(ConfigError::Validation(vec![
-                crate::config::ConfigViolation::DuplicateAddress {
-                    address: crate::endpoint::display_address(&host, port),
-                },
-            ]));
+    // Check for exact duplicate. DNS comparison is case-insensitive
+    // (RFC 1035), matching `Config::validate` and `Endpoint::matches_host`.
+    let existing = config
+        .systems
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.port == port && s.host.eq_ignore_ascii_case(&host))
+        .map(|(idx, s)| (idx, s.id.clone()));
+
+    if let Some((idx, existing_id)) = existing {
+        if replace {
+            // Preserve the stable ID and fleet position like EggPool
+            // `--replace` so selection, memoization, and poll state
+            // survive a replace instead of resetting.
+            let entry = crate::config::SystemEntry {
+                id: existing_id,
+                host,
+                port,
+                name: request.name.clone(),
+            };
+            config.systems[idx] = entry;
+            return Ok(());
         }
-
-        let entry = crate::config::SystemEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            host,
-            port,
-            name: final_name.clone(),
-        };
-        config.systems.push(entry);
-
-        Ok(())
-    });
-
-    match result {
-        Ok(()) => {
-            eprintln!("added endpoint {endpoint_str}");
-            Ok(())
-        }
-        Err(e) => Err(Box::new(e)),
+        return Err(ConfigError::Validation(vec![
+            crate::config::ConfigViolation::DuplicateAddress {
+                address: crate::endpoint::display_address(&host, port),
+            },
+        ]));
     }
+
+    let entry = crate::config::SystemEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        host,
+        port,
+        name: request.name.clone(),
+    };
+    config.systems.push(entry);
+
+    Ok(())
 }
 
 /// Parse the input accepted by `gregg add`.
@@ -1065,6 +1149,62 @@ struct AddTarget {
     endpoint: EndpointSpec,
 }
 
+/// One parsed `add` request, ready to be applied to a configuration.
+#[derive(Debug)]
+struct AddRequest {
+    host: String,
+    port: u16,
+    name: Option<String>,
+}
+
+/// One parsed `remove` request, ready to be applied to a configuration.
+#[derive(Debug)]
+struct RemoveRequest {
+    host: String,
+    /// The exact port when the input named one; `None` means host-wide.
+    port: Option<u16>,
+}
+
+/// Parse the input accepted by `gregg remove`.
+fn parse_remove_request(endpoint_str: &str) -> Result<RemoveRequest, EndpointError> {
+    // `remove` takes a stored host on its own, so a bare IPv6 literal is read
+    // as that host rather than as the ambiguous `ipv6:port` shape: the host
+    // `gregg add [2001:db8::1:2]:11310` stored is removable by the very string
+    // in the config. `add` keeps the stricter parse, where the ambiguity has to
+    // be an error rather than a guess.
+    let spec = EndpointSpec::parse_host_only(endpoint_str)?;
+    Ok(RemoveRequest {
+        host: spec.host,
+        port: spec.port_was_explicit.then_some(spec.port),
+    })
+}
+
+/// Whether one configured host is what a remove request names.
+fn matches_remove(system: &crate::config::SystemEntry, request: &RemoveRequest) -> bool {
+    system.host.eq_ignore_ascii_case(&request.host)
+        && request.port.is_none_or(|port| system.port == port)
+}
+
+/// How many configured hosts a remove request names.
+fn count_matching(config: &Config, request: &RemoveRequest) -> usize {
+    config
+        .systems
+        .iter()
+        .filter(|system| matches_remove(system, request))
+        .count()
+}
+
+/// Remove the matching hosts from a configuration in memory.
+///
+/// Returns how many entries were removed.
+fn remove_request_from_config(config: &mut Config, request: &RemoveRequest) -> usize {
+    let original_len = config.systems.len();
+    config
+        .systems
+        .retain(|system| !matches_remove(system, request));
+    original_len - config.systems.len()
+}
+
 fn cmd_list(store: &ConfigStore, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let config = store.load_or_default()?;
 
@@ -1086,37 +1226,9 @@ fn cmd_list(store: &ConfigStore, json: bool) -> Result<(), Box<dyn std::error::E
 }
 
 fn cmd_remove(store: &ConfigStore, endpoint_str: &str) -> Result<(), Box<dyn std::error::Error>> {
-    // `remove` takes a stored host on its own, so a bare IPv6 literal is read
-    // as that host rather than as the ambiguous `ipv6:port` shape: the host
-    // `gregg add [2001:db8::1:2]:11310` stored is removable by the very string
-    // in the config. `add` keeps the stricter parse, where the ambiguity has to
-    // be an error rather than a guess.
-    let spec = EndpointSpec::parse_host_only(endpoint_str)?;
-    let exact_port = if spec.port_was_explicit {
-        Some(spec.port)
-    } else {
-        None // Host-only removal
-    };
-
-    let result = store.mutate_with_result(|config| {
-        let original_len = config.systems.len();
-
-        if let Some(port) = exact_port {
-            // Exact endpoint removal. DNS comparison is case-insensitive
-            // (RFC 1035), matching `Config::validate` and `Endpoint::matches_host`.
-            config
-                .systems
-                .retain(|s| !(s.host.eq_ignore_ascii_case(&spec.host) && s.port == port));
-        } else {
-            // Host-wide removal. DNS comparison is case-insensitive.
-            config
-                .systems
-                .retain(|s| !s.host.eq_ignore_ascii_case(&spec.host));
-        }
-
-        let removed = original_len - config.systems.len();
-        Ok(removed)
-    });
+    let request = parse_remove_request(endpoint_str)?;
+    let result =
+        store.mutate_with_result(|config| Ok(remove_request_from_config(config, &request)));
 
     match result {
         Ok(removed) => {
@@ -2053,6 +2165,76 @@ mod tests {
         assert_eq!(config.systems.len(), 1);
         assert_eq!(config.systems[0].name.as_deref(), Some("Replaced"));
         assert_eq!(config.systems[0].port, 12000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_host_moves_one_host_to_a_new_endpoint() {
+        let dir = tmp_dir("replace_host_moves");
+        let path = dir.join("config.toml");
+        let store = ConfigStore::new(path);
+
+        cmd_add(&store, "192.168.1.1:8080", Some("Old"), false).unwrap();
+        let old_id = store.load_existing().unwrap().systems[0].id.clone();
+
+        replace_host(&store, "192.168.1.1:8080", "192.168.1.2:9090", Some("New")).unwrap();
+
+        let config = store.load_existing().unwrap();
+        assert_eq!(config.systems.len(), 1);
+        assert_eq!(config.systems[0].host, "192.168.1.2");
+        assert_eq!(config.systems[0].port, 9090);
+        assert_eq!(config.systems[0].name.as_deref(), Some("New"));
+        assert_ne!(
+            config.systems[0].id, old_id,
+            "the endpoint is part of the host's identity"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_refused_replace_leaves_the_configuration_byte_identical() {
+        let dir = tmp_dir("replace_host_refused");
+        let path = dir.join("config.toml");
+        let store = ConfigStore::new(path.clone());
+
+        cmd_add(&store, "192.168.1.1:8080", None, false).unwrap();
+        cmd_add(&store, "192.168.1.2:9090", None, false).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        // The target is already configured: the add half is refused, and
+        // because both halves share one transaction the remove half did not
+        // run either.
+        assert!(replace_host(&store, "192.168.1.1:8080", "192.168.1.2:9090", None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(store.load_existing().unwrap().systems.len(), 2);
+
+        // A malformed target is refused before any mutation.
+        assert!(replace_host(&store, "192.168.1.1:8080", "192.168.1.3", None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_replace_from_a_missing_source_does_not_add_the_target() {
+        let dir = tmp_dir("replace_host_missing_source");
+        let path = dir.join("config.toml");
+        let store = ConfigStore::new(path.clone());
+
+        cmd_add(&store, "192.168.1.1:8080", None, false).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        // A separate add-then-remove would have written the new endpoint
+        // before discovering the source was gone; the single transaction
+        // rolls the add back so the file is unchanged.
+        assert!(replace_host(&store, "192.168.1.9:8080", "192.168.1.2:9090", None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let config = store.load_existing().unwrap();
+        assert_eq!(config.systems.len(), 1);
+        assert_eq!(config.systems[0].host, "192.168.1.1");
 
         let _ = fs::remove_dir_all(&dir);
     }

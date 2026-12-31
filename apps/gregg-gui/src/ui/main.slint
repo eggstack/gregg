@@ -1233,14 +1233,19 @@ export component Pulldown inherits Window {
                                 }
 
                                 // The records of the open job.
-                                Rectangle {
-                                    min-height: 0px;
-                                    max-height: 0px;
+                                //
+                                // The container is a layout cell and not a
+                                // height-clamped rectangle: the records have
+                                // to contribute their own height to the
+                                // detail's scroll extent, or they are laid
+                                // out in nothing and can never be scrolled
+                                // into view. It takes no room at all when
+                                // there are no records to show.
+                                if root.cron-records != "" : HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
 
                                     Text {
-                                        x: 10px;
-                                        y: 0px;
-                                        width: max(0px, root.list-content-width - 20px);
                                         text: root.cron-records;
                                         font-size: 11px;
                                         color: Palette.foreground;

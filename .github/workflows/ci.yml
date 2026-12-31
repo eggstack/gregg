@@ -72,7 +72,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Shellcheck
-        run: shellcheck -x scripts/*.sh packaging/*.sh scripts/tests/*.sh
+        run: shellcheck -x scripts/*.sh packaging/*.sh scripts/tests/*.sh apps/gregg-gui/native/*.sh
 
       - name: Install pytest
         run: python3 -m pip install --upgrade pytest
@@ -322,21 +322,14 @@ jobs:
             dbus-x11 \
             dbus-daemon
 
-      - name: Format check
-        timeout-minutes: 10
-        run: cargo fmt --manifest-path apps/gregg-gui/Cargo.toml -- --check
-
-      - name: Clippy
-        timeout-minutes: 30
-        run: cargo clippy --manifest-path apps/gregg-gui/Cargo.toml --all-targets --all-features -- -D warnings
-
-      - name: Test
-        timeout-minutes: 30
-        run: cargo test --manifest-path apps/gregg-gui/Cargo.toml
-
-      - name: Build release
-        timeout-minutes: 30
-        run: cargo build --manifest-path apps/gregg-gui/Cargo.toml --release
+      # The GUI workspace's Rust checks live in scripts/check-gui.sh so local
+      # validation and CI run one definition; the script defaults
+      # RUSTFLAGS="-D warnings" to match this workflow's env. The native tray
+      # exercises below run against the artifacts it built.
+      - name: GUI workspace checks
+        timeout-minutes: 40
+        shell: bash
+        run: bash scripts/check-gui.sh
 
       - name: Native Linux tray exercise (a real StatusNotifierItem host)
         if: runner.os == 'Linux'

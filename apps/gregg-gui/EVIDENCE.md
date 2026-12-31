@@ -105,8 +105,9 @@ monitor window was renamed **Open Gregg** when there was no separate monitor
 window to open, and **Plan 192 removed the launcher entirely** — the native
 menu now carries `Quit Gregg` and nothing else, the summary lives in the tray's
 **tooltip**, and the tray's **click** opens the pulldown. The exercise
-**records** the menu labels it observes rather than asserting on them, so a
-fresh transcript appears in the GUI job's log on every push.
+**asserts** the menu label it requires — `tray-menu-is-the-context-menu`
+requires a menu label to mention `Quit Gregg` — while still recording the
+observed labels in a fresh transcript in the GUI job's log on every push.
 
 *The Windows leg* starts the real GUI, waits for its `tray=` line, and proves
 with `EnumWindows` that it created a **native top-level window** for its own
@@ -293,9 +294,9 @@ Two facts in that measurement matter more than the total.
   the daemon commands, and the daemon reaches the HTTP client and rustls:
   that binary was **14,761,600 bytes**, **2,864,992 bytes** more, with
   `rustls`, `ring`, `hyper`, `http`, `webpki` and `eggfetch_core` all linked
-  in. The GUI now calls `gregg::cli::add_host` and `gregg::cli::remove_host`
-  — the same code paths `gregg add` and `gregg remove` take — and those
-  crates are not in the binary at all.
+  in. The GUI now calls `gregg::cli::add_host`, `gregg::cli::remove_host` and
+  `gregg::cli::replace_host` — the same grammar and store helpers `gregg add`
+  and `gregg remove` use — and those crates are not in the binary at all.
 
 The **runtime** figures in the README are the monitor window's, and Plan 191
 did **not** re-measure them on the 25-host fleet, because the harness that
@@ -1662,9 +1663,11 @@ plane lived in the detail to find it.
 and not a host. So it is now **pinned below the scrolling box** — outside the
 `if` that gates the two views, and outside the box they share — and it is
 shown in **every** view. The link that opens and closes it is in the footer in
-every view too, and the plane is **open from the first frame**: the GUI
-publishes the `EggPool` intent when it attaches, so the daemon is already
-sending the plane the panel shows.
+every view too, and the plane is **open by default**: the GUI publishes the
+`EggPool` intent when the panel opens and releases it when the panel is
+dismissed, so hidden panels ask the daemon for nothing and the plane's data
+appears once the daemon publishes it. The intent governs transmission, never
+fetching.
 
 Two things came with it, and both are the rules the forms already followed:
 
@@ -2108,9 +2111,10 @@ windows the remote was asked for: ["7d", "7d", "7d"]
 summary requests: 3   status requests: 3
 ```
 
-The GUI asked for the **week** window and the terminal-style frontend asked
-for the **month** window. The remote was asked for `7d` three times and for
-`30d` **never**. A worker per frontend would have asked for both windows;
+In this evidence test the harness sets the GUI bridge's `EggPool` window to
+**week** (production defaults to **hour**), while the terminal-style frontend
+asked for the **month** window. The remote was asked for `7d` three times and
+for `30d` **never**. A worker per frontend would have asked for both windows;
 one converged worker only ever asks for the shortest window any active
 frontend asked for. The three `7d` requests are the three daemon-side
 transitions (the GUI opening the pane, the second frontend joining, and that

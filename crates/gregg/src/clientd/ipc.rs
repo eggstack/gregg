@@ -11,7 +11,8 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use crate::clientd::protocol::{
-    parse_length, DaemonRequest, DecodeError, LEN_PREFIX_BYTES, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    parse_length, DaemonRequest, DecodeError, FrontendFrame, LEN_PREFIX_BYTES, MAX_FRAME_BYTES,
+    PROTOCOL_VERSION,
 };
 
 /// Hard ceiling on the bytes buffered from one peer.
@@ -357,6 +358,32 @@ impl Connection {
             self.queued = Some(encoded.to_vec());
         }
         self.flush_outbound()?;
+        Ok(())
+    }
+
+    /// Queue an ordered shutdown sequence behind any frame already in flight.
+    ///
+    /// Every queued acknowledgement is concatenated first and
+    /// [`FrontendFrame::ShuttingDown`] is appended last, all as one ordered
+    /// outbound byte buffer. An unsent queued snapshot is replaced — shutdown
+    /// supersedes latest-state storage — but a frame already in flight is never
+    /// overwritten: its remaining tail stays first and the shutdown sequence
+    /// follows it. The caller flushes the result with
+    /// [`Self::flush_outbound`]; ordering is preserved even if the peer applies
+    /// backpressure partway through the sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TransportError`] when a frame cannot be encoded.
+    pub fn queue_shutdown(&mut self, acks: &[FrontendFrame]) -> Result<(), TransportError> {
+        let shutdown = FrontendFrame::ShuttingDown;
+        let mut ordered = Vec::new();
+        for frame in acks.iter().chain(std::iter::once(&shutdown)) {
+            let encoded = crate::clientd::protocol::encode_frame(frame)
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            ordered.extend_from_slice(&encoded);
+        }
+        self.queued = Some(ordered);
         Ok(())
     }
 
@@ -1765,6 +1792,105 @@ mod tests {
         // The frame in flight arrived whole, and the surviving queued document
         // was the newest one: no dropped prefix, no interleaved frames.
         assert_eq!(received, vec![huge, newest]);
+    }
+
+    /// Shutdown keeps its acknowledgements and `ShuttingDown` ordered behind an
+    /// in-flight frame tail, even when the peer has stopped reading.
+    ///
+    /// The shutdown sequence is concatenated into one ordered outbound buffer:
+    /// an unsent queued snapshot is superseded, the frame already in flight is
+    /// never overwritten, and once the peer resumes reading every frame decodes
+    /// in exact order without a hole or interleaving.
+    #[test]
+    fn a_queued_shutdown_preserves_ack_order_behind_backpressure() {
+        let (writer_raw, reader_raw) = RawUnixStream::pair().expect("socket pair");
+        let mut writer = Connection::new(Stream::Unix(writer_raw));
+        let mut reader = Connection::new(Stream::Unix(reader_raw));
+
+        let in_flight = FrontendFrame::ProtocolError {
+            message: "x".repeat(1024 * 1024),
+        };
+        let in_flight_frame = crate::clientd::protocol::encode_frame(&in_flight).expect("encodes");
+        let superseded = FrontendFrame::Snapshot(Box::new(
+            crate::clientd::snapshot::FrontendSnapshot::empty(Vec::new()),
+        ));
+        let superseded_frame =
+            crate::clientd::protocol::encode_frame(&superseded).expect("encodes");
+        let first_ack = FrontendFrame::ControlAck {
+            generation: 1,
+            accepted: true,
+            detail: None,
+        };
+        let second_ack = FrontendFrame::ControlAck {
+            generation: 2,
+            accepted: false,
+            detail: Some("refused".to_owned()),
+        };
+
+        writer
+            .write_encoded(&in_flight_frame)
+            .expect("writes the in-flight frame");
+        assert!(
+            !writer.outbound_clear(),
+            "the peer is not reading, so a 1 MiB frame cannot be fully in flight"
+        );
+        // An unsent snapshot is waiting when shutdown begins; the shutdown
+        // sequence supersedes it instead of queueing behind it.
+        writer
+            .write_encoded(&superseded_frame)
+            .expect("queues a snapshot");
+        assert!(!writer.outbound_clear());
+
+        writer
+            .queue_shutdown(&[first_ack.clone(), second_ack.clone()])
+            .expect("queues ordered shutdown");
+        assert!(
+            !writer.flush_outbound().expect("still alive"),
+            "the shutdown sequence must still be partially queued"
+        );
+
+        // Drain like the serve loop does: the peer resumes reading and the
+        // writer flushes without blocking. Bounded so a regression that drops
+        // or duplicates bytes fails instead of hanging the suite.
+        let mut read_buffer = vec![0_u8; 64 * 1024];
+        let mut received = Vec::new();
+        let mut iterations = 0_usize;
+        loop {
+            iterations += 1;
+            assert!(iterations < 10_000, "queued shutdown never drained");
+            let flushed = writer
+                .flush_outbound()
+                .expect("shutdown write stays healthy");
+            while let Some(frame) = reader
+                .try_read_frame::<FrontendFrame>()
+                .expect("framing survived shutdown backpressure")
+            {
+                received.push(frame);
+            }
+            match reader.read_available(&mut read_buffer) {
+                Ok(count) => reader
+                    .push_bytes(&read_buffer[..count])
+                    .expect("buffered bytes fit"),
+                Err(TransportError::WouldBlock) => {
+                    if flushed && reader.buffered() == 0 {
+                        break;
+                    }
+                }
+                Err(TransportError::Disconnected) => break,
+                Err(error) => panic!("unexpected read failure: {error}"),
+            }
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                in_flight,
+                first_ack,
+                second_ack,
+                FrontendFrame::ShuttingDown,
+            ],
+            "the in-flight frame drains, then acknowledgements, then shutdown; the queued snapshot is superseded"
+        );
     }
 
     #[tokio::test]

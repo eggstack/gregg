@@ -110,10 +110,14 @@ reads no config file and opens no network connection.
   before the handshake is answered — a frontend identifies its daemon by its
   first frame, and the handshake reply already carries the current state.
 - **Shutdown frame:** when the hub's shutdown token fires (stop request, outer
-  cancellation, or fatal task failure ending the engine), an attached
-  handshaken frontend receives any queued control acks first and then
-  `FrontendFrame::ShuttingDown` before the connection closes; a connection that
-  has not completed its handshake gets a clean close instead.
+  cancellation, or fatal task failure ending the engine), an attached handshaken
+  Unix frontend receives any queued control acks first and then
+  `FrontendFrame::ShuttingDown` before the connection closes, queued as one
+  ordered buffer behind any in-flight frame tail and flushed through a bounded
+  non-blocking retry loop so a stalled peer cannot delay the stop. Windows
+  closes a verified session cleanly without writing a frame (a synchronous
+  pipe write cannot be bounded); a connection that has not completed its
+  handshake gets a clean close on both platforms.
 - **Ownership boundary:** `FleetState` holds the reducers. `AppState` in a TUI
   has no batch/EggPool/reload entry point; `AppState::adopt_snapshot` is its
   only fleet writer. `#[cfg(test)] test_fleet` lets renderer tests drive the

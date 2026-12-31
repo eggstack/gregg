@@ -7,8 +7,10 @@
 # must not raise the root MSRV. That separation means the GUI also needs its
 # OWN checks, and this script is them.
 #
-# The GUI's CI job runs exactly this script, so a green run here is the same
-# claim a green CI run makes.
+# The GUI's CI job runs this script for its Rust checks (fmt, clippy, tests
+# and the release build) and then runs the platform-native tray exercises
+# against the artifacts it built. So a green run here is the same Rust claim a
+# green CI run makes; the native tray exercises themselves are CI-only.
 #
 # Usage:
 #   ./scripts/check-gui.sh [--help]
@@ -47,6 +49,13 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "${REPO_ROOT}"
+
+# CI sets RUSTFLAGS="-D warnings" for the whole workflow. Default to the same
+# here so a local run denies warnings the way CI does, while an explicit
+# caller-supplied RUSTFLAGS is still respected.
+if [[ -z "${RUSTFLAGS:-}" ]]; then
+    export RUSTFLAGS="-D warnings"
+fi
 
 CURRENT_STEP=""
 

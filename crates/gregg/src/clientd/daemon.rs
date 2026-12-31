@@ -35,6 +35,13 @@ use crate::state::{
 /// for. State delivery is unaffected: it is driven by the watch channel.
 const READ_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// How long an orderly Unix shutdown retries a non-blocking flush to a stalled
+/// peer before closing the connection.
+///
+/// The flush itself never blocks; the bound keeps a peer that stopped reading
+/// from holding a stopped daemon in its shutdown path indefinitely.
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// How often the engine re-reduces frontend `EggPool` intents.
 ///
 /// A disconnect changes the converged worker state even though nobody sends a
@@ -1161,25 +1168,59 @@ async fn serve(mut connection: Connection, hub: Arc<Hub>, subscriber: u64) {
 
 /// End the verified frontend session without waiting on a stalled peer.
 ///
-/// Any queued control acknowledgement is written before the typed
-/// `ShuttingDown` frame so a stop requester sees its ack first. Unix writes
-/// are nonblocking. Windows byte-mode pipe writes are not: drop the
-/// connection instead of allowing a stopped daemon to hang.
-fn finish_frontend_shutdown(
+/// On Unix, every queued control acknowledgement is delivered before the typed
+/// `ShuttingDown` frame so a stop requester sees its ack first. Both are
+/// queued as one ordered buffer behind any in-flight frame tail and flushed
+/// through a bounded non-blocking retry loop: the socket write never blocks,
+/// and a peer that stops reading cannot keep a stopped daemon alive.
+///
+/// **Windows closes the session cleanly without writing anything.** Byte-mode
+/// named-pipe writes are synchronous and cannot be bounded without overlapped
+/// I/O, so writing a shutdown frame could hang a daemon that is already
+/// stopping; the frontend observes a clean disconnect instead.
+async fn finish_frontend_shutdown(
     connection: &mut Connection,
     ack_rx: &mut mpsc::Receiver<FrontendFrame>,
     handshake_done: bool,
 ) {
+    finish_frontend_shutdown_within(connection, ack_rx, handshake_done, SHUTDOWN_FLUSH_TIMEOUT)
+        .await;
+}
+
+/// [`finish_frontend_shutdown`] with an explicit flush budget.
+///
+/// The budget is a parameter so the stalled-peer case can be exercised without
+/// spending the production bound in a test.
+#[cfg_attr(not(unix), allow(clippy::unused_async))]
+async fn finish_frontend_shutdown_within(
+    connection: &mut Connection,
+    ack_rx: &mut mpsc::Receiver<FrontendFrame>,
+    handshake_done: bool,
+    flush_budget: Duration,
+) {
     #[cfg(unix)]
     if handshake_done {
+        let mut acks = Vec::new();
         while let Ok(frame) = ack_rx.try_recv() {
-            let _ = connection.write_frame(&frame);
+            acks.push(frame);
         }
-        let _ = connection.write_frame(&FrontendFrame::ShuttingDown);
-        let _ = connection.flush_outbound();
+        if connection.queue_shutdown(&acks).is_ok() {
+            let deadline = tokio::time::Instant::now() + flush_budget;
+            loop {
+                match connection.flush_outbound() {
+                    Ok(true) | Err(_) => break,
+                    Ok(false) => {
+                        if tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(READ_POLL_INTERVAL).await;
+                    }
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
-    let _ = (connection, ack_rx, handshake_done);
+    let _ = (connection, ack_rx, handshake_done, flush_budget);
 }
 
 async fn serve_inner(
@@ -1194,7 +1235,7 @@ async fn serve_inner(
 
     loop {
         if hub.shutdown.is_cancelled() {
-            finish_frontend_shutdown(connection, &mut ack_rx, handshake_done);
+            finish_frontend_shutdown(connection, &mut ack_rx, handshake_done).await;
             return Ok(());
         }
         if !handshake_done {
@@ -1253,7 +1294,7 @@ async fn serve_inner(
             }) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Closed(_)) if hub.shutdown.is_cancelled() => {
-                    finish_frontend_shutdown(connection, &mut ack_rx, handshake_done);
+                    finish_frontend_shutdown(connection, &mut ack_rx, handshake_done).await;
                     return Ok(());
                 }
                 Err(_) => {
@@ -1269,17 +1310,19 @@ async fn serve_inner(
             // The daemon is winding down: a stop request from any frontend,
             // the outer cancellation, or a fatal task failure that ends the
             // engine (all of which cancel this same token before teardown
-            // completes). Tell an attached frontend explicitly so the close
-            // is a deliberate `ShuttingDown` frame, not a transport failure.
+            // completes). End the verified session explicitly where the
+            // transport can bound the write: Unix delivers queued
+            // acknowledgements then `ShuttingDown`, while Windows closes
+            // cleanly without a shutdown write (see `finish_frontend_shutdown`).
             () = hub.shutdown.cancelled() => {
-                finish_frontend_shutdown(connection, &mut ack_rx, handshake_done);
+                finish_frontend_shutdown(connection, &mut ack_rx, handshake_done).await;
                 return Ok(());
             }
             changed = snapshots.changed() => {
                 if changed.is_err() {
                     // The daemon is gone. Report the reason rather than
                     // looking like a network failure.
-                    finish_frontend_shutdown(connection, &mut ack_rx, handshake_done);
+                    finish_frontend_shutdown(connection, &mut ack_rx, handshake_done).await;
                     return Ok(());
                 }
                 // Do not publish before the handshake has been answered. The
@@ -1918,12 +1961,21 @@ pub(crate) mod test_support {
 
         running.shutdown().await;
         tokio::time::timeout(Duration::from_secs(5), async {
+            // Unix delivers queued acknowledgements then the typed frame before
+            // closing. Windows cannot bound a synchronous byte-mode pipe write,
+            // so a verified session is closed cleanly without a shutdown frame.
             #[cfg(unix)]
             let mut saw_shutdown = false;
             loop {
                 match attached.frames.next().await {
-                    #[cfg(unix)]
-                    Ok(FrontendFrame::ShuttingDown) => saw_shutdown = true,
+                    Ok(FrontendFrame::ShuttingDown) => {
+                        #[cfg(unix)]
+                        {
+                            saw_shutdown = true;
+                        }
+                        #[cfg(windows)]
+                        panic!("Windows closes a verified session without a shutdown frame");
+                    }
                     Ok(FrontendFrame::Snapshot(_) | FrontendFrame::ControlAck { .. }) => {}
                     Err(crate::clientd::FrontError::Disconnected) => break,
                     other => panic!("unexpected shutdown result: {other:?}"),
@@ -1932,7 +1984,7 @@ pub(crate) mod test_support {
             #[cfg(unix)]
             assert!(
                 saw_shutdown,
-                "an unbackpressured verified Unix session receives typed shutdown"
+                "a verified Unix session receives typed shutdown before close"
             );
         })
         .await
@@ -3635,8 +3687,8 @@ mod tests {
         running.shutdown().await;
     }
 
-    /// An attached frontend must be told the daemon is shutting down, rather
-    /// than only observing the connection close as a transport failure.
+    /// On Unix, an attached frontend must be told the daemon is shutting down,
+    /// rather than only observing the connection close as a transport failure.
     #[tokio::test]
     async fn an_attached_frontend_is_told_before_the_daemon_closes() {
         let dir = TempDir::new("shutdown-frame");
@@ -3675,6 +3727,60 @@ mod tests {
         );
 
         running.shutdown().await;
+    }
+
+    /// A stalled Unix peer must not hold the daemon's shutdown path past its
+    /// flush budget.
+    ///
+    /// The connection is genuinely backpressured (a large frame the peer never
+    /// reads), and the flush loop is non-blocking and deadline-bounded, so the
+    /// call returns promptly without waiting for the peer to resume.
+    #[tokio::test]
+    async fn a_stalled_unix_peer_cannot_hold_shutdown_past_its_budget() {
+        let dir = TempDir::new("shutdown-bounded");
+        let candidates = vec![dir.socket_path()];
+        let mut listener = ipc::bind(&candidates).expect("binds");
+        let _peer = ipc::connect(&candidates).expect("connects");
+        let mut connection = listener.accept().await.expect("accepts");
+        // The peer never reads, so this frame cannot drain and leaves the
+        // connection permanently backpressured.
+        let huge = encode_frame(&FrontendFrame::ProtocolError {
+            message: "x".repeat(2 * 1024 * 1024),
+        })
+        .expect("encodes");
+        connection.write_encoded(&huge).expect("writes");
+        assert!(
+            !connection.outbound_clear(),
+            "the peer is not draining, so the frame must still be in flight"
+        );
+
+        let (ack_tx, mut ack_rx) = mpsc::channel(super::ACK_CHANNEL_CAPACITY);
+        ack_tx
+            .send(FrontendFrame::ControlAck {
+                generation: 1,
+                accepted: true,
+                detail: None,
+            })
+            .await
+            .expect("ack queued");
+
+        let started = std::time::Instant::now();
+        super::finish_frontend_shutdown_within(
+            &mut connection,
+            &mut ack_rx,
+            true,
+            Duration::from_millis(40),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a stalled peer must not hold shutdown beyond its budget: {elapsed:?}"
+        );
+        assert!(
+            ack_rx.try_recv().is_err(),
+            "queued acknowledgements are taken for the shutdown sequence"
+        );
     }
 
     #[tokio::test]

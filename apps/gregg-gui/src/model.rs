@@ -1195,10 +1195,13 @@ fn cron_view(entry: &SystemCronDto, selection: &Selection, now_unix_ms: u64) -> 
 /// what the operator sees, and it is never interpreted as styling.
 fn record_lines(record: &gregg::cron::CronRecord) -> Vec<String> {
     let run = &record.record;
+    let duration = run
+        .duration_ms
+        .map_or_else(|| MISSING.to_owned(), gregg::cron::duration_label);
     let mut lines = vec![format!(
         "{}  {}",
         gregg::cron::outcome_label(run.outcome),
-        gregg::cron::duration_label(run.duration_ms.unwrap_or(0))
+        duration
     )];
     for (label, output) in [("out", &run.stdout), ("err", &run.stderr)] {
         let text = gregg::sanitize::sanitize_single_line(&output.text).text;
@@ -2559,6 +2562,30 @@ mod tests {
                 .as_str()
             ),
             "{lines:?}"
+        );
+    }
+
+    /// A record with no child-observed duration says so instead of
+    /// fabricating zero: a non-child outcome never ran a child to time.
+    #[test]
+    fn a_non_child_record_without_a_duration_is_missing_not_zero() {
+        let mut record = cron_record(1, SchedulerOutcomeV2::SpawnFailed, output(""), output(""));
+        record.record.duration_ms = None;
+        record.record.exit_code = None;
+        let lines = record_lines(&record);
+        let expected = format!(
+            "{}  {}",
+            gregg::cron::outcome_label(SchedulerOutcomeV2::SpawnFailed),
+            MISSING
+        );
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some(expected.as_str()),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("0ms")),
+            "the missing duration must not be fabricated as zero: {lines:?}"
         );
     }
 

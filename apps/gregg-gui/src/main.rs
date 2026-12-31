@@ -257,6 +257,13 @@ struct UiState {
     panel_message: String,
     /// Whether the last action failed.
     panel_message_is_error: bool,
+    /// Whether the attribution block is open.
+    ///
+    /// The attribution is a pulldown property, but whether it is showing is
+    /// the state's own: the height calculation must answer for the block
+    /// before the pulldown has been built and without asking the component
+    /// what it is showing.
+    about_visible: bool,
     /// Whether this desktop has a tray, as the last probe found.
     ///
     /// The probe runs off the UI thread, so its answer is kept here rather
@@ -288,6 +295,7 @@ impl Default for UiState {
             form: HostForm::default(),
             panel_message: String::new(),
             panel_message_is_error: false,
+            about_visible: false,
             tray_support: platform::TraySupport::default(),
         }
     }
@@ -973,6 +981,7 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
     });
 
     let callback_state = Arc::clone(&state);
+    let callback_panel = panel.as_weak();
     let callback_bridge = Arc::clone(&bridge);
     panel.on_host_selected(move |id| {
         let mut state = callback_state.lock().expect("state lock");
@@ -982,6 +991,9 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
         // released so the daemon stops transmitting them.
         state.selection.cron_job = None;
         callback_bridge.set_cron_intent(None);
+        // The selection is local state: the fleet highlight and the detail
+        // block change now, not when the next daemon document arrives.
+        render_panel(&mut state, Some(&callback_panel));
     });
 
     // The two views. The fleet is a list of hosts and their bars; the detail
@@ -1003,6 +1015,7 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
     });
 
     let callback_state = Arc::clone(&state);
+    let callback_panel = panel.as_weak();
     let callback_bridge = Arc::clone(&bridge);
     panel.on_job_selected(move |job| {
         let mut state = callback_state.lock().expect("state lock");
@@ -1018,9 +1031,12 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
             job: job.to_string(),
             display_history: CRON_DISPLAY_HISTORY,
         }));
+        // The selected job is marked now; the records follow from the daemon.
+        render_panel(&mut state, Some(&callback_panel));
     });
 
     let callback_state = Arc::clone(&state);
+    let callback_panel = panel.as_weak();
     let callback_bridge = Arc::clone(&bridge);
     panel.on_eggpool_toggled(move || {
         let mut state = callback_state.lock().expect("state lock");
@@ -1036,13 +1052,25 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
         } else {
             callback_bridge.set_eggpool_intent(None);
         }
+        // The plane is shown or hidden from the state now: hiding it must not
+        // leave a gap, and resizing waits for nobody.
+        render_panel(&mut state, Some(&callback_panel));
     });
 
+    let callback_state = Arc::clone(&state);
     let about_panel = panel.as_weak();
     panel.on_about_requested(move || {
+        let Ok(mut state) = callback_state.lock() else {
+            return;
+        };
+        state.about_visible = true;
         if let Some(panel) = about_panel.upgrade() {
             panel.set_about_text(SLINT_ATTRIBUTION.into());
         }
+        // The attribution takes a row of its own in the panel's height, so
+        // the panel is resized now rather than waiting for a daemon
+        // round-trip that may never come.
+        render_panel(&mut state, Some(&about_panel));
     });
 
     // ------------------------------------------------------- host management
@@ -1270,7 +1298,7 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
         };
         let mut state = callback_state.lock().expect("state lock");
         state.panel_offset = None;
-        let content = content_from_state(&state, &panel);
+        let content = content_from_state(&state);
         resize_panel(&mut state, &panel, &content);
         if let Err(error) = state::store(&callback_path, state::PanelGeometry::default()) {
             eprintln!("gregg-gui: cannot reset saved placement: {error}");
@@ -1353,6 +1381,7 @@ fn dismiss_state(state: &mut UiState) {
     state.view_mode = ViewMode::Fleet;
     state.form = HostForm::default();
     state.selection.cron_job = None;
+    state.about_visible = false;
 }
 
 fn panel_epoch_is_current(state: &UiState, epoch: u64) -> bool {
@@ -1383,6 +1412,7 @@ fn show_pulldown(panel: &Pulldown, host: &PulldownHost, may_recover: bool) {
     if let Ok(mut state) = state.lock() {
         state.panel_visible = true;
         state.panel_epoch = state.panel_epoch.wrapping_add(1);
+        state.about_visible = false;
         if state.eggpool_visible {
             host.context.bridge.set_eggpool_intent(Some(EggpoolDesired {
                 active: true,
@@ -1492,7 +1522,7 @@ fn place_pulldown(panel: &Pulldown, host: &PulldownHost, attempts_left: u8) {
     let overlay_ready = platform::prepare_overlay(panel.get_window_title().as_str());
     let content = (
         placement::metrics::DEFAULT_WIDTH,
-        placement::content_height(&content_from_state(&guard, panel)),
+        placement::content_height(&content_from_state(&guard)),
     );
     let size = placement::panel_size(content, area.as_ref());
     panel.window().set_size(size);
@@ -1612,21 +1642,34 @@ fn empty_detail_section() -> DetailSection {
 
 /// The content, for the height calculation, from the state alone.
 ///
-/// The placement asks for the height a few times while the native window
-/// appears, and it is the only caller that does not already have a model.
-fn content_from_state(state: &UiState, panel: &Pulldown) -> placement::Content {
+/// A panel with no document is still a panel: it carries its notices, its
+/// form and the attribution block, and it has the same box floor as a fleet
+/// of no hosts. Returning [`placement::Content::default`] here made a
+/// disconnected panel a size its content did not call for — the status line,
+/// the form and the attribution had no reserved height.
+fn content_from_state(state: &UiState) -> placement::Content {
     let Some(snapshot) = state.snapshot.as_ref() else {
-        return placement::Content::default();
+        return placement::Content {
+            hosts: 0,
+            online_hosts: 0,
+            about: state.about_visible,
+            status: !connection_text(&state.connection).is_empty(),
+            message: !state.panel_message.is_empty(),
+            warning: !platform::tray_warning_text(&state.tray_support).is_empty(),
+            form: !state.view_mode.is_panel(),
+            eggpool_rows: 0,
+        };
     };
     let model = model::project(snapshot, &state.selection, &state.connection, now_unix_ms());
-    content_for(state, panel, &model)
+    content_for(state, &model)
 }
 
 /// What the pulldown is showing, as the height calculation sees it.
 ///
-/// The lines the pulldown shows are read from the pulldown itself: they are
-/// what is on screen, and the height has to answer for what is on screen.
-fn content_for(state: &UiState, panel: &Pulldown, model: &GuiViewModel) -> placement::Content {
+/// Every input is UI state: the notices and the attribution are the state's
+/// own, so the calculation answers for a panel that has not been built yet as
+/// well as for the one on screen.
+fn content_for(state: &UiState, model: &GuiViewModel) -> placement::Content {
     placement::Content {
         hosts: model.systems.len(),
         online_hosts: model
@@ -1634,10 +1677,10 @@ fn content_for(state: &UiState, panel: &Pulldown, model: &GuiViewModel) -> place
             .iter()
             .filter(|card| card.block.online)
             .count(),
-        about: !panel.get_about_text().is_empty(),
-        status: !panel.get_status_text().is_empty(),
-        message: !panel.get_panel_message().is_empty(),
-        warning: !panel.get_tray_warning().is_empty(),
+        about: state.about_visible,
+        status: !connection_text(&state.connection).is_empty(),
+        message: !state.panel_message.is_empty(),
+        warning: !platform::tray_warning_text(&state.tray_support).is_empty(),
         form: !state.view_mode.is_panel(),
         eggpool_rows: eggpool_plane(state, model.eggpool.as_ref())
             .map_or(0, |group| group.rows.len()),
@@ -1810,7 +1853,7 @@ fn push_view(state: &mut UiState, panel: &slint::Weak<Pulldown>) {
         panel.invoke_take_focus();
     }
 
-    resize_panel(state, &panel, &content_from_state(state, &panel));
+    resize_panel(state, &panel, &content_from_state(state));
 }
 
 /// Take everything the bridge published and push it into the components.
@@ -1922,7 +1965,27 @@ fn render_panel(state: &mut UiState, panel: Option<&slint::Weak<Pulldown>>) {
     });
 
     let Some(model) = model else {
+        // A reattach must not leave the previous daemon's fleet on screen.
+        // Every model-derived property is cleared and pushed, the connection
+        // status is set, and the pane box and form height follow the state so
+        // the panel is sized for what it actually shows.
+        let hosts: Vec<FleetHost> = Vec::new();
+        panel.set_hosts(slint::ModelRc::from(hosts.as_slice()));
+        panel.set_detail_host(empty_fleet_host());
+        let sections: Vec<DetailSection> = Vec::new();
+        panel.set_detail_sections(slint::ModelRc::from(sections.as_slice()));
+        let jobs: Vec<JobRow> = Vec::new();
+        panel.set_jobs(slint::ModelRc::from(jobs.as_slice()));
+        panel.set_cron_records(SharedString::new());
+        panel.set_eggpool_section(empty_detail_section());
+        panel.set_eggpool_height(0.0);
+        panel.set_fleet_summary(SharedString::new());
+        panel.set_selected_host_id(SharedString::new());
         panel.set_status_text(SharedString::from(connection_text(&state.connection)));
+        let content = content_from_state(state);
+        panel.set_pane_box_height(placement::box_height(&content));
+        panel.set_form_height(placement::metrics::FORM_HEIGHT);
+        resize_panel(state, &panel, &content);
         return;
     };
 
@@ -2005,7 +2068,7 @@ fn render_panel(state: &mut UiState, panel: Option<&slint::Weak<Pulldown>>) {
     // The pulldown's size follows what it carries. The host list's height
     // and the form's height are the two parts of it that are the content's,
     // and the rest is computed from them.
-    let content = content_for(state, &panel, &model);
+    let content = content_for(state, &model);
     panel.set_pane_box_height(placement::box_height(&content));
     panel.set_form_height(placement::metrics::FORM_HEIGHT);
     resize_panel(state, &panel, &content);
@@ -2345,6 +2408,41 @@ mod tests {
         );
     }
 
+    /// The open job's records are an in-layout cell, not a height-clamped box.
+    ///
+    /// A `min-height: 0px; max-height: 0px` rectangle laid the records out in
+    /// nothing: they could not contribute to the detail's scroll extent, so
+    /// they could never be scrolled into view. The container has to be a
+    /// layout cell that takes the records' own height, and it has to take no
+    /// room when there are no records.
+    #[test]
+    fn the_cron_records_are_an_in_layout_cell_that_takes_its_own_height() {
+        let start = SLINT
+            .find("// The records of the open job.")
+            .expect("the records block is in the pulldown");
+        let end = SLINT[start..]
+            .find("// --------------------------------------------------- the forms")
+            .expect("the forms follow the records")
+            + start;
+        let block = &SLINT[start..end];
+        assert!(
+            block.contains(r#"if root.cron-records != "" : HorizontalLayout {"#),
+            "the records are hidden when empty and laid out in a layout cell: {block}"
+        );
+        assert!(
+            block.contains("padding-left: 10px;") && block.contains("padding-right: 10px;"),
+            "the records keep the block's horizontal padding: {block}"
+        );
+        assert!(
+            block.contains("text: root.cron-records;") && block.contains("wrap: word-wrap;"),
+            "the records are a wrapping text cell: {block}"
+        );
+        assert!(
+            !block.contains("min-height: 0px;") && !block.contains("max-height: 0px;"),
+            "the records must not be clamped to zero height: {block}"
+        );
+    }
+
     #[test]
     fn the_hosts_actions_are_not_on_every_row() {
         // The actions are the pulldown's own affordances, aimed at the
@@ -2547,6 +2645,179 @@ mod tests {
         assert!(!state.panel_visible);
         assert!(state.panel_position.is_none());
         assert!(state.panel_offset.is_none());
+    }
+
+    // ---------------------------------------------------------------------
+    // No-document sizing and local redraws.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn a_panel_with_no_document_is_sized_for_what_it_shows() {
+        let state = UiState {
+            connection: ConnectionState::Disconnected {
+                reason: "EOF".to_owned(),
+            },
+            ..UiState::default()
+        };
+        let content = content_from_state(&state);
+        assert_eq!(content.hosts, 0);
+        assert_eq!(content.online_hosts, 0);
+        assert_eq!(content.eggpool_rows, 0);
+        assert!(!content.about);
+        assert!(!content.form);
+        assert!(content.status, "the disconnect reason is a visible notice");
+        assert!(
+            placement::content_height(&content)
+                > placement::content_height(&placement::Content::default()),
+            "the status line the panel shows is reserved in its height"
+        );
+
+        let warned = UiState {
+            tray_support: platform::TraySupport::Unavailable {
+                reason: "no StatusNotifierItem host".to_owned(),
+            },
+            ..UiState::default()
+        };
+        assert!(
+            content_from_state(&warned).warning,
+            "the tray warning is a notice the state carries"
+        );
+    }
+
+    #[test]
+    fn a_no_document_form_reserves_the_form_height() {
+        let fleet_state = UiState::default();
+        let form_state = UiState {
+            view_mode: ViewMode::AddHost,
+            ..UiState::default()
+        };
+        let fleet = content_from_state(&fleet_state);
+        let form = content_from_state(&form_state);
+        assert!(!fleet.form);
+        assert!(form.form);
+        assert!(
+            ((placement::content_height(&form) - placement::content_height(&fleet))
+                - (placement::metrics::FORM_HEIGHT - placement::box_height(&fleet)))
+            .abs()
+                < 1e-3,
+            "the form takes its own height instead of the fleet's box"
+        );
+    }
+
+    #[test]
+    fn the_about_block_is_reserved_before_a_daemon_round_trip() {
+        let closed = UiState::default();
+        let mut open = UiState {
+            about_visible: true,
+            ..UiState::default()
+        };
+        let closed_content = content_from_state(&closed);
+        let open_content = content_from_state(&open);
+        assert!(!closed_content.about);
+        assert!(open_content.about);
+        assert!(
+            ((placement::content_height(&open_content)
+                - placement::content_height(&closed_content))
+                - (placement::metrics::ABOUT_LINES * placement::metrics::ABOUT_LINE
+                    + placement::metrics::BODY_SPACING))
+                .abs()
+                < 1e-3,
+            "opening About grows the panel immediately"
+        );
+        dismiss_state(&mut open);
+        assert!(!open.about_visible, "a dismissal closes the attribution");
+    }
+
+    #[test]
+    fn the_fleet_and_detail_share_one_height_with_no_document() {
+        let fleet = UiState {
+            view_mode: ViewMode::Fleet,
+            ..UiState::default()
+        };
+        let detail = UiState {
+            view_mode: ViewMode::Detail,
+            ..UiState::default()
+        };
+        assert_eq!(
+            content_from_state(&fleet),
+            content_from_state(&detail),
+            "toggling the view must not move the control under the pointer"
+        );
+    }
+
+    #[test]
+    fn a_retained_document_still_counts_the_fleet_when_disconnected() {
+        let state = UiState {
+            snapshot: Some(Box::new(document(1, 2))),
+            connection: ConnectionState::Disconnected {
+                reason: "EOF".to_owned(),
+            },
+            ..UiState::default()
+        };
+        let content = content_from_state(&state);
+        assert_eq!(content.hosts, 2, "the retained fleet is still shown");
+        assert!(content.status, "the disconnect notice is shown above it");
+    }
+
+    /// The no-document branch clears every fleet property before returning:
+    /// a reattach must not leave the previous daemon's fleet on screen.
+    #[test]
+    fn a_panel_with_no_document_clears_every_fleet_property() {
+        let source = include_str!("main.rs");
+        let start = source
+            .find("let Some(model) = model else {")
+            .expect("the no-document branch is in render_panel");
+        let end = source[start..]
+            .find("return;\n    };")
+            .expect("the no-document branch returns early")
+            + start;
+        let branch = &source[start..end];
+        for property in [
+            "set_hosts(",
+            "set_detail_host(",
+            "set_detail_sections(",
+            "set_jobs(",
+            "set_cron_records(",
+            "set_eggpool_section(",
+            "set_eggpool_height(",
+            "set_fleet_summary(",
+            "set_selected_host_id(",
+            "set_status_text(",
+            "set_pane_box_height(",
+            "set_form_height(",
+            "resize_panel(",
+        ] {
+            assert!(
+                branch.contains(property),
+                "the no-document branch pushes `{property}`: {branch}"
+            );
+        }
+    }
+
+    /// The local-only callbacks redraw immediately instead of waiting for the
+    /// daemon: a disconnected panel would otherwise never show the change.
+    #[test]
+    fn the_local_callbacks_redraw_without_a_daemon_round_trip() {
+        let source = include_str!("main.rs");
+        for callback in [
+            "panel.on_host_selected(",
+            "panel.on_job_selected(",
+            "panel.on_eggpool_toggled(",
+            "panel.on_about_requested(",
+        ] {
+            let start = source
+                .find(callback)
+                .unwrap_or_else(|| panic!("`{callback}` is wired"));
+            let end = source[start..]
+                .find("\n    });")
+                .unwrap_or_else(|| panic!("`{callback}` has a body"))
+                + start;
+            let body = &source[start..end];
+            assert!(
+                body.contains("render_panel("),
+                "`{callback}` redraws immediately: {body}"
+            );
+        }
     }
 
     /// The pulldown is dismissed when it loses the keyboard focus.

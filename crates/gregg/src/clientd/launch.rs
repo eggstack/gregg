@@ -695,16 +695,21 @@ fn verify_gregg_client_executable_with_timeout(
             ))
         })?;
 
-    // Drain stdout on its own thread. Two reasons, and both are real: a child
-    // that writes more than the pipe buffer would otherwise block forever and
-    // never exit, and the answer has to be in hand the moment the child does
-    // exit.
+    // Drain stdout on its own thread and hand the result back through a
+    // channel. Two reasons, and both are real: a child that writes more than
+    // the pipe buffer would otherwise block forever and never exit, and the
+    // answer has to be in hand the moment the child does exit. The channel also
+    // keeps the wait bounded: a descendant that inherited the pipe's write end
+    // can hold it open long after the child exits, and joining the drain thread
+    // would wait for that descendant instead of for the probe's deadline.
     let stdout = child.stdout.take().map(|mut pipe| {
+        let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
             let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
-            buffer
-        })
+            let _ = sender.send(buffer);
+        });
+        receiver
     });
 
     // The probe is bounded. An executable that never exits must not hang the
@@ -716,6 +721,10 @@ fn verify_gregg_client_executable_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
+                // The child was spawned, so an unobservable status must not
+                // leave it running or unreaped.
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(EnsureError::Executable(format!(
                     "could not run {} version: {error}",
                     absolute.display()
@@ -734,9 +743,26 @@ fn verify_gregg_client_executable_with_timeout(
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    let answer = stdout
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+    // The drain thread only finishes at EOF. A descendant holding stdout open
+    // never produces that EOF, so wait for the buffered answer only until the
+    // probe's shared deadline instead of joining the thread; the descendant is
+    // deliberately not waited for.
+    let answer = match stdout {
+        Some(receiver) => match receiver
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            Ok(buffer) => buffer,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(EnsureError::Executable(format!(
+                    "{} version did not answer within {} ms",
+                    absolute.display(),
+                    timeout.as_millis()
+                )));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        },
+        None => Vec::new(),
+    };
     let answer = String::from_utf8_lossy(&answer);
     let answer = answer.trim();
 
@@ -1589,5 +1615,85 @@ mod tests {
                 "the rotated endpoint must be gone before the launcher spawns"
             );
         });
+    }
+
+    // ── Executable identity probe ─────────────────────────────────────
+
+    /// A normal wrapper answer still arrives through the channel.
+    #[test]
+    fn an_executable_probe_reads_the_identity_answer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("probe-ok");
+        let script = dir.0.join("version.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'gregg 1.2.3\\n'\n").expect("writes wrapper");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("makes wrapper executable");
+
+        let answer = verify_gregg_client_executable_with_timeout(&script, Duration::from_secs(2))
+            .expect("the wrapper identifies itself");
+        assert_eq!(answer, "gregg 1.2.3");
+    }
+
+    /// A descendant holding the probe's stdout open must not extend the probe
+    /// past its deadline.
+    ///
+    /// The drain thread reads to EOF, so a backgrounded descendant inheriting
+    /// the pipe's write end keeps it open after the probed child exits. Waiting
+    /// on that thread used to ignore the probe deadline. The answer is now
+    /// bounded by the same deadline as the child's exit, and a missing answer
+    /// fails as `Executable` without waiting for the descendant.
+    #[test]
+    fn an_executable_probe_is_bounded_when_a_descendant_holds_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("probe-descendant");
+        let script = dir.0.join("slow-version.sh");
+        let pidfile = dir.0.join("descendant.pid");
+        let body = format!(
+            "#!/bin/sh\nsleep 30 &\nprintf '%s\\n' \"$!\" > '{}'\nprintf 'gregg 1.0.0\\n'\n",
+            pidfile.display()
+        );
+        std::fs::write(&script, body).expect("writes wrapper");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("makes wrapper executable");
+
+        let timeout = Duration::from_millis(500);
+        let started = std::time::Instant::now();
+        let result = verify_gregg_client_executable_with_timeout(&script, timeout);
+        let elapsed = started.elapsed();
+
+        // Stop the descendant that pins stdout open before asserting, so a
+        // failed assertion cannot leave a sleep behind for the test's lifetime.
+        let pidfile_contents = std::fs::read_to_string(&pidfile).ok();
+        if let Some(pid) = pidfile_contents
+            .as_deref()
+            .map(str::trim)
+            .filter(|pid| !pid.is_empty())
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        assert!(
+            pidfile_contents.is_some(),
+            "the wrapper must have exited after backgrounding a descendant that holds stdout"
+        );
+        let error = result.expect_err("stdout never reaches EOF before the deadline");
+        assert!(
+            matches!(
+                &error,
+                EnsureError::Executable(message)
+                    if message.contains("did not answer within 500 ms")
+            ),
+            "expected a probe timeout error, got {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the probe waited {elapsed:?} for a descendant instead of honoring its {timeout:?} deadline"
+        );
     }
 }

@@ -346,6 +346,37 @@ if ($stopIndex -lt 0 -or $copyIndex -lt 0 -or $stopIndex -gt $copyIndex) {
 if ($installerText -notmatch '-StoppedBeforeCopy') {
     throw "install.ps1 must pass the pre-copy stopped state into Transition-UserLocalClientd"
 }
+# A previously running greggd SCM service is stopped before replacement, so a
+# copy or service-registration failure must restore it: record the running
+# state up front, then restart greggd from that flag on the failure path and
+# warn with an exact retry command when the bounded restart itself fails.
+$verifiedEnd = $installerText.IndexOf('function Invoke-CargoFallback', $verifiedStart)
+if ($verifiedEnd -lt 0) {
+    throw "install.ps1 is missing Invoke-CargoFallback after Install-VerifiedCandidate"
+}
+$verifiedText = $installerText.Substring($verifiedStart, $verifiedEnd - $verifiedStart)
+$verifiedCopyIndex = $verifiedText.IndexOf('Copy-Item -Path $Candidate')
+$runningFlagIndex = $verifiedText.IndexOf('$serviceWasRunning = $true')
+if ($verifiedCopyIndex -lt 0 -or $runningFlagIndex -lt 0 -or $runningFlagIndex -gt $verifiedCopyIndex) {
+    throw "install.ps1 must record the previously running greggd service before replacing the binary"
+}
+$rollbackIndex = $verifiedText.IndexOf('if ($serviceWasRunning)')
+if ($rollbackIndex -lt 0 -or $rollbackIndex -lt $verifiedCopyIndex) {
+    throw "install.ps1 must restore a previously running greggd service after a failed replacement"
+}
+$rollbackText = $verifiedText.Substring($rollbackIndex)
+if ($rollbackText -notmatch 'Start-Service -Name greggd') {
+    throw "install.ps1 service rollback must restart greggd"
+}
+if ($rollbackText -notmatch 'WaitForStatus\("Running", \(New-TimeSpan -Seconds [0-9]+\)\)') {
+    throw "install.ps1 service rollback must wait for greggd to reach Running with a bounded timeout"
+}
+if ($rollbackText -notmatch 'Write-Warning' -or $rollbackText -notmatch 'Retry: Start-Service -Name greggd') {
+    throw "install.ps1 service rollback must warn with an exact retry command when restart fails"
+}
+if ($rollbackText -notmatch 'throw \$installFailure') {
+    throw "install.ps1 service rollback must rethrow the original failure"
+}
 $HelperCheckDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gregg-helper-check-" + [System.IO.Path]::GetRandomFileName())
 New-Item -ItemType Directory -Path $HelperCheckDir -Force | Out-Null
 try {
