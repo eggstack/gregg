@@ -426,6 +426,7 @@ pub(crate) enum EndpointAbsence {
 /// `Occupied` and `Unproven` are distinct outcomes and neither is ever
 /// treated as "absent": the first means another process still holds the
 /// endpoint, the second means the probe could not tell.
+#[cfg(unix)]
 pub(crate) fn wait_for_endpoint_absence(
     target: SocketAddr,
     timeout: std::time::Duration,
@@ -591,19 +592,48 @@ pub(crate) enum FetchOutcome {
 /// connection/read deadline, bounded response body, no service-manager
 /// invocation, no mutation.
 fn fetch_health_bytes(target: SocketAddr) -> FetchOutcome {
+    fetch_health_bytes_with_connect_timeout(target, CRONCHECK_TIMEOUT)
+}
+
+fn fetch_health_bytes_with_connect_timeout(
+    target: SocketAddr,
+    connect_timeout: Duration,
+) -> FetchOutcome {
     let started = std::time::Instant::now();
-    let mut stream = match TcpStream::connect_timeout(&target, CRONCHECK_TIMEOUT) {
+    let connect_timeout = connect_timeout.min(CRONCHECK_DEADLINE);
+    let mut stream = match TcpStream::connect_timeout(&target, connect_timeout) {
         Ok(stream) => stream,
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
             return FetchOutcome::Refused
         }
-        Err(_) => return FetchOutcome::Failed,
+        Err(error) => {
+            tracing::debug!(
+                %target,
+                kind = ?error.kind(),
+                os_error = ?error.raw_os_error(),
+                elapsed_ms = ?started.elapsed().as_millis(),
+                "health probe connect failed"
+            );
+            return FetchOutcome::Failed;
+        }
     };
-    let _ = stream.set_write_timeout(Some(CRONCHECK_TIMEOUT));
-    if stream
+    let remaining = CRONCHECK_DEADLINE
+        .checked_sub(started.elapsed())
+        .unwrap_or(Duration::ZERO);
+    if remaining.is_zero() {
+        return FetchOutcome::Failed;
+    }
+    let _ = stream.set_write_timeout(Some(remaining.min(CRONCHECK_TIMEOUT)));
+    if let Err(error) = stream
         .write_all(b"GET /v2/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .is_err()
     {
+        tracing::debug!(
+            %target,
+            kind = ?error.kind(),
+            os_error = ?error.raw_os_error(),
+            elapsed_ms = ?started.elapsed().as_millis(),
+            "health probe write failed"
+        );
         return FetchOutcome::Failed;
     }
     let mut response = Vec::new();
@@ -628,7 +658,16 @@ fn fetch_health_bytes(target: SocketAddr) -> FetchOutcome {
                 }
                 response.extend_from_slice(&chunk[..read]);
             }
-            Err(_) => return FetchOutcome::Failed,
+            Err(error) => {
+                tracing::debug!(
+                    %target,
+                    kind = ?error.kind(),
+                    os_error = ?error.raw_os_error(),
+                    elapsed_ms = ?started.elapsed().as_millis(),
+                    "health probe read failed"
+                );
+                return FetchOutcome::Failed;
+            }
         }
     }
     FetchOutcome::Responded(response)
@@ -669,7 +708,28 @@ pub(crate) fn classify_endpoint_absence(outcome: &FetchOutcome) -> EndpointAbsen
 /// The uninstall deletion gate relies on this: only
 /// [`EndpointAbsence::Absent`] (a connection refusal) permits deletion.
 pub(crate) fn probe_endpoint_absence(target: SocketAddr) -> EndpointAbsence {
-    classify_endpoint_absence(&fetch_health_bytes(target))
+    probe_endpoint_absence_with_timeout(target, CRONCHECK_TIMEOUT)
+}
+
+/// Final deletion gate: Windows can take longer to report loopback connection refusal.
+/// Allow the explicit result to arrive without extending the total health-fetch budget.
+pub(crate) fn probe_endpoint_absence_for_deletion(target: SocketAddr) -> EndpointAbsence {
+    let connect_timeout = if cfg!(windows) {
+        Duration::from_secs(3)
+    } else {
+        CRONCHECK_TIMEOUT
+    };
+    probe_endpoint_absence_with_timeout(target, connect_timeout)
+}
+
+fn probe_endpoint_absence_with_timeout(
+    target: SocketAddr,
+    connect_timeout: Duration,
+) -> EndpointAbsence {
+    let outcome = fetch_health_bytes_with_connect_timeout(target, connect_timeout);
+    let absence = classify_endpoint_absence(&outcome);
+    tracing::debug!(%target, ?absence, "endpoint absence probe completed");
+    absence
 }
 
 /// Detailed local health classification used by `greggd status`.
@@ -1449,6 +1509,22 @@ mod native_tests {
         assert_eq!(
             probe_endpoint_absence(unbound_loopback()),
             EndpointAbsence::Absent
+        );
+    }
+
+    #[test]
+    fn deletion_probe_reports_refusal_as_absent() {
+        assert_eq!(
+            probe_endpoint_absence_for_deletion(unbound_loopback()),
+            EndpointAbsence::Absent
+        );
+    }
+
+    #[test]
+    fn deletion_probe_does_not_treat_a_silent_peer_as_absent() {
+        assert_eq!(
+            probe_endpoint_absence_for_deletion(silent_fixture()),
+            EndpointAbsence::Unproven
         );
     }
 

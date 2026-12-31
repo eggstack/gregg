@@ -1477,3 +1477,5 @@ Preserved exclusions:
 | [`161-cron-observability-and-client-daemon-roadmap.md`](161-cron-observability-and-client-daemon-roadmap.md) with Plans 162-168 | Bounded read-only `greggd` scheduler observability, the per-config per-user Gregg client daemon that owns all remote polling for multiple TUIs, the plain `c` cron view, terminal-output sanitization, the measured footprint closure, and the cross-platform verification of the Windows transport | closed at `154ab36` with Plans 162-167; **the macOS/Windows/MSRV jobs were not run by that closure**, and running them exposed that the Windows client daemon had never compiled, which Plan 168 corrected and verified |
 
 Plans 010-035 describing retired staged release/evidence work remain archived under `plans/archive/v1.0.1-release/` and are not current requirements.
+
+[Plan 193: tray frontend forward-port](193-tray-frontend-forward-port.md) — in progress; original GUI branch evidence is historical, current main keeps Plans 187–191.

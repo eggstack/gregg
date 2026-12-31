@@ -1550,3 +1550,7 @@ The renderer enforces truthfulness rules that are easy to get wrong:
 bound to the system list, so a cron-expanded system does not change what the
 ordinary keys mean. Cron sub-selection is repaired by stable job name whenever
 the selection, the fleet, or the remote's job list changes.
+
+## Optional tray frontend
+
+The independent desktop workspace attaches over the existing per-config local protocol. The existing launcher remains the authority for ownership, lock acquisition, rotation and update quiescence. The GUI provides a selected helper path rather than spawning itself; both frontends use the same host mutation and display vocabulary. A tray snapshot is authoritative only while attached; a new attachment resets its publication generation. The GUI coalesces pending snapshot notifications and backs off local attachment attempts up to 15 seconds.

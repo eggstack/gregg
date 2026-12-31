@@ -685,7 +685,11 @@ mod tests {
                 false,
                 false
             ),
-            "sudo '/opt/My Tools/it'\\''s greggd' uninstall"
+            if cfg!(windows) {
+                r#"run from an Administrator terminal/PowerShell: "/opt/My Tools/it's greggd" uninstall"#
+            } else {
+                "sudo '/opt/My Tools/it'\\''s greggd' uninstall"
+            }
         );
     }
 
@@ -698,7 +702,11 @@ mod tests {
                 true,
                 true
             ),
-            "sudo '/opt/My Tools/it'\\''s greggd' --config '/opt/My Tools/custom config.toml' uninstall --purge"
+            if cfg!(windows) {
+                r#"run from an Administrator terminal/PowerShell: "/opt/My Tools/it's greggd" --config "/opt/My Tools/custom config.toml" uninstall --purge"#
+            } else {
+                "sudo '/opt/My Tools/it'\\''s greggd' --config '/opt/My Tools/custom config.toml' uninstall --purge"
+            }
         );
     }
 

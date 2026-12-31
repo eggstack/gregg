@@ -12,6 +12,10 @@ Each monitored machine runs `greggd`, which serves a read-only JSON API. Your
 workstation runs `gregg`, the terminal interface, and a per-user client daemon
 that polls your configured machines. Multiple TUI windows share that polling.
 
+An optional [desktop tray frontend](apps/gregg-gui/README.md) opens a compact
+status panel and uses the same local client daemon. It is a source-build
+preview, not part of the packaged release.
+
 ## Quickstart
 
 ### 1. Install `greggd` on each machine to monitor

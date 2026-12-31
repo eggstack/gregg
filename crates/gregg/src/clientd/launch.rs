@@ -3,7 +3,7 @@
 //! spawn, and foreign or unidentified peers are left untouched.
 //! Lifecycle rules are in `architecture/gregg-client.md`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -106,7 +106,72 @@ pub enum EnsureError {
     /// plain absence.
     #[error("{0}")]
     Transport(#[from] AttachError),
+    /// Explicit helper unavailable.
+    #[error("{0}")]
+    Executable(String),
 }
+
+/// Which executable a frontend launches as the client daemon.
+///
+/// # Why this exists
+///
+/// The client daemon is the `gregg` binary. A frontend that *is* `gregg` can
+/// therefore use its own image: [`DaemonExecutable::Current`] resolves to
+/// `current_exe()` and is the TUI's behavior.
+///
+/// A frontend that is **not** `gregg` — a separately named desktop GUI — must
+/// not do that. Spawning itself with `daemon run` produces a process that
+/// exits immediately, a readiness wait that times out, and a diagnostic that
+/// blames the daemon for a mistake the launcher made. Such a frontend names
+/// the Gregg client explicitly with [`DaemonExecutable::Path`].
+///
+/// # What is *not* here
+///
+/// No process-name matching, no PID file, no `PATH` search. The executable is
+/// always an explicit path, and it is always the exact path that gets spawned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonExecutable {
+    /// The calling frontend's own executable.
+    ///
+    /// Correct only for a frontend that *is* a Gregg client — that is, the
+    /// `gregg` TUI. A separately named frontend must not use this.
+    Current,
+    /// An explicit path to a Gregg client executable.
+    ///
+    /// The path is resolved to an absolute path before it is used, so it is
+    /// never subject to a `PATH` lookup that could select a different binary.
+    Path(PathBuf),
+}
+
+impl DaemonExecutable {
+    /// The path this selection names, if it names one.
+    ///
+    /// `None` for [`DaemonExecutable::Current`], whose path depends on the
+    /// running process and is therefore resolved by
+    /// [`resolve_daemon_executable`] instead.
+    #[must_use]
+    pub fn explicit_path(&self) -> Option<&Path> {
+        match self {
+            Self::Current => None,
+            Self::Path(path) => Some(path.as_path()),
+        }
+    }
+}
+
+/// How long a self-identifying executable probe may take.
+///
+/// The probe runs `<exe> version`, which is a trivial local command. The
+/// budget is generous because a cold, slow disk can make even that slow, and
+/// tight because the answer is needed before a launch is authorized.
+const IDENTITY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The name the client binary reports for itself.
+///
+/// `gregg version` prints exactly this, followed by a space and the workspace
+/// version. A path that answers with anything else is not a Gregg client, and
+/// launching it as `daemon run` would fail in a way that has nothing to do
+/// with the daemon.
+const CLIENT_IDENTITY_PREFIX: &str = "gregg ";
 
 /// Attach to the client daemon for this config, starting one if needed.
 ///
@@ -114,6 +179,14 @@ pub enum EnsureError {
 /// `gregg` must work, and it must never leave two daemons for one config or
 /// overwrite a peer it does not own.
 pub async fn ensure_running(store: &ConfigStore) -> Result<Attachment, EnsureError> {
+    ensure_running_with_executable(store, &DaemonExecutable::Current).await
+}
+
+/// Attach using an explicit frontend helper if launch is necessary.
+pub async fn ensure_running_with_executable(
+    store: &ConfigStore,
+    executable: &DaemonExecutable,
+) -> Result<Attachment, EnsureError> {
     let identity = ClientDaemonIdentity::for_path(store.path());
     let version = env!("CARGO_PKG_VERSION");
 
@@ -143,6 +216,10 @@ pub async fn ensure_running(store: &ConfigStore) -> Result<Attachment, EnsureErr
     // for the lock, and re-probing alone would classify that as "still absent"
     // and spawn over it — which is exactly the outcome the classification above
     // exists to prevent.
+    let executable = match executable {
+        DaemonExecutable::Current => current_executable(),
+        DaemonExecutable::Path(_) => resolve_daemon_executable(executable),
+    };
     match probe(&identity, version).await? {
         Probe::Ready(attachment) => {
             drop(lock);
@@ -154,6 +231,9 @@ pub async fn ensure_running(store: &ConfigStore) -> Result<Attachment, EnsureErr
         // that waited on the lock kill the current daemon the winner had
         // already installed.
         Probe::Replaceable => {
+            executable
+                .as_ref()
+                .map_err(|error| EnsureError::Executable(error.to_string()))?;
             rotate(&identity, version).await?;
         }
         Probe::Absent => {}
@@ -162,7 +242,7 @@ pub async fn ensure_running(store: &ConfigStore) -> Result<Attachment, EnsureErr
     // older owned daemon that was just stopped. Spawn and confirm readiness
     // while the lock is still held, then release it before handing back the
     // attachment so a slow consumer never blocks another launch.
-    spawn_daemon(store.path())?;
+    spawn_daemon_at(&executable?, store.path())?;
     let ready = wait_ready(&identity, version, READY_TIMEOUT).await;
     drop(lock);
     ready
@@ -414,11 +494,6 @@ fn current_executable() -> Result<PathBuf, EnsureError> {
         .map_err(|error| EnsureError::Spawn(format!("could not locate this executable: {error}")))
 }
 
-fn spawn_daemon(config_path: &std::path::Path) -> Result<(), EnsureError> {
-    let executable = current_executable()?;
-    spawn_daemon_at(&executable, config_path)
-}
-
 fn spawn_daemon_at(
     executable: &std::path::Path,
     config_path: &std::path::Path,
@@ -458,6 +533,258 @@ fn spawn_daemon_at(
         // the whole point of a background client daemon.
         .map(|_child| ())
         .map_err(|error| EnsureError::Spawn(error.to_string()))
+}
+
+fn resolve_daemon_executable(executable: &DaemonExecutable) -> Result<PathBuf, EnsureError> {
+    let path = match executable {
+        DaemonExecutable::Current => std::env::current_exe().map_err(|error| {
+            EnsureError::Executable(format!("could not locate this executable: {error}"))
+        })?,
+        DaemonExecutable::Path(path) => path.clone(),
+    };
+
+    let absolute = std::path::absolute(&path).map_err(|error| {
+        EnsureError::Executable(format!(
+            "the client daemon executable {} is not a usable path: {error}",
+            path.display()
+        ))
+    })?;
+
+    let metadata = std::fs::metadata(&absolute).map_err(|error| {
+        EnsureError::Executable(format!(
+            "the client daemon executable {} cannot be used: {error}",
+            absolute.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(EnsureError::Executable(format!(
+            "the client daemon executable {} is not a file",
+            absolute.display()
+        )));
+    }
+    if !is_executable_file(&absolute, &metadata) {
+        return Err(EnsureError::Executable(format!(
+            "the client daemon executable {} is not executable",
+            absolute.display()
+        )));
+    }
+
+    // Refuse to launch ourselves. `DaemonExecutable::Current` is exempt: that
+    // variant *is* the frontend's own image, and for the `gregg` TUI that is
+    // exactly the right binary to launch.
+    if matches!(executable, DaemonExecutable::Path(_)) {
+        if let Ok(current) = std::env::current_exe() {
+            if same_file(&absolute, &current) {
+                return Err(EnsureError::Executable(format!(
+                    "{} is this frontend, not a Gregg client; a separately named \
+                     frontend must point at the `gregg` executable",
+                    absolute.display()
+                )));
+            }
+        }
+    }
+
+    Ok(absolute)
+}
+
+/// Whether a file can be executed.
+///
+/// Unix answers from the mode bits. Windows has no execute bit, so the
+/// **name** carries the meaning there, and the name is a property of the
+/// path rather than of the metadata — which is why this takes both.
+///
+/// The Windows rule is the one Windows itself applies when it is handed a
+/// path to run:
+///
+/// - a path with **no** extension is runnable, because Windows appends
+///   `.exe` to a name that carries none (`C:\tools\gregg` runs
+///   `C:\tools\gregg.exe`);
+/// - a path **with** an extension is runnable only when that extension is
+///   one Windows runs, so a `.txt` file is not a program.
+///
+/// The earlier version of this function asked the *metadata* for its
+/// extensions, which does not exist: `Metadata` has no extension, only
+/// `Path` does. The branch was therefore never compiled on the machine that
+/// wrote it, and it broke the whole Windows build of the crate.
+fn is_executable_file(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = path;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        match path.extension() {
+            None => true,
+            Some(extension) => {
+                extension.eq_ignore_ascii_case("exe")
+                    || extension.eq_ignore_ascii_case("com")
+                    || extension.eq_ignore_ascii_case("cmd")
+                    || extension.eq_ignore_ascii_case("bat")
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, metadata);
+        true
+    }
+}
+
+/// Whether two paths name the same file.
+///
+/// Canonicalization is what makes this more than a string comparison: a
+/// symlink, a relative spelling, or a `..` segment all reach the same file
+/// without looking alike. A path that cannot be canonicalized is compared
+/// lexically, so an unresolvable path is never reported as "the same file"
+/// just because it could not be checked.
+fn same_file(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// Ask an executable to identify itself, and require it to be a Gregg client.
+///
+/// This is the "positive identity check" that lets an operator point a
+/// separately named frontend at an arbitrary executable. Without it, a wrong
+/// path would be spawned as `daemon run`, fail, and be reported as a daemon
+/// that would not start — a diagnostic about the wrong thing.
+///
+/// The probe is `gregg version`, which prints `gregg <version>` and needs no
+/// configuration and no network. The returned string is the identity the
+/// executable reported, so a caller can record which build it found.
+///
+/// # Errors
+///
+/// Returns [`EnsureError::Executable`] when the executable is missing, cannot
+/// be run, does not answer in time, or answers with something other than a
+/// Gregg client identity.
+pub fn verify_gregg_client_executable(executable: &Path) -> Result<String, EnsureError> {
+    verify_gregg_client_executable_with_timeout(executable, IDENTITY_PROBE_TIMEOUT)
+}
+
+/// [`verify_gregg_client_executable`] with an explicit deadline.
+///
+/// The deadline is a parameter so the "never answers" case can be exercised
+/// without spending the production budget in a test.
+fn verify_gregg_client_executable_with_timeout(
+    executable: &Path,
+    timeout: Duration,
+) -> Result<String, EnsureError> {
+    let absolute = std::path::absolute(executable).map_err(|error| {
+        EnsureError::Executable(format!(
+            "the client daemon executable {} is not a usable path: {error}",
+            executable.display()
+        ))
+    })?;
+
+    let mut child = std::process::Command::new(&absolute)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            EnsureError::Executable(format!(
+                "could not run {} version: {error}",
+                absolute.display()
+            ))
+        })?;
+
+    // Drain stdout on its own thread. Two reasons, and both are real: a child
+    // that writes more than the pipe buffer would otherwise block forever and
+    // never exit, and the answer has to be in hand the moment the child does
+    // exit.
+    let stdout = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buffer);
+            buffer
+        })
+    });
+
+    // The probe is bounded. An executable that never exits must not hang the
+    // launcher, and it must not leave an orphan behind either: the child is
+    // killed and reaped on the deadline.
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                return Err(EnsureError::Executable(format!(
+                    "could not run {} version: {error}",
+                    absolute.display()
+                )));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(EnsureError::Executable(format!(
+                "{} version did not answer within {} ms",
+                absolute.display(),
+                timeout.as_millis()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let answer = stdout
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let answer = String::from_utf8_lossy(&answer);
+    let answer = answer.trim();
+
+    if !status.success() {
+        return Err(EnsureError::Executable(format!(
+            "{} version exited with {status}; it is not a usable Gregg client",
+            absolute.display()
+        )));
+    }
+
+    if !answer.starts_with(CLIENT_IDENTITY_PREFIX) {
+        return Err(EnsureError::Executable(format!(
+            "{} did not identify itself as a Gregg client (it answered {:?})",
+            absolute.display(),
+            answer
+        )));
+    }
+    Ok(answer.to_owned())
+}
+
+/// Find an installer-owned Gregg client next to a frontend executable.
+///
+/// A bundled or installed desktop frontend sits beside the `gregg` client it
+/// is meant to launch, so the adjacent file is the natural default: it is
+/// owned by the same installation, so it needs no identity probe and no
+/// operator configuration.
+///
+/// Returns `None` when there is no such file, which is not an error — the
+/// caller decides what to do about it.
+#[must_use]
+pub fn adjacent_daemon_executable(frontend_exe: &Path) -> Option<PathBuf> {
+    let directory = frontend_exe.parent()?;
+    // The order is platform-specific because the two names are not
+    // interchangeable. On Windows the runnable file is `gregg.exe`; a bare
+    // `gregg` is only *found* by Windows because it appends `.exe` to a name
+    // that carries no extension, so when both files exist the one that can
+    // actually be run is the one that must win.
+    #[cfg(windows)]
+    let names = ["gregg.exe", "gregg"];
+    #[cfg(not(windows))]
+    let names = ["gregg", "gregg.exe"];
+    for name in names {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Restart the client daemon for this config.
@@ -584,7 +911,7 @@ impl UpdateQuiesce {
 /// is a failed launch, and the caller must be able to tell that apart from a
 /// successful one. `ready_timeout` is a parameter so the wait can be exercised
 /// without spending the production budget.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn spawn_and_confirm(
     config_path: &std::path::Path,
     identity: &ClientDaemonIdentity,

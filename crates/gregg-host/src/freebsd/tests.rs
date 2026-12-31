@@ -432,6 +432,10 @@ fn native_disk_write_traffic_advances_write_counters() {
     let after = source.disk_io().expect("devstat readable");
     let _ = std::fs::remove_file(&path);
     let mut advanced = false;
+    assert_eq!(
+        before.generation, after.generation,
+        "device table changed during native test"
+    );
     for current in &after.records {
         if let Some(previous) = before.records.iter().find(|dev| dev.id == current.id) {
             assert!(

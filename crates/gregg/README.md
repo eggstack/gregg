@@ -79,3 +79,5 @@ trusted private networks. See the project's [security guidance](https://github.c
 ## License
 
 MIT
+
+The optional [Gregg tray frontend](../../apps/gregg-gui/README.md) uses this client executable for its shared local daemon. It does not poll monitored systems independently.
