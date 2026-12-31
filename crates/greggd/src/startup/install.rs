@@ -13,6 +13,7 @@ use super::process::DIRECT_RESTART_TIMEOUT;
 use super::state::systemd_state_with;
 use super::systemd::{install_systemd, restart_systemd};
 use crate::config::Config;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self};
@@ -356,6 +357,12 @@ pub enum InstallError {
         message: String,
     },
     ShellQuote(ShellQuoteError),
+    /// A selected config path cannot be rendered faithfully into a manager
+    /// artifact (non-UTF-8 or XML-constrained characters).
+    InvalidConfigPath {
+        path: PathBuf,
+        message: String,
+    },
     CrontabUnavailable {
         message: String,
     },
@@ -388,6 +395,9 @@ impl fmt::Display for InstallError {
                 write!(f, "method {method} not supported: {message}")
             }
             Self::ShellQuote(e) => write!(f, "{e}"),
+            Self::InvalidConfigPath { path, message } => {
+                write!(f, "invalid config path {}: {message}", path.display())
+            }
         }
     }
 }
@@ -420,6 +430,59 @@ pub(crate) fn ensure_standard_binary(exe: &Path, expected: &Path) -> Result<(), 
 /// standard placement so a command without it would target another file.
 pub(crate) fn config_flag_required(config: &Path, explicit: bool) -> bool {
     explicit || !gregg_update::uninstall::paths_equivalent(config, &Config::default_path())
+}
+
+/// Render a selected config path into a manager artifact only when it is
+/// valid UTF-8; a lossy conversion would register a path the daemon cannot
+/// open.
+pub(crate) fn config_path_utf8<'a>(
+    config_path: &'a Path,
+    artifact: &str,
+) -> Result<&'a str, InstallError> {
+    config_path
+        .to_str()
+        .ok_or_else(|| InstallError::InvalidConfigPath {
+            path: config_path.to_path_buf(),
+            message: format!(
+                "config path is not valid UTF-8 and cannot be rendered into the {artifact}"
+            ),
+        })
+}
+
+/// How an optional `--config <path>` argument parsed out of a manager argv.
+///
+/// `Absent` means no `--config` token was present (the default-config form).
+/// `Unknown` means the tokens are ambiguous — a repeated `--config`, a
+/// trailing `--config` with no value, or an empty value — so ownership
+/// classification reports Unknown instead of guessing the default config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParsedConfigArg {
+    Absent,
+    Present(PathBuf),
+    Unknown,
+}
+
+/// Locate the single well-formed `--config <path>` argument, if any.
+pub(crate) fn parse_config_arg_tokens<S: AsRef<OsStr>>(tokens: &[S]) -> ParsedConfigArg {
+    let mut found: Option<usize> = None;
+    for (index, token) in tokens.iter().enumerate() {
+        if token.as_ref() == OsStr::new("--config") {
+            if found.is_some() {
+                return ParsedConfigArg::Unknown;
+            }
+            found = Some(index);
+        }
+    }
+    let Some(index) = found else {
+        return ParsedConfigArg::Absent;
+    };
+    let Some(value) = tokens.get(index + 1) else {
+        return ParsedConfigArg::Unknown;
+    };
+    if value.as_ref().is_empty() || value.as_ref() == OsStr::new("--config") {
+        return ParsedConfigArg::Unknown;
+    }
+    ParsedConfigArg::Present(PathBuf::from(value.as_ref()))
 }
 
 pub(crate) fn elevated_command(
@@ -483,18 +546,20 @@ pub(crate) fn repair_system_config_permissions(config_path: &Path) -> io::Result
         // Already-relaxed modes are never clobbered, preserving
         // operator-managed modes such as 0750/0640 — so this *adds* the missing
         // bits and leaves every other bit exactly as the operator set it.
+        // Preserve every permission bit (including setuid/setgid/sticky) and
+        // add only the unprivileged read/traverse bits that are missing.
         if let Some(parent) = config_path.parent() {
             if parent.exists() {
-                let mode = fs::metadata(parent)?.permissions().mode() & 0o777;
+                let mode = fs::metadata(parent)?.permissions().mode() & 0o7777;
                 if mode & 0o005 != 0o005 {
-                    fs::set_permissions(parent, fs::Permissions::from_mode(mode | 0o755))?;
+                    fs::set_permissions(parent, fs::Permissions::from_mode(mode | 0o005))?;
                 }
             }
         }
         if config_path.exists() {
-            let mode = fs::metadata(config_path)?.permissions().mode() & 0o777;
+            let mode = fs::metadata(config_path)?.permissions().mode() & 0o7777;
             if mode & 0o004 != 0o004 {
-                fs::set_permissions(config_path, fs::Permissions::from_mode(mode | 0o644))?;
+                fs::set_permissions(config_path, fs::Permissions::from_mode(mode | 0o004))?;
             }
         }
         Ok(())
@@ -573,17 +638,30 @@ fn restart_spawn_allowed(stop_state: RestartStopState, probe: &crate::cli::Cronc
     !matches!(stop_state, RestartStopState::Uncertain)
         && matches!(probe, crate::cli::CroncheckProbe::Absent)
 }
+/// Exact elevated rerun command for a direct/cron restart, quoting the
+/// executable and any selected config path.
+#[cfg(unix)]
+fn direct_restart_rerun_command(exe: &Path, config_path: &Path, explicit: bool) -> String {
+    gregg_update::elevated_rerun_command(
+        exe,
+        "restart",
+        config_flag_required(config_path, explicit).then_some(config_path),
+    )
+}
 #[allow(clippy::too_many_lines)]
 fn restart_cron_direct(exe: &Path, config_path: &Path, explicit: bool) -> Result<(), InstallError> {
     // Use existing control socket stop + detached start via croncheck primitive.
-    // 1) try stop
+    // Validate the selected config and resolve the endpoint before any stop
+    // side effect: a malformed config must fail without contacting the
+    // daemon's control socket.
     #[cfg(unix)]
     {
-        let outcome = crate::control::send_stop(config_path);
         let config = crate::cli::load_config(config_path, explicit).map_err(|error| {
             InstallError::Other(format!("failed to load restart config: {error}"))
         })?;
         let target = crate::cli::croncheck_target(&config);
+        let restart_command = direct_restart_rerun_command(exe, config_path, explicit);
+        let outcome = crate::control::send_stop(config_path);
         let stop_state = match outcome {
             Ok(crate::control::StopOutcome::Stopped { .. }) => {
                 println!("greggd stopped via control socket");
@@ -599,7 +677,9 @@ fn restart_cron_direct(exe: &Path, config_path: &Path, explicit: bool) -> Result
                 if let crate::control::ControlError::Io(io_e) = &e {
                     if io_e.kind() == io::ErrorKind::PermissionDenied {
                         return Err(InstallError::Permission {
-                            message: format!("permission denied on stop: {e}"),
+                            message: format!(
+                                "permission denied on stop: {e}; rerun: {restart_command}"
+                            ),
                         });
                     }
                 }
@@ -631,7 +711,9 @@ fn restart_cron_direct(exe: &Path, config_path: &Path, explicit: bool) -> Result
             Ok(child) => child,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 return Err(InstallError::Permission {
-                    message: format!("permission denied spawning greggd: {e}"),
+                    message: format!(
+                        "permission denied spawning greggd: {e}; rerun: {restart_command}"
+                    ),
                 });
             }
             Err(e) => {
@@ -1303,13 +1385,13 @@ mod tests {
 
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o644,
-            "system config must become world-readable for croncheck/status"
+            0o604,
+            "system config gains only other-read for croncheck/status"
         );
         assert_eq!(
             fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o755,
-            "system config dir must stay traversable"
+            0o705,
+            "system config dir gains only other-read/traverse"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1351,6 +1433,49 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Permission repair preserves setuid/setgid/sticky and adds only the
+    /// missing other-read/traverse bits.
+    #[test]
+    #[cfg(unix)]
+    fn repair_system_config_permissions_preserves_special_bits_and_other_execute() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("greggd_test_repair_special_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let check =
+            |name: &str, initial_dir: u32, initial_file: u32, expect_dir: u32, expect_file: u32| {
+                let dir = base.join(name);
+                fs::create_dir_all(&dir).unwrap();
+                let path = dir.join("greggd.toml");
+                fs::write(&path, "name = \"greggd\"\n").unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(initial_dir)).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(initial_file)).unwrap();
+
+                repair_system_config_permissions(&path).unwrap();
+
+                assert_eq!(
+                    fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+                    expect_dir,
+                    "directory mode for initial {initial_dir:o}"
+                );
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                    expect_file,
+                    "file mode for initial {initial_file:o}"
+                );
+            };
+
+        // 02750 needs other-read+traverse; setgid must survive.
+        check("setgid", 0o2750, 0o4600, 0o2755, 0o4604);
+        // 0701 already has other-execute; only other-read is added.
+        check("otherexec", 0o0701, 0o0600, 0o0705, 0o0604);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     /// An already-relaxed config is left completely untouched.
     #[test]
     #[cfg(unix)]
@@ -1379,5 +1504,56 @@ mod tests {
             0o757
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Direct restart must validate the selected config before any control
+    /// socket stop side effect: a malformed config fails without contacting
+    /// the daemon.
+    #[cfg(unix)]
+    #[test]
+    fn restart_direct_validates_config_before_contacting_control_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let dir =
+            std::env::temp_dir().join(format!("greggd_test_restart_order_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("greggd.toml");
+        fs::write(&config, "not = [valid").unwrap();
+        let socket = crate::control::primary_control_path(&config)
+            .expect("temp config path has a primary control socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let error = restart_cron_direct(Path::new("/usr/local/bin/greggd"), &config, true)
+            .expect_err("malformed config must fail restart");
+        assert!(
+            error.to_string().contains("failed to load restart config"),
+            "{error}"
+        );
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "config validation must precede control-socket stop"
+        );
+
+        drop(listener);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Both direct-restart permission branches name the same exact rerun,
+    /// with the selected config quoted when it must be passed.
+    #[cfg(unix)]
+    #[test]
+    fn direct_restart_permission_hint_quotes_explicit_config_with_spaces() {
+        let exe = Path::new("/opt/My Tools/greggd");
+        let cfg = Path::new("/opt/My Tools/custom config.toml");
+        assert_eq!(
+            direct_restart_rerun_command(exe, cfg, true),
+            "sudo '/opt/My Tools/greggd' --config '/opt/My Tools/custom config.toml' restart"
+        );
+        assert_eq!(
+            direct_restart_rerun_command(exe, &Config::default_path(), false),
+            "sudo '/opt/My Tools/greggd' restart"
+        );
     }
 }

@@ -61,9 +61,13 @@ fall back to polling directly if it cannot connect. `gregg daemon startup
 install` registers the per-user startup entry and exits nonzero with manual
 instructions if registration fails; `gregg daemon startup instructions` prints
 the complete unit or plist body, and `gregg daemon startup status`/`remove`
-inspect every startup method available on the host. In the Systems pane,
-`Ctrl-R` hot-applies changed polling, timeout, concurrency, and cron cache
-depth settings.
+inspect every startup method available on the host. The installer verifies the
+artifact it wrote before reporting success, and removal attempts every
+remaining step before returning the first failure. Condensed offline rows keep
+distinct names and failure categories at narrow widths, and the EggPool footer
+age advances with the success event instant. In the Systems pane, `Ctrl-R`
+hot-applies changed polling, timeout, concurrency, and cron cache depth
+settings.
 See the [client guide](https://github.com/eggstack/gregg/blob/main/docs/client.md)
 for configuration, EggPool, and daemon management.
 

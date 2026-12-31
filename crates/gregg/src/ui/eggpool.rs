@@ -340,6 +340,46 @@ mod tests {
         let label = clock_text(Instant::now() + Duration::from_secs(60));
         assert_eq!(label, "for 0ms", "a future stamp saturates to zero");
     }
+
+    /// A success timestamp published by the daemon and adopted through the
+    /// real document path renders the true age in the footer instead of the
+    /// old future-stamp `for 0ms`.
+    #[test]
+    fn adopted_success_timestamp_renders_its_true_age() {
+        let config = Config {
+            eggpool: Some(EggpoolEntry {
+                id: "pool".into(),
+                host: "127.0.0.1".into(),
+                port: 11300,
+                scheme: EggpoolScheme::Http,
+                name: None,
+                api_key_env: None,
+            }),
+            ..Config::default()
+        };
+        let mut fleet = crate::state::FleetState::from_config(&config);
+        let now = Instant::now();
+        let now_unix_ms = crate::state::now_unix_ms();
+        let eggpool = fleet.eggpool.as_mut().expect("configured");
+        eggpool.worker_state = EggpoolWorkerState::Idle;
+        eggpool.last_error = Some(EggpoolFetchOutcome::Timeout);
+        eggpool.last_success_at = Some(
+            now.checked_sub(Duration::from_secs(90))
+                .expect("a minute and a half ago is representable"),
+        );
+        let document = fleet.to_dto(now, now_unix_ms, 1);
+        let mut state = AppState::from_snapshot(&document);
+        with_summary(&mut state);
+        let output = buffer(&state, 100, 8);
+        let footer = output
+            .lines()
+            .find(|line| line.contains("refresh failed"))
+            .unwrap_or_else(|| panic!("no footer: {output}"));
+        assert!(
+            footer.contains("Updated for 1m30s"),
+            "the footer must render the adopted age, not 0ms: {footer:?}"
+        );
+    }
     use crate::eggpool::{EggpoolHealthSnapshot, EggpoolProviderHealth, EggpoolProxyHealth};
     use crate::state::AppState;
     use ratatui::backend::TestBackend;

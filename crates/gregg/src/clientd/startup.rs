@@ -260,8 +260,7 @@ pub fn quote_systemd(value: &str) -> String {
 /// The whole line is decoded with systemd's quoting/C-escape rules and literal
 /// `%%`/`$$` escapes. Anything ambiguous or malformed returns `None` so a
 /// hand-edited unit is preserved rather than claimed.
-#[must_use]
-pub fn parse_systemd_exec_start(text: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+fn systemd_exec_words(text: &str) -> Option<Vec<String>> {
     let value = text
         .lines()
         .find_map(|line| line.trim().strip_prefix("ExecStart="))?
@@ -271,10 +270,16 @@ pub fn parse_systemd_exec_start(text: &str) -> Option<(PathBuf, Option<PathBuf>)
         .iter()
         .map(|word| decode_unit_specifiers(word))
         .collect();
-    let executable = tokens.first()?;
-    if executable.is_empty() {
+    if tokens.first().is_none_or(String::is_empty) {
         return None;
     }
+    Some(tokens)
+}
+
+#[must_use]
+pub fn parse_systemd_exec_start(text: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let tokens = systemd_exec_words(text)?;
+    let executable = tokens.first()?;
     let config = tokens
         .windows(2)
         .find(|pair| pair[0] == "--config")
@@ -428,13 +433,20 @@ fn decode_octal_escape(chars: &[char], index: usize) -> Option<(char, usize)> {
 /// Decide whether a unit file is Gregg's.
 #[must_use]
 pub fn systemd_unit_ownership(text: &str, executable: &Path, config: &Path) -> ArtifactOwnership {
-    let Some((found_exe, found_config)) = parse_systemd_exec_start(text) else {
+    let Some(tokens) = systemd_exec_words(text) else {
         return ArtifactOwnership::Unknown;
     };
-    let Some(found_config) = found_config else {
+    // Ownership requires exactly the rendered argument shape: `--config <path>`
+    // in its position, `daemon run` in theirs, and no unexpected trailing args.
+    let rendered_shape = tokens.len() == 5
+        && tokens[1] == "--config"
+        && !tokens[2].is_empty()
+        && tokens[3] == "daemon"
+        && tokens[4] == "run";
+    if !rendered_shape {
         return ArtifactOwnership::Foreign;
-    };
-    if found_exe == executable && found_config == config {
+    }
+    if Path::new(&tokens[0]) == executable && Path::new(&tokens[2]) == config {
         ArtifactOwnership::Owned
     } else {
         ArtifactOwnership::Foreign
@@ -795,11 +807,14 @@ pub fn launchagent_ownership(text: &str, executable: &Path, config: &Path) -> Ar
     let Some(arguments) = parse_launchagent_program_arguments(text) else {
         return ArtifactOwnership::Unknown;
     };
-    let owned = arguments.first() == Some(&executable.to_path_buf())
-        && arguments.get(1).map(std::path::Path::new) == Some(Path::new("--config"))
-        && arguments.get(2) == Some(&config.to_path_buf())
-        && arguments.get(3).map(std::path::Path::new) == Some(Path::new("daemon"))
-        && arguments.get(4).map(std::path::Path::new) == Some(Path::new("run"));
+    // The rendered vector has exactly five arguments; a trailing argument or a
+    // different verb is not our registration.
+    let owned = arguments.len() == 5
+        && arguments.first().map(PathBuf::as_path) == Some(executable)
+        && arguments.get(1).map(PathBuf::as_path) == Some(Path::new("--config"))
+        && arguments.get(2).map(PathBuf::as_path) == Some(config)
+        && arguments.get(3).map(PathBuf::as_path) == Some(Path::new("daemon"))
+        && arguments.get(4).map(PathBuf::as_path) == Some(Path::new("run"));
     if owned {
         ArtifactOwnership::Owned
     } else {
@@ -865,9 +880,8 @@ pub fn render_windows_startup_entry(target: &StartupTarget) -> String {
     )
 }
 
-/// Parse the `start` invocation back out of a Startup-folder entry.
-#[must_use]
-pub fn parse_windows_startup_entry(text: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+/// Tokenize the `start` invocation in a Startup-folder entry.
+fn windows_startup_tokens(text: &str) -> Option<Vec<String>> {
     let line = text
         .lines()
         .find(|line| line.trim_start().to_ascii_lowercase().starts_with("start "))?;
@@ -903,6 +917,13 @@ pub fn parse_windows_startup_entry(text: &str) -> Option<(PathBuf, Option<PathBu
     if quoted_run || !current.is_empty() {
         tokens.push(current);
     }
+    Some(tokens)
+}
+
+/// Parse the `start` invocation back out of a Startup-folder entry.
+#[must_use]
+pub fn parse_windows_startup_entry(text: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let tokens = windows_startup_tokens(text)?;
     // The first token is always `start`'s window title argument. Undo the
     // batch-file percent escape so an owned path round-trips.
     let executable = PathBuf::from(unescape_batch_percent(tokens.get(1)?));
@@ -914,18 +935,40 @@ pub fn parse_windows_startup_entry(text: &str) -> Option<(PathBuf, Option<PathBu
     Some((executable, config))
 }
 
+/// The exact rendered `start "" "<exe>" --config "<config>" daemon run` shape.
+fn windows_rendered_startup_shape(tokens: &[String]) -> Option<(PathBuf, PathBuf)> {
+    if tokens.len() != 6
+        || !tokens[0].is_empty()
+        || tokens[2] != "--config"
+        || tokens[4] != "daemon"
+        || tokens[5] != "run"
+        || tokens[1].is_empty()
+        || tokens[3].is_empty()
+    {
+        return None;
+    }
+    Some((
+        PathBuf::from(unescape_batch_percent(&tokens[1])),
+        PathBuf::from(unescape_batch_percent(&tokens[3])),
+    ))
+}
+
 /// Decide whether a Startup-folder entry is Gregg's.
 #[must_use]
 pub fn windows_entry_ownership(text: &str, executable: &Path, config: &Path) -> ArtifactOwnership {
     if !text.contains("gregg-client-daemon ") {
         return ArtifactOwnership::Unknown;
     }
-    let Some((found_exe, found_config)) = parse_windows_startup_entry(text) else {
+    let Some(tokens) = windows_startup_tokens(text) else {
         return ArtifactOwnership::Unknown;
     };
-    match found_config {
-        Some(found) if found_exe == executable && found == config => ArtifactOwnership::Owned,
-        _ => ArtifactOwnership::Foreign,
+    let Some((found_exe, found_config)) = windows_rendered_startup_shape(&tokens) else {
+        return ArtifactOwnership::Foreign;
+    };
+    if found_exe == executable && found_config == config {
+        ArtifactOwnership::Owned
+    } else {
+        ArtifactOwnership::Foreign
     }
 }
 
@@ -1071,7 +1114,7 @@ pub fn user_systemd_available() -> bool {
         // `running` and `degraded` both mean a user manager is there. Any other
         // state — including the non-zero exit from "no bus" — means it is not.
         matches!(
-            output.combined.trim(),
+            output.stdout.trim(),
             "running" | "degraded" | "starting" | "initializing"
         )
     })
@@ -1193,7 +1236,7 @@ fn manager_failure(
     match output {
         Some(output) => StartupError::Manager {
             command: program.to_owned(),
-            message: output.combined.trim().to_owned(),
+            message: output.diagnostics().trim().to_owned(),
         },
         None => StartupError::MissingManager(""),
     }
@@ -1330,7 +1373,18 @@ fn cron_install_may_merge(ownership: &ArtifactOwnership) -> bool {
 }
 
 fn install_cron(target: &StartupTarget) -> Result<Installed, StartupError> {
-    let existing = run_crontab()?;
+    install_cron_with(target, &run_crontab, &write_crontab)
+}
+
+/// Install the managed cron block through injectable read/write seams so the
+/// unparseable-block error and post-write self-check are testable without a
+/// real crontab.
+fn install_cron_with(
+    target: &StartupTarget,
+    read_crontab: &dyn Fn() -> Result<String, StartupError>,
+    write_crontab: &dyn Fn(&str) -> Result<(), StartupError>,
+) -> Result<Installed, StartupError> {
+    let existing = read_crontab()?;
     let ownership = cron_block_ownership(&existing, &target.executable, &target.config);
     if !cron_install_may_merge(&ownership) {
         return Err(StartupError::Manager {
@@ -1340,12 +1394,50 @@ fn install_cron(target: &StartupTarget) -> Result<Installed, StartupError> {
                 .to_owned(),
         });
     }
-    let merged = merge_cron_block(&existing, &render_cron_watchdog(target));
+    let block = render_cron_watchdog(target);
+    // A newline in either path cannot live in a line-based crontab command. If
+    // the rendered block does not parse back into its target, fail loudly
+    // instead of merging the unchanged table and claiming an install.
+    let Some((marker, executable, config)) = cron_block_target(&block) else {
+        return Err(StartupError::Manager {
+            command: "crontab".to_owned(),
+            message: "the rendered watchdog block could not be parsed back (a newline in the \
+                      executable or config path breaks the line-based crontab grammar), so \
+                      nothing was written; add the line from `gregg daemon startup \
+                      instructions` yourself"
+                .to_owned(),
+        });
+    };
+    let merged = merge_cron_block_inner(&existing, &block, &marker, &executable, &config);
     write_crontab(&merged)?;
+    // Re-read after writing: a manager that exits zero but silently drops the
+    // block must not be reported as an installed registration.
+    let written = read_crontab()?;
+    if cron_block_ownership(&written, &target.executable, &target.config)
+        != ArtifactOwnership::Owned
+        || !cron_managed_block_present(&written, target)
+    {
+        return Err(StartupError::Manager {
+            command: "self-check".to_owned(),
+            message: "the crontab did not read back as the owned managed block after writing"
+                .to_owned(),
+        });
+    }
     Ok(Installed {
         method: StartupMethod::Cron,
         artifact: PathBuf::from("(user crontab)"),
         started: false,
+    })
+}
+
+/// Whether the exact marker + managed command pair for this target is present.
+fn cron_managed_block_present(crontab: &str, target: &StartupTarget) -> bool {
+    let marker = cron_marker(&target.identity);
+    let lines: Vec<&str> = crontab.lines().collect();
+    lines.windows(2).any(|pair| {
+        pair[0].trim_end() == marker
+            && !is_gregg_cron_marker(pair[1])
+            && cron_command_matches_target(pair[1], &target.executable, &target.config)
     })
 }
 
@@ -1366,9 +1458,18 @@ fn run_crontab() -> Result<String, StartupError> {
                 .to_owned(),
         });
     };
+    crontab_read_outcome(&output)
+}
+
+/// Decide what a finished `crontab -l` read means.
+///
+/// Pure, so the stdout/stderr separation is testable without a crontab: a
+/// manager warning on stderr is diagnostic only and must never become part of
+/// the table that gets written back.
+fn crontab_read_outcome(
+    output: &crate::startup_support::ManagerOutput,
+) -> Result<String, StartupError> {
     if !output.lossless {
-        // Non-UTF-8 or over-cap output would be rewritten with U+FFFD
-        // substitutions, quietly corrupting the user's jobs.
         return Err(StartupError::Manager {
             command: "crontab -l".to_owned(),
             message: "the crontab is not readable as text, so it will not be rewritten; add \
@@ -1377,13 +1478,15 @@ fn run_crontab() -> Result<String, StartupError> {
         });
     }
     if output.succeeded() {
-        return Ok(output.combined);
+        // Only stdout is the table; a warning on stderr is diagnostics.
+        return Ok(output.stdout.clone());
     }
     // A non-zero exit is the ordinary "you have no jobs" case, but it is also
     // what an unreadable spool looks like. Only the standard absence diagnostic
     // is treated as an empty table; every other failure — and every locale whose
     // message is not this one — fails closed toward the manual instruction.
-    if crontab_reports_absence(&output.combined) {
+    let diagnostics = output.diagnostics();
+    if crontab_reports_absence(&diagnostics) {
         Ok(String::new())
     } else {
         Err(StartupError::Manager {
@@ -1391,7 +1494,7 @@ fn run_crontab() -> Result<String, StartupError> {
             message: format!(
                 "the crontab could not be read ({}), so it will not be rewritten; add the line \
                  from `gregg daemon startup instructions` yourself",
-                output.combined.trim()
+                diagnostics.trim()
             ),
         })
     }
@@ -1432,7 +1535,7 @@ fn crontab_write_outcome(
     if !result.output.succeeded() {
         return Err(StartupError::Manager {
             command: "crontab -".to_owned(),
-            message: result.output.combined.trim().to_owned(),
+            message: result.output.diagnostics().trim().to_owned(),
         });
     }
     if !result.body_delivered {
@@ -1526,7 +1629,17 @@ pub fn merge_cron_block(existing: &str, block: &str) -> String {
     let Some((marker, executable, config)) = cron_block_target(block) else {
         return existing.to_owned();
     };
-    let (kept, _removed) = strip_owned_cron_lines(existing, &marker, Some((&executable, &config)));
+    merge_cron_block_inner(existing, block, &marker, &executable, &config)
+}
+
+fn merge_cron_block_inner(
+    existing: &str,
+    block: &str,
+    marker: &str,
+    executable: &Path,
+    config: &Path,
+) -> String {
+    let (kept, _removed) = strip_owned_cron_lines(existing, marker, Some((executable, config)));
     let mut merged = kept.join("\n");
     while merged.ends_with('\n') {
         merged.pop();
@@ -1587,7 +1700,7 @@ fn remove_cron_block_inner(
 fn current_uid() -> String {
     crate::startup_support::run("id", &["-u"])
         .filter(crate::startup_support::ManagerOutput::succeeded)
-        .map(|output| output.combined.trim().to_owned())
+        .map(|output| output.stdout.trim().to_owned())
         .filter(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()))
         .unwrap_or_else(|| "501".to_owned())
 }
@@ -1801,10 +1914,65 @@ pub fn uninstall_with(
     remove_owned_step(target, method, step)
 }
 
+/// Convert one removal manager step's outcome into an error when it failed.
+fn manager_step_outcome(
+    command: &str,
+    missing: &'static str,
+    result: Result<crate::startup_support::ManagerOutput, crate::startup_support::ManagerCallError>,
+) -> Result<(), StartupError> {
+    match result {
+        Ok(output) if output.succeeded() => Ok(()),
+        Ok(output) => Err(StartupError::Manager {
+            command: command.to_owned(),
+            message: output.diagnostics().trim().to_owned(),
+        }),
+        Err(crate::startup_support::ManagerCallError::Unavailable) => {
+            Err(StartupError::MissingManager(missing))
+        }
+        Err(crate::startup_support::ManagerCallError::TimedOut) => Err(StartupError::Manager {
+            command: command.to_owned(),
+            message: "the manager did not finish within the bound".to_owned(),
+        }),
+    }
+}
+
+fn run_manager_step(
+    program: &str,
+    args: &[&str],
+) -> Result<crate::startup_support::ManagerOutput, crate::startup_support::ManagerCallError> {
+    crate::startup_support::run_bounded_detailed(program, args, MANAGER_TIMEOUT)
+}
+
+type ManagerStepRunner<'a> = &'a dyn Fn(
+    &str,
+    &[&str],
+) -> Result<
+    crate::startup_support::ManagerOutput,
+    crate::startup_support::ManagerCallError,
+>;
+
 fn remove_owned_step(
     target: &StartupTarget,
     method: StartupMethod,
     step: UninstallStep,
+) -> Result<UninstallStep, StartupError> {
+    remove_owned_step_with(
+        target,
+        method,
+        step,
+        &run_manager_step,
+        &run_crontab,
+        &write_crontab,
+    )
+}
+
+fn remove_owned_step_with(
+    target: &StartupTarget,
+    method: StartupMethod,
+    step: UninstallStep,
+    run_manager: ManagerStepRunner<'_>,
+    read_crontab: &dyn Fn() -> Result<String, StartupError>,
+    write_crontab: &dyn Fn(&str) -> Result<(), StartupError>,
 ) -> Result<UninstallStep, StartupError> {
     if step.action != UninstallAction::RemoveOwned {
         return Ok(step);
@@ -1812,31 +1980,43 @@ fn remove_owned_step(
     match method {
         StartupMethod::SystemdUser => {
             let name = target.artifact_name(".service");
-            let _ =
-                crate::startup_support::run("systemctl", &["--user", "disable", "--now", &name]);
-            std::fs::remove_file(&step.artifact).map_err(|source| StartupError::Io {
+            // Capture every step's result, still attempt the remaining steps,
+            // and return the first failure.
+            let disabled = manager_step_outcome(
+                "systemctl --user disable",
+                "systemctl --user",
+                run_manager("systemctl", &["--user", "disable", "--now", &name]),
+            );
+            let removed = std::fs::remove_file(&step.artifact).map_err(|source| StartupError::Io {
                 path: step.artifact.clone(),
                 source,
-            })?;
-            let _ = crate::startup_support::run("systemctl", &["--user", "daemon-reload"]);
+            });
+            let reloaded = manager_step_outcome(
+                "systemctl --user daemon-reload",
+                "systemctl --user",
+                run_manager("systemctl", &["--user", "daemon-reload"]),
+            );
+            disabled.and(removed).and(reloaded)?;
         }
         StartupMethod::LaunchdUser => {
-            let _ = crate::startup_support::run(
+            let domain = format!("gui/{}", current_uid());
+            let artifact = step.artifact.to_string_lossy();
+            let artifact = artifact.as_ref();
+            let booted_out = manager_step_outcome(
+                "launchctl bootout",
                 "launchctl",
-                &[
-                    "bootout",
-                    &format!("gui/{}", current_uid()),
-                    &step.artifact.to_string_lossy(),
-                ],
+                run_manager("launchctl", &["bootout", &domain, artifact]),
             );
-            let _ = crate::startup_support::run(
+            let unloaded = manager_step_outcome(
+                "launchctl unload",
                 "launchctl",
-                &["unload", "-w", &step.artifact.to_string_lossy()],
+                run_manager("launchctl", &["unload", "-w", artifact]),
             );
-            std::fs::remove_file(&step.artifact).map_err(|source| StartupError::Io {
+            let removed = std::fs::remove_file(&step.artifact).map_err(|source| StartupError::Io {
                 path: step.artifact.clone(),
                 source,
-            })?;
+            });
+            booted_out.and(unloaded).and(removed)?;
         }
         StartupMethod::WindowsStartupFolder => {
             std::fs::remove_file(&step.artifact).map_err(|source| StartupError::Io {
@@ -1845,7 +2025,7 @@ fn remove_owned_step(
             })?;
         }
         StartupMethod::Cron => {
-            let existing = run_crontab()?;
+            let existing = read_crontab()?;
             let (remaining, removed) = remove_cron_block_for(&existing, target);
             if removed {
                 write_crontab(&remaining)?;
@@ -1876,7 +2056,8 @@ mod tests {
     fn a_crontab_body_that_never_landed_is_an_error_not_a_success() {
         use crate::startup_support::{ManagerOutput, ManagerWriteOutput};
         let ok = ManagerOutput {
-            combined: String::new(),
+            stdout: String::new(),
+            stderr: String::new(),
             code: Some(0),
             lossless: true,
         };
@@ -1898,7 +2079,8 @@ mod tests {
 
         let refused = ManagerWriteOutput {
             output: ManagerOutput {
-                combined: "no crontab for user".to_owned(),
+                stdout: String::new(),
+                stderr: "no crontab for user".to_owned(),
                 code: Some(1),
                 lossless: true,
             },
@@ -3014,5 +3196,309 @@ mod tests {
             instructions.contains(&windows_command),
             "Windows instructions use double-quoted command words: {instructions}"
         );
+    }
+
+    // ── Cycle-6 corrective-pass regressions (F23–F27) ─────────────────
+
+    #[test]
+    fn crontab_stdout_is_content_and_stderr_is_only_diagnostics() {
+        let warning = crate::startup_support::ManagerOutput {
+            stdout: "0 5 * * * /usr/bin/backup\n".to_owned(),
+            stderr: "warning: crontab spool deprecated\n".to_owned(),
+            code: Some(0),
+            lossless: true,
+        };
+        assert_eq!(
+            crontab_read_outcome(&warning).expect("a warning does not fail the read"),
+            "0 5 * * * /usr/bin/backup\n",
+            "a warning on stderr must never be written into the table"
+        );
+
+        let absent = crate::startup_support::ManagerOutput {
+            stdout: String::new(),
+            stderr: "no crontab for ann\n".to_owned(),
+            code: Some(1),
+            lossless: true,
+        };
+        assert_eq!(
+            crontab_read_outcome(&absent).expect("absence is an empty table"),
+            ""
+        );
+
+        let refused = crate::startup_support::ManagerOutput {
+            stdout: String::new(),
+            stderr: "permission denied\n".to_owned(),
+            code: Some(1),
+            lossless: true,
+        };
+        let error =
+            crontab_read_outcome(&refused).expect_err("an unexplained failure fails closed");
+        assert!(error.to_string().contains("permission denied"), "{error}");
+    }
+
+    #[test]
+    fn a_newline_path_fails_loudly_instead_of_claiming_an_install() {
+        for newline_in_executable in [false, true] {
+            let mut odd = target("0123456789abcdef");
+            if newline_in_executable {
+                odd.executable = PathBuf::from("/home/ann/bin/gre\ngg");
+            } else {
+                odd.config = PathBuf::from("/home/ann/a\nb/gregg.toml");
+            }
+            let state = std::cell::RefCell::new(String::new());
+            let writes = std::cell::Cell::new(0usize);
+            let result = install_cron_with(&odd, &|| Ok(state.borrow().clone()), &|contents| {
+                writes.set(writes.get() + 1);
+                *state.borrow_mut() = contents.to_owned();
+                Ok(())
+            });
+            let error = result.expect_err("an unparseable rendered block must not be Installed");
+            assert!(
+                error.to_string().contains("could not be parsed"),
+                "the error names the parse failure: {error}"
+            );
+            assert_eq!(
+                writes.get(),
+                0,
+                "nothing is written when the rendered block cannot be merged"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cron_install_self_checks_the_written_table() {
+        let target = target("0123456789abcdef");
+        let state = std::cell::RefCell::new(String::new());
+        let installed = install_cron_with(&target, &|| Ok(state.borrow().clone()), &|contents| {
+            *state.borrow_mut() = contents.to_owned();
+            Ok(())
+        })
+        .expect("the written block reads back as owned");
+        assert_eq!(installed.method, StartupMethod::Cron);
+        assert!(state.borrow().contains("daemon run"));
+
+        // A manager that exits zero but drops the table must fail the self-check.
+        let unchanged = std::cell::RefCell::new(String::new());
+        let error = install_cron_with(&target, &|| Ok(unchanged.borrow().clone()), &|_contents| {
+            Ok(())
+        })
+        .expect_err("a table that never landed must not be reported as installed");
+        let message = error.to_string();
+        assert!(
+            message.contains("self-check"),
+            "the error names the self-check: {message}"
+        );
+        assert!(
+            message.contains("did not read back"),
+            "the error explains the failed read-back: {message}"
+        );
+    }
+
+    #[test]
+    fn ownership_requires_the_exact_rendered_daemon_run_shape() {
+        let target = target("0123456789abcdef");
+        let unit = render_systemd_user_unit(&target);
+        assert_eq!(
+            systemd_unit_ownership(&unit, &target.executable, &target.config),
+            ArtifactOwnership::Owned
+        );
+        for wrong in [
+            unit.replace("daemon run", "daemon stop"),
+            unit.replace("daemon run", "daemon run --extra"),
+            unit.replace("daemon run", "run daemon"),
+        ] {
+            assert_eq!(
+                systemd_unit_ownership(&wrong, &target.executable, &target.config),
+                ArtifactOwnership::Foreign,
+                "a non-rendered systemd shape is foreign: {wrong:?}"
+            );
+        }
+
+        let plist = render_launchagent(&target);
+        assert_eq!(
+            launchagent_ownership(&plist, &target.executable, &target.config),
+            ArtifactOwnership::Owned
+        );
+        for wrong in [
+            plist.replace(
+                "<string>run</string>",
+                "<string>run</string><string>--extra</string>",
+            ),
+            plist.replace("<string>run</string>", "<string>stop</string>"),
+        ] {
+            assert_eq!(
+                launchagent_ownership(&wrong, &target.executable, &target.config),
+                ArtifactOwnership::Foreign,
+                "a non-rendered launchd shape is foreign: {wrong:?}"
+            );
+        }
+
+        let entry = render_windows_startup_entry(&target);
+        assert_eq!(
+            windows_entry_ownership(&entry, &target.executable, &target.config),
+            ArtifactOwnership::Owned
+        );
+        for wrong in [
+            entry.replace(" daemon run\r\n", " daemon run --extra\r\n"),
+            entry.replace(" daemon run\r\n", " daemon stop\r\n"),
+        ] {
+            assert_eq!(
+                windows_entry_ownership(&wrong, &target.executable, &target.config),
+                ArtifactOwnership::Foreign,
+                "a non-rendered Windows startup shape is foreign: {wrong:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn removal_output(code: i32, stderr: &str) -> crate::startup_support::ManagerOutput {
+        crate::startup_support::ManagerOutput {
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            code: Some(code),
+            lossless: true,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_removal_captures_every_step_and_returns_the_first_error() {
+        type Outcome =
+            Result<crate::startup_support::ManagerOutput, crate::startup_support::ManagerCallError>;
+        let target = target("0123456789abcdef");
+        let tree = TempTree::new("systemd-removal");
+        let unit = tree.0.join(target.artifact_name(".service"));
+        std::fs::write(&unit, "unit").expect("unit fixture");
+        let step = UninstallStep {
+            artifact: unit.clone(),
+            action: UninstallAction::RemoveOwned,
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let runner = |program: &str, args: &[&str]| -> Outcome {
+            calls
+                .borrow_mut()
+                .push(format!("{program} {}", args.join(" ")));
+            if args.contains(&"disable") {
+                Ok(removal_output(1, "disable refused"))
+            } else {
+                Ok(removal_output(1, "reload refused"))
+            }
+        };
+        let error = remove_owned_step_with(
+            &target,
+            StartupMethod::SystemdUser,
+            step,
+            &runner,
+            &|| Ok(String::new()),
+            &|_| Ok(()),
+        )
+        .expect_err("the first failing manager step is returned");
+        assert!(!unit.exists(), "the owned unit file is still removed");
+        let calls = calls.borrow();
+        assert_eq!(
+            calls.len(),
+            2,
+            "both manager steps were attempted: {calls:?}"
+        );
+        assert!(
+            calls[0].starts_with("systemctl --user disable --now"),
+            "{calls:?}"
+        );
+        assert_eq!(calls[1], "systemctl --user daemon-reload");
+        let rendered = error.to_string();
+        assert!(rendered.contains("systemctl --user disable"), "{rendered}");
+        assert!(rendered.contains("disable refused"), "{rendered}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_removal_step_is_reported_without_skipping_the_rest() {
+        type Outcome =
+            Result<crate::startup_support::ManagerOutput, crate::startup_support::ManagerCallError>;
+        let target = target("0123456789abcdef");
+        let tree = TempTree::new("systemd-timeout");
+        let unit = tree.0.join(target.artifact_name(".service"));
+        std::fs::write(&unit, "unit").expect("unit fixture");
+        let step = UninstallStep {
+            artifact: unit.clone(),
+            action: UninstallAction::RemoveOwned,
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let runner = |program: &str, args: &[&str]| -> Outcome {
+            calls
+                .borrow_mut()
+                .push(format!("{program} {}", args.join(" ")));
+            if args.contains(&"disable") {
+                Err(crate::startup_support::ManagerCallError::TimedOut)
+            } else {
+                Ok(removal_output(0, ""))
+            }
+        };
+        let error = remove_owned_step_with(
+            &target,
+            StartupMethod::SystemdUser,
+            step,
+            &runner,
+            &|| Ok(String::new()),
+            &|_| Ok(()),
+        )
+        .expect_err("a timed-out disable fails the removal");
+        assert!(!unit.exists(), "the owned unit file is still removed");
+        assert_eq!(calls.borrow().len(), 2, "daemon-reload still ran");
+        assert!(
+            error
+                .to_string()
+                .contains("did not finish within the bound"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launchd_removal_captures_bootout_and_unload_and_removes_the_file() {
+        type Outcome =
+            Result<crate::startup_support::ManagerOutput, crate::startup_support::ManagerCallError>;
+        let target = target("0123456789abcdef");
+        let tree = TempTree::new("launchd-removal");
+        let plist = tree
+            .0
+            .join("com.eggstack.gregg-client-0123456789abcdef.plist");
+        std::fs::write(&plist, "plist").expect("plist fixture");
+        let step = UninstallStep {
+            artifact: plist.clone(),
+            action: UninstallAction::RemoveOwned,
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let runner = |program: &str, args: &[&str]| -> Outcome {
+            calls
+                .borrow_mut()
+                .push(format!("{program} {}", args.join(" ")));
+            if args.first().copied() == Some("bootout") {
+                Ok(removal_output(3, "bootout failed"))
+            } else {
+                Ok(removal_output(3, "unload failed"))
+            }
+        };
+        let error = remove_owned_step_with(
+            &target,
+            StartupMethod::LaunchdUser,
+            step,
+            &runner,
+            &|| Ok(String::new()),
+            &|_| Ok(()),
+        )
+        .expect_err("a failed launchctl removal is reported");
+        assert!(!plist.exists(), "the owned plist is still removed");
+        let calls = calls.borrow();
+        assert_eq!(
+            calls.len(),
+            2,
+            "both launchctl steps were attempted: {calls:?}"
+        );
+        assert!(calls[0].starts_with("launchctl bootout gui/"), "{calls:?}");
+        assert!(calls[1].starts_with("launchctl unload -w "), "{calls:?}");
+        let rendered = error.to_string();
+        assert!(rendered.contains("launchctl bootout"), "{rendered}");
+        assert!(rendered.contains("bootout failed"), "{rendered}");
     }
 }

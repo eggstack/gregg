@@ -267,6 +267,69 @@ impl CollectionLimits {
     }
 }
 
+/// Clip a metric identifier or display name to `max_bytes` on a UTF-8
+/// boundary. Returns `None` when the limit is zero or the clipped value is
+/// blank, matching the protocol's non-blank identifier rules.
+#[must_use]
+pub fn clip_metric_text(value: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 || value.trim().is_empty() {
+        return None;
+    }
+    let mut end = value.len().min(max_bytes);
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clipped = &value[..end];
+    (!clipped.trim().is_empty()).then(|| clipped.to_string())
+}
+
+impl HostSample {
+    /// Enforce [`CollectionLimits`] byte bounds on emitted disk-I/O and
+    /// network identifiers and names without altering aggregate accounting.
+    ///
+    /// Native values longer than the configured limit are clipped on a UTF-8
+    /// boundary. A record whose clipped identity is blank, or duplicates an
+    /// earlier emitted clipped identity, is omitted so the bounded payload
+    /// still satisfies the protocol's non-blank and uniqueness rules.
+    pub fn clamp_metric_text(&mut self, limits: &CollectionLimits) {
+        if let Some(disk_io) = &mut self.disk_io {
+            let mut seen = std::collections::HashSet::new();
+            disk_io.devices.retain_mut(|device| {
+                let Some(id) = clip_metric_text(&device.id, limits.max_disk_id_bytes) else {
+                    return false;
+                };
+                let Some(name) = clip_metric_text(&device.name, limits.max_disk_name_bytes) else {
+                    return false;
+                };
+                if !seen.insert(id.trim().to_string()) {
+                    return false;
+                }
+                device.id = id;
+                device.name = name;
+                true
+            });
+        }
+        if let Some(network) = &mut self.network {
+            let mut seen = std::collections::HashSet::new();
+            network.interfaces.retain_mut(|interface| {
+                let Some(id) = clip_metric_text(&interface.id, limits.max_network_id_bytes) else {
+                    return false;
+                };
+                let Some(name) = clip_metric_text(&interface.name, limits.max_network_name_bytes)
+                else {
+                    return false;
+                };
+                if !seen.insert(id.trim().to_string()) {
+                    return false;
+                }
+                interface.id = id;
+                interface.name = name;
+                true
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +343,88 @@ mod tests {
             bounded_capacity(Some(MAX_CAPACITY_BITS_PER_SEC + 1)),
             Some(MAX_CAPACITY_BITS_PER_SEC)
         );
+    }
+
+    #[test]
+    fn clip_metric_text_respects_utf8_and_blank_rules() {
+        assert_eq!(clip_metric_text("abcdef", 4).as_deref(), Some("abcd"));
+        assert_eq!(clip_metric_text("a\u{00e9}bc", 2).as_deref(), Some("a"));
+        assert_eq!(
+            clip_metric_text("a\u{00e9}", 3).as_deref(),
+            Some("a\u{00e9}")
+        );
+        assert_eq!(clip_metric_text("   ", 4), None);
+        assert_eq!(clip_metric_text("abc", 0), None);
+    }
+
+    #[test]
+    fn clamp_metric_text_enforces_limits_and_dedupes() {
+        let mut sample = HostSample {
+            logical_cores: 1,
+            cpu_usage_pct: Some(0.0),
+            cpu_iowait_pct: None,
+            load: None,
+            memory: MemoryMetrics {
+                used_bytes: 1,
+                total_bytes: 2,
+                usage_pct: 50.0,
+            },
+            swap: None,
+            commit: None,
+            drives: None,
+            cpu_frequency_hz: None,
+            disk_io: Some(DiskIoPayload {
+                aggregate_read_bytes_per_sec: 0,
+                aggregate_write_bytes_per_sec: 0,
+                devices: vec![
+                    DiskIoMetrics {
+                        id: "longdevice".to_string(),
+                        name: "longdisk".to_string(),
+                        read_bytes_per_sec: 0,
+                        write_bytes_per_sec: 0,
+                        drive_name: None,
+                    },
+                    DiskIoMetrics {
+                        id: "longe".to_string(),
+                        name: "other".to_string(),
+                        read_bytes_per_sec: 0,
+                        write_bytes_per_sec: 0,
+                        drive_name: None,
+                    },
+                ],
+            }),
+            network: Some(NetworkPayload {
+                aggregate_rx_bytes_per_sec: 0,
+                aggregate_tx_bytes_per_sec: 0,
+                aggregate_rx_capacity_bps: None,
+                aggregate_tx_capacity_bps: None,
+                interfaces: vec![NetworkInterfaceMetrics {
+                    id: "longiface".to_string(),
+                    name: "longname".to_string(),
+                    rx_bytes_per_sec: 0,
+                    tx_bytes_per_sec: 0,
+                    rx_capacity_bps: None,
+                    tx_capacity_bps: None,
+                    is_loopback: false,
+                    aggregate_member: false,
+                }],
+            }),
+        };
+        let limits = CollectionLimits {
+            max_disk_id_bytes: 4,
+            max_disk_name_bytes: 4,
+            max_network_id_bytes: 4,
+            max_network_name_bytes: 4,
+            ..CollectionLimits::gregg_defaults()
+        };
+        sample.clamp_metric_text(&limits);
+        let disk = sample.disk_io.expect("disk payload");
+        assert_eq!(disk.devices.len(), 1);
+        assert_eq!(disk.devices[0].id, "long");
+        assert_eq!(disk.devices[0].name, "long");
+        let network = sample.network.expect("network payload");
+        assert_eq!(network.interfaces.len(), 1);
+        assert_eq!(network.interfaces[0].id, "long");
+        assert_eq!(network.interfaces[0].name, "long");
     }
 }

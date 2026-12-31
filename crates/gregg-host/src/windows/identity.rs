@@ -27,10 +27,10 @@ pub fn collect_identity(
         ));
     }
 
-    let name = match display_name {
-        Some(value) => clip_identifier(value, MAX_IDENTITY_LEN),
-        None => hostname.clone(),
-    };
+    let name = display_name
+        .map(|value| clip_identifier(value, MAX_IDENTITY_LEN))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| hostname.clone());
 
     Ok(HostIdentity {
         name,
@@ -46,15 +46,18 @@ pub fn collect_identity(
 /// Clip an identifier string to the maximum length on a valid UTF-8
 /// boundary.
 fn clip_identifier(value: &str, max_len: usize) -> String {
-    if value.len() <= max_len {
-        return value.trim().to_string();
+    // Trim before clipping so a long whitespace prefix cannot consume the
+    // budget and leave an empty display value.
+    let trimmed = value.trim();
+    if trimmed.len() <= max_len {
+        return trimmed.to_string();
     }
     // Find a valid UTF-8 boundary at or before max_len.
     let mut end = max_len;
-    while end > 0 && !value.is_char_boundary(end) {
+    while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
     }
-    value[..end].trim().to_string()
+    trimmed[..end].trim().to_string()
 }
 
 #[cfg(test)]
@@ -144,5 +147,20 @@ mod tests {
     #[test]
     fn clip_identifier_trims_whitespace() {
         assert_eq!(clip_identifier("  hello  ", 10), "hello");
+    }
+
+    #[test]
+    fn whitespace_only_display_name_falls_back_to_hostname() {
+        let mock = MockWindowsSource::success();
+        let identity = collect_identity(&mock, Some("   \t ")).expect("identity");
+        assert_eq!(identity.name, identity.hostname);
+    }
+
+    #[test]
+    fn long_whitespace_prefix_still_keeps_visible_name() {
+        let mock = MockWindowsSource::success();
+        let value = format!("{}visible", " ".repeat(200));
+        let identity = collect_identity(&mock, Some(&value)).expect("identity");
+        assert_eq!(identity.name, "visible");
     }
 }

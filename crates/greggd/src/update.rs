@@ -362,16 +362,50 @@ pub fn update_spec() -> UpdateSpec {
 
 // ── Restart dispatch ────────────────────────────────────────────────────────
 
+/// Re-decide post-replacement restart intent from a fresh observation.
+///
+/// A `ManagedRunning` disposition is re-observed against the manager, never
+/// the selected-config health endpoint: the unit owns the lifecycle, so an
+/// endpoint that does not answer (custom config, different bind, or a
+/// transient probe failure) must not suppress restarting the owned unit.
+/// `Owned` + still active keeps `ManagedRunning`; `Owned` + no longer active
+/// downgrades to `ManagedStopped` so a service stopped during replacement is
+/// not resurrected. Non-owned observations keep `ManagedRunning` so the
+/// ownership-aware `restart_daemon()` fails closed or routes as before.
+/// Only `DirectRunning`, which has no manager, applies the endpoint downgrade.
+fn decide_restart_lifecycle(
+    prepared: UpdateLifecycle,
+    manager_observation: Option<(ArtifactOwnership, bool)>,
+    endpoint_running: bool,
+) -> UpdateLifecycle {
+    match prepared {
+        UpdateLifecycle::ManagedRunning => match manager_observation {
+            Some((ArtifactOwnership::Owned, false)) => UpdateLifecycle::ManagedStopped,
+            _ => UpdateLifecycle::ManagedRunning,
+        },
+        UpdateLifecycle::DirectRunning => {
+            if endpoint_running {
+                UpdateLifecycle::DirectRunning
+            } else {
+                UpdateLifecycle::Stopped
+            }
+        }
+        other => other,
+    }
+}
+
 /// Restart only the lifecycle positively attributed to this installation.
 /// `ManagedRunning` and `DirectRunning` route through ownership-aware
 /// `restart_daemon()` so a registration change between quiescence and
 /// restart fails as `UpdatedButRestartFailed` instead of mutating a foreign
 /// manager. All other dispositions leave the host untouched.
 ///
-/// The endpoint is re-observed immediately before restart: a
-/// running→stopped transition across the replace window downgrades to
-/// `Stopped` (no resurrection), and a stopped→running transition never
-/// gains a restart it was not attributed.
+/// Immediately before restart, `ManagedRunning` re-observes manager
+/// ownership/activity (never the selected-config health endpoint, which can
+/// be unrelated to the unit), while `DirectRunning` re-probes the endpoint so
+/// a running→stopped transition across the replace window downgrades to
+/// `Stopped` (no resurrection) and a stopped→running transition never gains a
+/// restart it was not attributed.
 fn restart_after_update(
     lifecycle: UpdateLifecycle,
     exe: &Path,
@@ -379,22 +413,34 @@ fn restart_after_update(
     explicit: bool,
 ) -> Result<(), UpdateError> {
     let lifecycle = match lifecycle {
-        UpdateLifecycle::ManagedRunning | UpdateLifecycle::DirectRunning => {
+        UpdateLifecycle::ManagedRunning => {
+            #[cfg(unix)]
+            {
+                let (ownership, active, _) = unix_manager_ownership(exe);
+                decide_restart_lifecycle(lifecycle, Some((ownership, active)), false)
+            }
+            #[cfg(not(unix))]
+            {
+                // Windows SCM intent was already reconciled by the quiesce
+                // gate; no managed lifecycle uses the endpoint probe.
+                decide_restart_lifecycle(lifecycle, None, true)
+            }
+        }
+        UpdateLifecycle::DirectRunning => {
             #[cfg(target_os = "windows")]
             {
-                // Windows intent is SCM-owned; the endpoint probe is Unix-only.
-                lifecycle
+                decide_restart_lifecycle(lifecycle, None, true)
             }
             #[cfg(not(target_os = "windows"))]
             {
-                if is_selected_daemon_running(config_path, explicit) {
-                    lifecycle
-                } else {
+                let endpoint_running = is_selected_daemon_running(config_path, explicit);
+                let next = decide_restart_lifecycle(lifecycle, None, endpoint_running);
+                if next == UpdateLifecycle::Stopped {
                     eprintln!(
                         "Daemon stopped during update; leaving binary updated without starting."
                     );
-                    UpdateLifecycle::Stopped
                 }
+                next
             }
         }
         other => other,
@@ -861,6 +907,60 @@ mod tests {
                 "{lifecycle} must complete without manager mutation"
             );
         }
+    }
+
+    /// Managed restart must follow the manager's ownership/activity, not an
+    /// unrelated selected-config health endpoint; only direct intent keeps
+    /// the endpoint downgrade.
+    #[test]
+    fn managed_restart_reobserves_manager_not_selected_endpoint() {
+        assert_eq!(
+            decide_restart_lifecycle(
+                UpdateLifecycle::ManagedRunning,
+                Some((ArtifactOwnership::Owned, true)),
+                false,
+            ),
+            UpdateLifecycle::ManagedRunning,
+            "an answering endpoint is not required to restart an owned active unit"
+        );
+        assert_eq!(
+            decide_restart_lifecycle(
+                UpdateLifecycle::ManagedRunning,
+                Some((ArtifactOwnership::Owned, false)),
+                true,
+            ),
+            UpdateLifecycle::ManagedStopped,
+            "an owned unit that stopped during replacement is not resurrected"
+        );
+        for ownership in [
+            ArtifactOwnership::Foreign,
+            ArtifactOwnership::Unknown,
+            ArtifactOwnership::Absent,
+        ] {
+            assert_eq!(
+                decide_restart_lifecycle(
+                    UpdateLifecycle::ManagedRunning,
+                    Some((ownership, true)),
+                    false,
+                ),
+                UpdateLifecycle::ManagedRunning,
+                "ownership changes must still reach ownership-aware restart_daemon()"
+            );
+        }
+        assert_eq!(
+            decide_restart_lifecycle(UpdateLifecycle::DirectRunning, None, false),
+            UpdateLifecycle::Stopped,
+            "direct intent still downgrades when its endpoint stopped"
+        );
+        assert_eq!(
+            decide_restart_lifecycle(UpdateLifecycle::DirectRunning, None, true),
+            UpdateLifecycle::DirectRunning
+        );
+        // Windows has no Unix manager observation; SCM quiesce intent stands.
+        assert_eq!(
+            decide_restart_lifecycle(UpdateLifecycle::ManagedRunning, None, false),
+            UpdateLifecycle::ManagedRunning
+        );
     }
 
     #[test]

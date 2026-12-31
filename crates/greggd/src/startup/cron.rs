@@ -1,6 +1,6 @@
 //! Shell quoting, cron watchdog block rendering/merging, and cron installation.
 
-use super::install::InstallError;
+use super::install::{ensure_config_preserved, InstallError};
 use super::process::{
     run_bounded_command, run_bounded_command_with_stdin, MANAGER_COMMAND_TIMEOUT,
 };
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 pub enum ShellQuoteError {
     ContainsControl { path: String },
     ContainsNewline { path: String },
+    NotUtf8 { path: std::path::PathBuf },
 }
 impl fmt::Display for ShellQuoteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -31,6 +32,13 @@ impl fmt::Display for ShellQuoteError {
                     "path contains newline and cannot be shell-quoted: {path:?}"
                 )
             }
+            Self::NotUtf8 { path } => {
+                write!(
+                    f,
+                    "path is not valid UTF-8 and cannot be shell-quoted: {}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -41,7 +49,12 @@ impl std::error::Error for ShellQuoteError {}
 /// Wraps in single quotes and escapes embedded single quotes as `'\''`.
 /// Rejects paths containing newlines or control characters.
 pub fn shell_quote(path: &Path) -> Result<String, ShellQuoteError> {
-    let s = path.to_string_lossy().to_string();
+    let s = path
+        .to_str()
+        .ok_or_else(|| ShellQuoteError::NotUtf8 {
+            path: path.to_path_buf(),
+        })?
+        .to_string();
     if s.contains('\n') || s.contains('\r') {
         return Err(ShellQuoteError::ContainsNewline { path: s });
     }
@@ -96,14 +109,19 @@ pub fn cron_block_ownership(crontab: &str, exe: &Path) -> ArtifactOwnership {
     }
 }
 
-/// One marker plus its immediately following `croncheck` lines.
+/// One marker plus its immediately following writer-grammar command lines.
 struct CronBlock {
     marker: usize,
     end: usize,
 }
 
 /// Scan every managed block: a marker line plus the immediately following
-/// lines that contain `croncheck`.
+/// lines matching the exact writer grammar (`parse_cron_command_parts`).
+///
+/// Scanning stops at the first line that does not parse as a managed command,
+/// so an unrelated comment or cron job mentioning `croncheck` after the block
+/// stays outside it. A block with fewer or more than two command lines remains
+/// malformed when handed to `parse_cron_block`.
 fn scan_cron_blocks(lines: &[&str]) -> Vec<CronBlock> {
     let mut blocks = Vec::new();
     let mut index = 0;
@@ -113,7 +131,7 @@ fn scan_cron_blocks(lines: &[&str]) -> Vec<CronBlock> {
             continue;
         }
         let mut end = index + 1;
-        while end < lines.len() && lines[end].contains("croncheck") {
+        while end < lines.len() && parse_cron_command_parts(lines[end]).is_ok() {
             end += 1;
         }
         blocks.push(CronBlock { marker: index, end });
@@ -340,46 +358,55 @@ pub fn cron_block_with_config(exe: &Path, config: &Path) -> Result<String, Shell
 
 /// Remove any previously installed Gregg managed block from a crontab.
 ///
-/// The block is identified by the marker line `CRON_MANAGED_MARKER` and any
-/// following lines that contain `croncheck` (the two cron
-/// schedule lines). Byte-for-byte preservation of unrelated lines is the goal.
+/// The block is identified by the marker line `CRON_MANAGED_MARKER` and the
+/// immediately following command lines matching the bounded writer grammar
+/// (the two cron schedule lines). Scanning uses the same `scan_cron_blocks`
+/// bounds as config-aware removal, so an unrelated line mentioning
+/// `croncheck` after the block is preserved. Byte-for-byte preservation of
+/// unrelated lines is the goal.
 pub fn remove_managed_cron_block(crontab: &str) -> String {
-    let mut out = Vec::new();
-    let mut lines = crontab.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == CRON_MANAGED_MARKER {
-            // Skip this marker and any immediately following croncheck lines.
-            while let Some(next) = lines.peek() {
-                if next.contains("croncheck") {
-                    lines.next();
-                } else {
-                    break;
-                }
-            }
-            continue;
+    let lines: Vec<&str> = crontab.lines().collect();
+    let mut removed = vec![false; lines.len()];
+    for block in scan_cron_blocks(&lines) {
+        for slot in &mut removed[block.marker..block.end] {
+            *slot = true;
         }
-        // Also handle BEGIN/END style if somehow present (defensive).
-        if line.trim() == "# BEGIN greggd managed watchdog" {
-            for next in lines.by_ref() {
-                if next.trim() == "# END greggd managed watchdog" {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(line);
     }
+    // Also handle BEGIN/END style if somehow present (defensive).
+    let mut index = 0;
+    while index < lines.len() {
+        if removed[index] {
+            index += 1;
+            continue;
+        }
+        if lines[index].trim() == "# BEGIN greggd managed watchdog" {
+            removed[index] = true;
+            let mut end = index + 1;
+            while end < lines.len() {
+                let finished = lines[end].trim() == "# END greggd managed watchdog";
+                removed[end] = true;
+                end += 1;
+                if finished {
+                    break;
+                }
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    let out: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !removed[*index])
+        .map(|(_, line)| *line)
+        .collect();
     // Reconstruct with trailing newline handling: preserve original's final
     // newline semantics, but ensure we don't produce spurious blank lines at end.
-    // `lines()` strips trailing newline, so we need to decide.
     let mut result = out.join("\n");
     if !crontab.is_empty() && crontab.ends_with('\n') && !result.is_empty() {
         result.push('\n');
-    } else if result.is_empty() && !out.is_empty() {
-        // Empty but had lines? keep as is.
     }
-    // If original had no trailing newline but we removed block, keep no extra.
-    // Ensure we don't leave double newlines from removal: out.join already does.
     result
 }
 
@@ -532,9 +559,19 @@ pub(crate) fn run_crontab_install(content: &str) -> io::Result<()> {
 /// Install cron watchdog. Works for both privileged and unprivileged users.
 /// No privilege check; cron is user-local.
 pub fn install_cron(exe: &Path, config: &Path, explicit: bool) -> Result<(), InstallError> {
+    install_cron_with(exe, config, explicit, run_crontab_list, run_crontab_install)
+}
+
+fn install_cron_with(
+    exe: &Path,
+    config: &Path,
+    explicit: bool,
+    list: impl FnOnce() -> io::Result<String>,
+    write: impl FnOnce(&str) -> io::Result<()>,
+) -> Result<(), InstallError> {
     let block = cron_block(exe, config, explicit)?;
     // Check crontab availability by trying to list.
-    let existing = match run_crontab_list() {
+    let existing = match list() {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(InstallError::CrontabUnavailable {
@@ -556,7 +593,14 @@ pub fn install_cron(exe: &Path, config: &Path, explicit: bool) -> Result<(), Ins
     // block belonging to another config — or one that cannot be parsed — is
     // preserved rather than destroyed by installing ours.
     let merged = merge_crontab(&existing, &block, exe, config, explicit);
-    run_crontab_install(&merged).map_err(|e| {
+    // The watchdog cannot start a daemon it cannot configure: create the
+    // selected config before writing the crontab block (preserving an
+    // existing file), matching the systemd and launchd install paths.
+    ensure_config_preserved(config).map_err(|e| InstallError::Io {
+        path: config.to_path_buf(),
+        source: e,
+    })?;
+    write(&merged).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             InstallError::CrontabUnavailable {
                 message: format!("crontab not found; add manually:\n{block}"),
@@ -748,6 +792,21 @@ mod tests {
     fn shell_quote_rejects_control() {
         assert!(shell_quote(Path::new("/tmp/a\x01b")).is_err());
     }
+    #[cfg(unix)]
+    #[test]
+    fn shell_quote_rejects_non_utf8_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/\xffgreggd".to_vec()));
+        let error = shell_quote(&path).expect_err("non-UTF-8 must not render lossily");
+        assert!(matches!(error, ShellQuoteError::NotUtf8 { .. }));
+        let cfg = Path::new("/etc/gregg/greggd.toml");
+        assert!(matches!(
+            cron_block_with_config(Path::new("/usr/local/bin/greggd"), &path),
+            Err(ShellQuoteError::NotUtf8 { .. })
+        ));
+        assert!(cron_block(Path::new("/usr/local/bin/greggd"), cfg, true).is_ok());
+    }
     #[test]
     fn cron_block_renders_with_quoted_paths() {
         let exe = Path::new("/usr/local/bin/greggd");
@@ -852,6 +911,82 @@ mod tests {
             "{mixed}"
         );
         assert_eq!(mixed.matches(CRON_MANAGED_MARKER).count(), 2, "{mixed}");
+    }
+
+    #[test]
+    fn trailing_unrelated_croncheck_lines_are_preserved_and_merge_stays_idempotent() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let cfg = Path::new("/etc/gregg/greggd.toml");
+        let block = cron_block_with_config(exe, cfg).unwrap();
+        let trailing =
+            "# note: croncheck is the watchdog\n0 2 * * * /usr/bin/other-tool croncheck\n";
+        let existing = format!("FOO=bar\n{block}{trailing}OTHER=1\n");
+
+        assert_eq!(
+            cron_block_ownership_for_config(&existing, exe, cfg, true),
+            ArtifactOwnership::Owned,
+            "a trailing croncheck comment/job must not make the block malformed"
+        );
+
+        let merged = merge_crontab(&existing, &block, exe, cfg, true);
+        assert_eq!(merged.matches(CRON_MANAGED_MARKER).count(), 1, "{merged}");
+        assert!(merged.contains(trailing.trim_end()), "{merged}");
+        assert!(merged.contains("FOO=bar"), "{merged}");
+        assert!(merged.contains("OTHER=1"), "{merged}");
+        assert_eq!(
+            merge_crontab(&merged, &block, exe, cfg, true),
+            merged,
+            "merging again must not append a duplicate block"
+        );
+
+        let expected_remaining = format!("FOO=bar\n{trailing}OTHER=1\n");
+        let scoped = cron_uninstall_changed_for_config(&existing, exe, cfg, true)
+            .expect("the block is provably owned");
+        assert_eq!(scoped, expected_remaining);
+        assert_eq!(
+            remove_managed_cron_block(&existing),
+            expected_remaining,
+            "legacy removal must use the same bounded scanner"
+        );
+    }
+
+    #[test]
+    fn install_cron_creates_selected_config_before_crontab_write() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "greggd_test_install_cron_config_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("selected config.toml");
+        let observed = Rc::new(RefCell::new(None));
+        let observed_in_write = Rc::clone(&observed);
+        let config_for_write = config.clone();
+        install_cron_with(
+            Path::new("/usr/local/bin/greggd"),
+            &config,
+            true,
+            || Ok(String::new()),
+            move |written| {
+                *observed_in_write.borrow_mut() = Some((
+                    config_for_write.exists(),
+                    written.contains("selected config.toml"),
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            observed.borrow().as_ref(),
+            Some(&(true, true)),
+            "config must exist before the crontab write and the block must name it"
+        );
+        assert!(config.exists());
+        crate::config::Config::load(&config).expect("created config must be valid");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

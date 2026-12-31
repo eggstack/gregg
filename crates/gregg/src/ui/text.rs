@@ -2,7 +2,6 @@
 
 use crate::normalized::{NormalizedDiskIo, NormalizedDrive, NormalizedNetwork};
 use crate::state::SystemState;
-use std::fmt::Write as _;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const KIB: u64 = 1024;
@@ -610,23 +609,55 @@ pub(crate) fn render_drive_detail_lines_with_io(
     lines
 }
 
-fn render_drive_detail_header(layout: &DriveTableLayout, width: u16) -> String {
-    let mut line = format!(
-        "  {}  {} / {}  {}  {}",
-        pad_right("DRIVE/MOUNT", layout.name_width),
-        pad_left("USED", layout.used_width),
-        pad_left("TOTAL", layout.total_width),
-        pad_left("REMAIN", layout.remaining_width),
-        pad_left("PERCENT", layout.percent_width),
-    );
-    if layout.show_throughput {
-        let _ = write!(
-            line,
-            "  {}  {}",
-            pad_left("R/s", layout.read_width),
-            pad_left("W/s", layout.write_width)
-        );
+/// Fit a header label into the exact cell budget its column's row cells use.
+///
+/// Row cells are truncated and padded to the computed layout widths; the header
+/// must obey the same widths or it shifts every following column and can
+/// overflow the requested row width. Numeric columns are right-aligned to match
+/// `pad_left` in `render_drive_detail_row`; the name column is left-aligned.
+fn fit_header_label(label: &str, width: usize, right_aligned: bool) -> String {
+    let fitted = truncate_width(label, width);
+    if right_aligned {
+        pad_left(&fitted, width)
+    } else {
+        pad_right(&fitted, width)
     }
+}
+
+fn render_drive_detail_header(layout: &DriveTableLayout, width: u16) -> String {
+    let indent = "  ";
+    let gap = "  ";
+    let name = fit_header_label("DRIVE/MOUNT", layout.name_width, false);
+    let line = match layout.mode {
+        DriveDetailMode::Full => {
+            let used = fit_header_label("USED", layout.used_width, true);
+            let total = fit_header_label("TOTAL", layout.total_width, true);
+            let remaining = fit_header_label("REMAIN", layout.remaining_width, true);
+            let percent = fit_header_label("PERCENT", layout.percent_width, true);
+            let base = format!("{indent}{name}{gap}{used} / {total}{gap}{remaining}{gap}{percent}");
+            if layout.show_throughput {
+                let read = fit_header_label("R/s", layout.read_width, true);
+                let write = fit_header_label("W/s", layout.write_width, true);
+                format!("{base}{gap}{read}{gap}{write}")
+            } else {
+                base
+            }
+        }
+        DriveDetailMode::Compact => {
+            let remaining = fit_header_label("REMAIN", layout.remaining_width, true);
+            let percent = fit_header_label("PERCENT", layout.percent_width, true);
+            format!("{indent}{name}{gap}{remaining}{gap}{percent}")
+        }
+        DriveDetailMode::Throughput => {
+            let read = fit_header_label("R/s", layout.read_width, true);
+            let write = fit_header_label("W/s", layout.write_width, true);
+            format!("{indent}{name}{gap}{read}{gap}{write}")
+        }
+        DriveDetailMode::Minimal => {
+            let percent = fit_header_label("PERCENT", layout.percent_width, true);
+            format!("{indent}{name}{gap}{percent}")
+        }
+    };
     truncate_width(&line, usize::from(width))
 }
 
@@ -1377,6 +1408,132 @@ mod tests {
         };
         let lines = render_drive_detail_lines_with_io(&drives, Some(&exact), 120);
         assert!(lines.iter().any(|line| line.contains("80.0 MiB/s")));
+    }
+
+    fn drive_table_io_fixture() -> (Vec<crate::normalized::NormalizedDrive>, NormalizedDiskIo) {
+        let name = "/some/really/long/mount/name";
+        let drives = vec![drive(name, 80 * GIB, 100 * GIB, None)];
+        let io = NormalizedDiskIo {
+            aggregate_read_bytes_per_sec: 80 * MIB,
+            aggregate_write_bytes_per_sec: 20 * MIB,
+            devices: vec![crate::normalized::NormalizedDiskIoDevice {
+                id: "sda".into(),
+                name: "sda".into(),
+                read_bytes_per_sec: 80 * MIB,
+                write_bytes_per_sec: 20 * MIB,
+                drive_name: Some(name.into()),
+            }],
+        };
+        (drives, io)
+    }
+
+    fn drive_table_rows(
+        drives: &[crate::normalized::NormalizedDrive],
+        io: &NormalizedDiskIo,
+    ) -> Vec<DriveDetailRow> {
+        drives
+            .iter()
+            .map(|drive| build_drive_detail_row_with_io(drive, Some(io)))
+            .collect()
+    }
+
+    #[test]
+    fn throughput_header_matches_throughput_rows_and_widths() {
+        let (drives, io) = drive_table_io_fixture();
+        let rows = drive_table_rows(&drives, &io);
+        let layout = compute_drive_table_layout_with_io(&rows, 40, true);
+        assert_eq!(
+            layout.mode(),
+            DriveDetailMode::Throughput,
+            "layout={layout:?}"
+        );
+        let lines = render_drive_detail_lines_with_io(&drives, Some(&io), 40);
+        let header = &lines[0];
+        let row = &lines[1];
+        assert!(
+            header.contains("R/s") && header.contains("W/s"),
+            "throughput header must name both rate columns: {header:?}"
+        );
+        assert!(
+            !header.contains("USED") && !header.contains("TOTAL") && !header.contains("REMAIN"),
+            "throughput header must not render full-mode columns: {header:?}"
+        );
+        assert_eq!(
+            UnicodeWidthStr::width(header.as_str()),
+            UnicodeWidthStr::width(row.as_str()),
+            "header and row must end in the same cell: header={header:?} row={row:?}"
+        );
+        assert!(UnicodeWidthStr::width(header.as_str()) <= 40, "{header:?}");
+        let header_read_end = header.find("R/s").unwrap() + "R/s".len();
+        let row_read_end = row.find("80.0 MiB/s").unwrap() + "80.0 MiB/s".len();
+        assert_eq!(
+            header_read_end, row_read_end,
+            "read column must align with its values: header={header:?} row={row:?}"
+        );
+        let header_write_end = header.find("W/s").unwrap() + "W/s".len();
+        let row_write_end = row.find("20.0 MiB/s").unwrap() + "20.0 MiB/s".len();
+        assert_eq!(
+            header_write_end, row_write_end,
+            "write column must align with its values: header={header:?} row={row:?}"
+        );
+    }
+
+    #[test]
+    fn compact_header_matches_compact_rows_and_widths() {
+        let (drives, io) = drive_table_io_fixture();
+        let rows = drive_table_rows(&drives, &io);
+        let layout = compute_drive_table_layout_with_io(&rows, 25, true);
+        assert_eq!(layout.mode(), DriveDetailMode::Compact, "layout={layout:?}");
+        let lines = render_drive_detail_lines_with_io(&drives, Some(&io), 25);
+        let header = &lines[0];
+        let row = &lines[1];
+        assert!(header.contains("REMAIN"), "{header:?}");
+        assert!(
+            !header.contains("USED") && !header.contains("TOTAL") && !header.contains("R/s"),
+            "compact header must not render full-mode columns: {header:?}"
+        );
+        assert_eq!(
+            UnicodeWidthStr::width(header.as_str()),
+            UnicodeWidthStr::width(row.as_str()),
+            "header and row must end in the same cell: header={header:?} row={row:?}"
+        );
+        assert!(UnicodeWidthStr::width(header.as_str()) <= 25, "{header:?}");
+        let header_remaining_end = header.find("REMAIN").unwrap() + "REMAIN".len();
+        let row_remaining_end = row.find("(20.0 GiB)").unwrap() + "(20.0 GiB)".len();
+        assert_eq!(
+            header_remaining_end, row_remaining_end,
+            "remaining column must align with its values: header={header:?} row={row:?}"
+        );
+    }
+
+    #[test]
+    fn minimal_header_matches_minimal_rows_and_widths() {
+        let (drives, io) = drive_table_io_fixture();
+        let rows = drive_table_rows(&drives, &io);
+        let layout = compute_drive_table_layout_with_io(&rows, 14, true);
+        assert_eq!(layout.mode(), DriveDetailMode::Minimal, "layout={layout:?}");
+        let lines = render_drive_detail_lines_with_io(&drives, Some(&io), 14);
+        let header = &lines[0];
+        let row = &lines[1];
+        assert!(
+            !header.contains("USED")
+                && !header.contains("TOTAL")
+                && !header.contains("REMAIN")
+                && !header.contains("R/s"),
+            "minimal header must not render dropped columns: {header:?}"
+        );
+        assert_eq!(
+            UnicodeWidthStr::width(header.as_str()),
+            UnicodeWidthStr::width(row.as_str()),
+            "header and row must end in the same cell: header={header:?} row={row:?}"
+        );
+        assert!(UnicodeWidthStr::width(header.as_str()) <= 14, "{header:?}");
+        let header_percent_end = UnicodeWidthStr::width(header.as_str());
+        let row_percent_end = row.find("80.0%").unwrap() + "80.0%".len();
+        assert_eq!(
+            header_percent_end, row_percent_end,
+            "percent column must align with its value: header={header:?} row={row:?}"
+        );
     }
 
     fn locate_slash_cell(line: &str) -> Option<usize> {

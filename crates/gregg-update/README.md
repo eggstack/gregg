@@ -10,4 +10,6 @@ The shared uninstall helpers also provide the narrow executable-identity
 policy used by daemon startup ownership checks: existing paths are compared
 after canonicalization where possible, with lexical absolute-path fallback.
 They do not infer ownership from a basename, marker, service name, or Cargo
-directory alone.
+directory alone. Cargo install-root matching is case-sensitive on Unix and
+case-insensitive only on Windows, and generated Cargo uninstall commands quote
+roots with the platform shell-quoting helper.

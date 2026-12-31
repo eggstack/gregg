@@ -30,10 +30,10 @@ pub fn collect_identity(
         None => ("linux".to_string(), "unknown".to_string()),
     };
 
-    let name = match display_name {
-        Some(value) => clip_identifier(value),
-        None => clip_identifier(&hostname),
-    };
+    let name = display_name
+        .map(clip_identifier)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| clip_identifier(&hostname));
 
     Ok(HostIdentity {
         name,

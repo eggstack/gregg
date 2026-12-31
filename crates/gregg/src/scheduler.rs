@@ -20,9 +20,11 @@ use crate::poller::{
 ///
 /// Normalized v1/v2 status URLs are built once when an endpoint list is
 /// installed or replaced and reused across ordinary periodic/manual
-/// generations. An `Err` preserves invalid-target behavior: each generation
-/// reproduces the current `NetworkError` outcome instead of failing
-/// scheduler construction.
+/// generations. A static `Err` (`InvalidHost`) preserves invalid-target
+/// behavior: each generation reproduces the current `NetworkError` outcome
+/// instead of failing scheduler construction. A transient zoned-IPv6
+/// `ResolutionFailed` is retried on later generations until resolution
+/// succeeds.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedTarget {
     pub(crate) endpoint: Endpoint,
@@ -40,6 +42,54 @@ fn prepare_targets(endpoints: &[Endpoint]) -> Vec<PreparedTarget> {
             v2_target: crate::poller::request_target(&endpoint.host, endpoint.port, "/v2/status"),
         })
         .collect()
+}
+
+/// Whether a prepared target carries the transient resolution failure.
+fn is_resolution_failure(target: &Result<RequestTarget, RequestTargetError>) -> bool {
+    matches!(target, Err(RequestTargetError::ResolutionFailed))
+}
+
+/// Retry zoned-IPv6 resolution failures on later generations.
+///
+/// `prepare_targets` builds once per installed endpoint list, so a zoned host
+/// whose interface is not resolvable yet used to keep `ResolutionFailed`
+/// cached forever. Static `InvalidHost` errors stay cached; only transient
+/// resolution failures are retried from the retained endpoint (host and zone
+/// live in `endpoint.host`) and the blocking lookup runs off the async
+/// executor. On failure the cached error remains for the next generation.
+async fn retry_resolution_failures(prepared: &mut [PreparedTarget]) {
+    let requests: Vec<(usize, Endpoint)> = prepared
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| {
+            is_resolution_failure(&target.v1_target) || is_resolution_failure(&target.v2_target)
+        })
+        .map(|(index, target)| (index, target.endpoint.clone()))
+        .collect();
+    if requests.is_empty() {
+        return;
+    }
+    let refreshed = tokio::task::spawn_blocking(move || {
+        requests
+            .into_iter()
+            .map(|(index, endpoint)| {
+                let v1 = crate::poller::request_target(&endpoint.host, endpoint.port, "/v1/status");
+                let v2 = crate::poller::request_target(&endpoint.host, endpoint.port, "/v2/status");
+                (index, v1, v2)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let Ok(refreshed) = refreshed else {
+        // A panicked or cancelled resolver task keeps the cached failures for
+        // the next generation; the current poll still produces its ordinary
+        // outcome.
+        return;
+    };
+    for (index, v1, v2) in refreshed {
+        prepared[index].v1_target = v1;
+        prepared[index].v2_target = v2;
+    }
 }
 
 /// The scheduler could not deliver a batch because its consumer disappeared.
@@ -200,7 +250,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
         // config keeps the scheduler alive so Ctrl-R can add systems.
         if !endpoints.is_empty() {
             advance_generation(&mut generation);
-            self.poll_and_deliver(&client, &prepared, &semaphore, generation, &tx, &cancel)
+            self.poll_and_deliver(&client, &mut prepared, &semaphore, generation, &tx, &cancel)
                 .await?;
         }
 
@@ -259,7 +309,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
                             advance_generation(&mut generation);
                             self.poll_and_deliver(
                                 &client,
-                                &prepared,
+                                &mut prepared,
                                 &semaphore,
                                 generation,
                                 &tx,
@@ -283,7 +333,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
                         advance_generation(&mut generation);
                         self.poll_and_deliver(
                             &client,
-                            &prepared,
+                            &mut prepared,
                             &semaphore,
                             generation,
                             &tx,
@@ -302,12 +352,13 @@ impl<C: Clock + Clone + Send + Sync + 'static> PollScheduler<C> {
     async fn poll_and_deliver(
         &self,
         http: &HttpClient,
-        prepared: &[PreparedTarget],
+        prepared: &mut [PreparedTarget],
         semaphore: &Arc<Semaphore>,
         generation: u64,
         tx: &mpsc::Sender<PollBatch>,
         cancel: &CancellationToken,
     ) -> Result<(), SchedulerRunError> {
+        retry_resolution_failures(prepared).await;
         let batch = self
             .poll_generation(http, prepared, semaphore, generation, cancel)
             .await;
@@ -1768,6 +1819,109 @@ mod tests {
             "prepared v2 404 must fall back to v1, got {:?}",
             result.outcome
         );
+    }
+
+    #[tokio::test]
+    async fn a_cached_resolution_failure_is_retried_on_a_later_generation() {
+        let url = valid_snapshot_server().await;
+        let endpoint = endpoint_for_url(&url);
+        let client = HttpClient::new(Duration::from_secs(5));
+        let clock = FakeClock::new(std::time::Instant::now());
+        let scheduler = PollScheduler::new(clock, client.clone(), Duration::from_millis(10), 4);
+        let mut prepared = prepare_targets(std::slice::from_ref(&endpoint));
+        // Simulate the cached state left behind when a zoned host's interface
+        // was not resolvable at prepare time: the endpoint itself is valid and
+        // only the failed resolution result is cached.
+        prepared[0].v1_target = Err(RequestTargetError::ResolutionFailed);
+        prepared[0].v2_target = Err(RequestTargetError::ResolutionFailed);
+        let semaphore = Arc::new(Semaphore::new(4));
+        let cancel = CancellationToken::new();
+
+        // Generation 1 reproduces the cached transient failure.
+        let first = scheduler
+            .poll_generation(&client, &prepared, &semaphore, 1, &cancel)
+            .await;
+        assert!(
+            matches!(first.results[0].outcome, PollOutcome::DnsFailure),
+            "cached resolution failure must still surface as DnsFailure: {:?}",
+            first.results[0].outcome
+        );
+        assert!(
+            matches!(
+                prepared[0].v2_target,
+                Err(RequestTargetError::ResolutionFailed)
+            ),
+            "the prepared target is still cached as failed before the retry"
+        );
+
+        // Generation 2 retries resolution from the retained endpoint and polls.
+        let (tx, mut rx) = mpsc::channel(1);
+        scheduler
+            .poll_and_deliver(&client, &mut prepared, &semaphore, 2, &tx, &cancel)
+            .await
+            .unwrap();
+        let second = rx.recv().await.expect("generation batch");
+        assert_eq!(second.generation, 2);
+        assert!(
+            matches!(
+                second.results[0].outcome,
+                PollOutcome::Online(_) | PollOutcome::OnlineV2(_)
+            ),
+            "retried resolution must let generation 2 succeed: {:?}",
+            second.results[0].outcome
+        );
+        assert!(prepared[0].v1_target.is_ok());
+        assert!(prepared[0].v2_target.is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cached_zoned_resolution_failure_retries_with_host_and_zone() {
+        let endpoint = Endpoint {
+            id: "zoned".into(),
+            host: "::1%1".into(),
+            port: 11310,
+            name: None,
+        };
+        let mut prepared = vec![PreparedTarget {
+            endpoint,
+            v1_target: Err(RequestTargetError::ResolutionFailed),
+            v2_target: Err(RequestTargetError::ResolutionFailed),
+        }];
+        retry_resolution_failures(&mut prepared).await;
+        let v1 = prepared[0].v1_target.as_ref().expect("v1 retried");
+        let v2 = prepared[0].v2_target.as_ref().expect("v2 retried");
+        assert_eq!(v1.url.as_ref(), "http://[::1]:11310/v1/status");
+        assert_eq!(v2.url.as_ref(), "http://[::1]:11310/v2/status");
+        let addresses = v2.resolved_addresses.as_ref().expect("pinned addresses");
+        assert!(
+            addresses.iter().any(|address| address.ip().is_loopback()),
+            "the zone must resolve to the retained IPv6 host: {addresses:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn static_invalid_target_errors_stay_cached_across_retries() {
+        let endpoint = Endpoint {
+            id: "invalid".into(),
+            host: String::new(),
+            port: 11310,
+            name: None,
+        };
+        let mut prepared = prepare_targets(std::slice::from_ref(&endpoint));
+        assert!(matches!(
+            prepared[0].v1_target,
+            Err(RequestTargetError::InvalidHost(_))
+        ));
+        retry_resolution_failures(&mut prepared).await;
+        assert!(matches!(
+            prepared[0].v1_target,
+            Err(RequestTargetError::InvalidHost(_))
+        ));
+        assert!(matches!(
+            prepared[0].v2_target,
+            Err(RequestTargetError::InvalidHost(_))
+        ));
     }
 
     #[test]

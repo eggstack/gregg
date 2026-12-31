@@ -38,7 +38,10 @@ One call to `sample()` produces `CollectedMetrics` which converts to both v1 and
 
 Byte-ratio percentages must use the shared `gregg_host::clamped_usage_pct`
 helper (re-exported via `greggd::collector`) so all platform collectors share
-the same zero, clamp, and non-finite behavior.
+the same zero, clamp, and non-finite behavior. Every collector calls
+`HostSample::clamp_metric_text` before publishing so disk-I/O/network
+identifiers and names respect `CollectionLimits` byte bounds with UTF-8-boundary
+clipping (blank/duplicate emitted records omitted).
 
 The daemon serves v2 status on every platform. Windows cannot produce a
 truthful v1 snapshot, so `/`, `/v1/status`, and `/healthz` return HTTP 503 with
@@ -67,14 +70,16 @@ after a valid sample.
 
 **Source:** `crates/gregg-host/src/linux/` (adapter: `crates/greggd/src/collector/linux/`)
 
-- CPU: `/proc/stat` — cumulative ticks, delta percentages
+- CPU: `/proc/stat` — cumulative ticks, delta percentages; strict monotonic
+  check excludes `iowait` (documented non-monotonic) and uses a saturating
+  `iowait` delta while reconstructing total from per-field deltas
 - Memory: `/proc/meminfo` — prefers `MemAvailable`, falls back to `MemFree + Buffers + Cached + SReclaimable`
 - Swap: `/proc/meminfo` — `SwapTotal` and `SwapFree`; an absent key fails
   closed (`Parse`) rather than becoming `0`, because the protocol requires a
   swap sample whenever the swap capability is asserted, so there is no
   representation for "could not read swap". A real `SwapTotal: 0` is valid.
 - Load: `/proc/loadavg`
-- Identity: `/proc/sys/kernel/hostname` (fails closed when empty), `/proc/sys/kernel/osrelease`, `/etc/os-release`
+- Identity: `/proc/sys/kernel/hostname` (fails closed when empty), `/proc/sys/kernel/osrelease`, `/etc/os-release`; a blank configured display name falls back to the hostname
 - Drives: `/proc/self/mountinfo` (raw bytes decoded and skipped per record, so
   one non-UTF-8 line never drops valid drives) + `statvfs` on the optional
   refresh worker (the only unsafe in this module); retain both total-free
@@ -182,7 +187,8 @@ FFI seam: `WindowsSource` trait. Production: `NativeWindowsSource`. Test: `MockW
 
 The collector accepts an optional display-name override: daemon foreground and
 Windows SCM startup pass the validated `Config::name` as `system.name`, while
-`system.hostname` remains the native hostname. `GetComputerNameExW` callers
+`system.hostname` remains the native hostname. The override is trimmed before
+128-byte clipping and falls back to the hostname when blank. `GetComputerNameExW` callers
 must decode only the UTF-16 units reported by the successful call so API
 buffer padding cannot produce a NUL in the wire identity.
 

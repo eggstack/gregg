@@ -695,6 +695,12 @@ mod imp {
     /// so a second daemon can never unlink and steal a live endpoint. A
     /// crashed daemon leaves an unconnectable socket, which is exactly the
     /// garbage this is allowed to reclaim.
+    ///
+    /// Only plain absence (`NotFound` or `ConnectionRefused`) proves nothing
+    /// is listening. Any other connect failure (permission denied, descriptor
+    /// exhaustion, a path the probe cannot address) may be a live endpoint
+    /// this process cannot inspect, so the socket is preserved and the
+    /// failure reported rather than unlinked.
     fn remove_stale_socket(path: &Path) -> Result<(), TransportError> {
         let Ok(metadata) = std::fs::symlink_metadata(path) else {
             return Ok(());
@@ -705,14 +711,47 @@ mod imp {
                 format!("{} exists and is not a socket", path.display()),
             )));
         }
-        if UnixStream::connect(path).is_ok() {
-            return Err(TransportError::Io(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("a client daemon is already listening on {}", path.display()),
-            )));
+        match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(TransportError::Io(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("a client daemon is already listening on {}", path.display()),
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+            Err(error) => return Err(TransportError::Io(error)),
         }
         std::fs::remove_file(path)?;
         Ok(())
+    }
+
+    /// Tighten a freshly bound socket to owner-only and wrap its listener.
+    ///
+    /// Owner-only is required even though the channel is same-user by
+    /// construction and is not a privilege boundary: it must not be world
+    /// readable either. A socket whose mode cannot be tightened is refused,
+    /// never returned, and the bound file is removed on the error path so a
+    /// failed bind leaves no permissive endpoint behind.
+    pub(super) fn finish_bind(
+        listener: UnixListener,
+        path: &Path,
+        primary: bool,
+    ) -> Result<Listener, TransportError> {
+        match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            Ok(()) => Ok(Listener {
+                inner: listener,
+                endpoint: BoundEndpoint {
+                    path: path.to_path_buf(),
+                    primary,
+                },
+            }),
+            Err(error) => {
+                drop(listener);
+                let _ = std::fs::remove_file(path);
+                Err(TransportError::Io(error))
+            }
+        }
     }
 
     /// Bind the listener, preferring the config-adjacent primary location.
@@ -748,19 +787,15 @@ mod imp {
                 }
             }
             match UnixListener::bind(path) {
-                Ok(listener) => {
-                    // Owner-only. The channel is same-user by construction and
-                    // is not a privilege boundary, but it must not be world
-                    // readable either.
-                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-                    return Ok(Listener {
-                        inner: listener,
-                        endpoint: BoundEndpoint {
-                            path: path.clone(),
-                            primary: index == 0,
-                        },
-                    });
-                }
+                Ok(listener) => match finish_bind(listener, path, index == 0) {
+                    Ok(listener) => return Ok(listener),
+                    Err(error) => {
+                        // Recorded like the bind failure arm below: a candidate
+                        // whose socket cannot be tightened is unusable, not a
+                        // silent fallback to a permissive endpoint.
+                        last = Some(error);
+                    }
+                },
                 Err(error) => {
                     last = Some(TransportError::Io(error));
                 }
@@ -841,6 +876,7 @@ mod imp {
     use super::*;
     use std::path::Path;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     use windows_sys::Win32::System::IO::CancelSynchronousIo;
@@ -865,6 +901,14 @@ mod imp {
     /// Large enough that a full snapshot frame is written without the writer
     /// interleaving with the reader's next poll.
     const PIPE_BUFFER_BYTES: u32 = 65_536;
+
+    /// How long a client retries while every named-pipe instance is busy.
+    ///
+    /// The listener's rotation window is short, so this is generous enough to
+    /// ride one out and bounded enough that a wedged daemon cannot park a
+    /// launcher forever. Exhaustion is reported as a transport timeout, never
+    /// as absence, so a launcher cannot spawn over a live daemon.
+    const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// How many times an accept cancel is re-issued while the wait is still up.
     ///
@@ -913,8 +957,12 @@ mod imp {
 
     impl Listener {
         /// Create the first instance of the named pipe.
+        ///
+        /// `FILE_FLAG_FIRST_PIPE_INSTANCE` makes this first instance claim the
+        /// name exclusively, so a second listener cannot silently share it and
+        /// leave two daemons serving one config.
         pub fn new(name: PathBuf) -> Result<Self, TransportError> {
-            let pending = create_instance(&name)?;
+            let pending = create_instance(&name, true)?;
             let endpoint = BoundEndpoint {
                 path: name.clone(),
                 primary: true,
@@ -952,8 +1000,10 @@ mod imp {
             };
             // Rotate a fresh pending instance first: a named pipe only accepts
             // one client at a time, so the next arrival must find a waiting
-            // instance or it is refused outright.
-            self.pending = Some(create_instance(&self.name)?);
+            // instance or it is refused outright. This is an additional
+            // instance of a name this listener already owns, so the
+            // first-instance flag must not be set here.
+            self.pending = Some(create_instance(&self.name, false)?);
             let stream = connect_instance(stream, Arc::clone(&self.gate)).await?;
             Ok(Connection::new(stream))
         }
@@ -1156,14 +1206,18 @@ mod imp {
     /// make the wait cancellable through [`AcceptStop`]. The pipe instance has
     /// one owner in the blocking closure; aborting only this async task would
     /// leave the blocking thread waiting and could stall runtime shutdown.
-    /// A pre-connected pipe is success; an aborted wait is a disconnect.
+    /// A pre-connected pipe is success; a cancelled wait, or a client that
+    /// aborted between connecting and the wait, is a transient disconnect —
+    /// never a fatal accept failure that would end the daemon's accept loop.
     #[allow(unsafe_code)] // windows-sys ConnectNamedPipe on the owned handle.
     async fn connect_instance(
         stream: Stream,
         gate: Arc<AcceptGate>,
     ) -> Result<Stream, TransportError> {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::{ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED};
+        use windows_sys::Win32::Foundation::{
+            ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+        };
         use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
 
         let Stream::Windows(pipe) = stream;
@@ -1187,7 +1241,15 @@ mod imp {
                 if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED.cast_signed()) {
                     return Ok(Stream::Windows(pipe));
                 }
-                if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED.cast_signed()) {
+                // An abortive client can close between opening the instance
+                // and this wait, which Win32 reports as a pipe with no reader
+                // rather than as a connection; both are transient, so the
+                // accept loop treats them like the cancelled wait.
+                if error.raw_os_error().is_some_and(|code| {
+                    code == ERROR_OPERATION_ABORTED.cast_signed()
+                        || code == ERROR_NO_DATA.cast_signed()
+                        || code == ERROR_PIPE_NOT_CONNECTED.cast_signed()
+                }) {
                     return Err(TransportError::Disconnected);
                 }
                 return Err(TransportError::Io(error));
@@ -1199,15 +1261,26 @@ mod imp {
     }
 
     /// Create one pipe instance with the owner-only DACL.
+    ///
+    /// `first` sets `FILE_FLAG_FIRST_PIPE_INSTANCE` on the listener's first
+    /// instance, making the name claim exclusive: a second listener's first
+    /// `CreateNamedPipeW` fails instead of silently creating a second instance
+    /// of the same pipe. Rotation passes `false`, because an additional
+    /// instance of a name this listener already owns would otherwise fail with
+    /// the same flag.
     #[allow(unsafe_code)] // windows-sys named-pipe, SDDL, and raw-handle calls.
-    fn create_instance(name: &Path) -> Result<Stream, TransportError> {
+    fn create_instance(name: &Path, first: bool) -> Result<Stream, TransportError> {
         use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::Foundation::{LocalFree, HLOCAL, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::{
+            LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HLOCAL, INVALID_HANDLE_VALUE,
+        };
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         };
         use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-        use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        };
         use windows_sys::Win32::System::Pipes::{
             CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
             PIPE_WAIT,
@@ -1239,6 +1312,12 @@ mod imp {
                 lpSecurityDescriptor: descriptor,
                 bInheritHandle: 0,
             };
+            let open_mode = PIPE_ACCESS_DUPLEX
+                | if first {
+                    FILE_FLAG_FIRST_PIPE_INSTANCE
+                } else {
+                    0
+                };
             // `PIPE_REJECT_REMOTE_CLIENTS` is a pipe-*mode* flag, so it belongs
             // in `dwpipemode`. Folding it into `dwopenmode` instead would OR
             // incompatible access rights together and leave the pipe reachable
@@ -1247,7 +1326,7 @@ mod imp {
             // moved off the runtime instead.
             let handle = CreateNamedPipeW(
                 wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_MAX_INSTANCES,
                 PIPE_BUFFER_BYTES,
@@ -1257,7 +1336,27 @@ mod imp {
             );
             LocalFree(descriptor as HLOCAL);
             if handle == INVALID_HANDLE_VALUE {
-                return Err(TransportError::Io(io::Error::last_os_error()));
+                let error = io::Error::last_os_error();
+                // With the first-instance flag an existing name is reported as
+                // access-denied (or already-exists); both mean another listener
+                // already owns this endpoint. Map them to the same live-endpoint
+                // classification Unix uses so this is never mistaken for plain
+                // absence or a permission failure on the caller.
+                let name_taken = first
+                    && error.raw_os_error().is_some_and(|code| {
+                        code == ERROR_ACCESS_DENIED.cast_signed()
+                            || code == ERROR_ALREADY_EXISTS.cast_signed()
+                    });
+                if name_taken {
+                    return Err(TransportError::Io(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!(
+                            "a client daemon pipe already exists at {}: {error}",
+                            name.display()
+                        ),
+                    )));
+                }
+                return Err(TransportError::Io(error));
             }
             // SAFETY: `CreateNamedPipeW` returned a fresh handle that nothing
             // else owns, and `File` takes that ownership and closes it on drop.
@@ -1277,42 +1376,111 @@ mod imp {
         Listener::new(name.clone())
     }
 
-    /// Connect to the named pipe.
-    #[allow(unsafe_code)] // windows-sys CreateFileW and raw-handle adoption.
-    pub fn connect(candidates: &[PathBuf]) -> Result<Connection, TransportError> {
+    /// Connect to one pipe name, waiting through the listener's rotation window.
+    ///
+    /// The listener keeps one pending instance and replaces it on accept, so a
+    /// client can arrive exactly when the previous instance is taken and the
+    /// next one does not exist yet. `CreateFileW` reports that window as
+    /// `ERROR_PIPE_BUSY`; waiting on `WaitNamedPipeW` and retrying is the
+    /// documented client protocol. The wait is bounded by `timeout`, and
+    /// exhaustion is a `TimedOut` transport failure — never `NotFound` or
+    /// `ConnectionRefused`, which would authorize spawning a competing daemon
+    /// over the live one.
+    #[allow(unsafe_code)] // windows-sys CreateFileW, WaitNamedPipeW, raw-handle adoption.
+    pub(super) fn connect_with_timeout(
+        name: &Path,
+        timeout: Duration,
+    ) -> Result<Stream, TransportError> {
         use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE,
+            INVALID_HANDLE_VALUE,
+        };
         use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+        use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
+        let wide = wide_pipe_name(name)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            // A client handle needs read and write access to the owner-only
+            // pipe it created itself; anything less fails closed rather than
+            // downgrading.
+            //
+            // SAFETY: `wide` is NUL-terminated and outlives the call; a share
+            // mode of 0 is correct because this process is the only opener of
+            // the client end; null `SECURITY_ATTRIBUTES` and a null template
+            // handle are documented as acceptable when opening an existing
+            // object; and the returned handle is adopted by the owning `File`.
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                // SAFETY: `CreateFileW` returned a fresh handle that nothing
+                // else owns, and `File` takes that ownership and closes it on
+                // drop.
+                return Ok(Stream::Windows(unsafe {
+                    std::fs::File::from_raw_handle(handle)
+                }));
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_PIPE_BUSY.cast_signed()) {
+                return Err(TransportError::Io(error));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(pipe_busy_timeout(name));
+            }
+            let remaining_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: `wide` is NUL-terminated and outlives the call, and the
+            // timeout is the bounded remainder of this connect budget.
+            if unsafe { WaitNamedPipeW(wide.as_ptr(), remaining_ms) } == 0 {
+                let wait_error = io::Error::last_os_error();
+                if wait_error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) {
+                    // The pipe disappeared while waiting; the next
+                    // `CreateFileW` reports plain absence rather than a busy
+                    // timeout.
+                    continue;
+                }
+                return Err(pipe_busy_timeout(name));
+            }
+            // A free instance can be taken by another waiter before this retry,
+            // so loop until the deadline instead of assuming success.
+        }
+    }
+
+    /// The bounded-wait timeout reported when no pipe instance frees up.
+    fn pipe_busy_timeout(name: &Path) -> TransportError {
+        TransportError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "timed out waiting for a free client-daemon pipe instance at {}",
+                name.display()
+            ),
+        ))
+    }
+
+    /// Connect to the named pipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `TimedOut` IO error when every instance stays busy for
+    /// [`PIPE_CONNECT_TIMEOUT`]. That is a transport failure, not absence.
+    pub fn connect(candidates: &[PathBuf]) -> Result<Connection, TransportError> {
         let name = candidates.first().ok_or_else(|| {
             TransportError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no client-daemon pipe name for this config",
             ))
         })?;
-        let wide = wide_pipe_name(name)?;
-        // A client handle needs read and write access to the owner-only pipe it
-        // created itself; anything less fails closed rather than downgrading.
-        // SAFETY: `wide` is NUL-terminated; a share mode of 0 is correct
-        // because this process is the only opener of the client end; null
-        // `SECURITY_ATTRIBUTES` and a null template handle are both documented
-        // as acceptable when opening an existing object; and the returned
-        // handle is adopted by the owning `File` on the next line.
-        let stream = unsafe {
-            let handle = CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            );
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(TransportError::Io(io::Error::last_os_error()));
-            }
-            Stream::Windows(std::fs::File::from_raw_handle(handle))
-        };
+        let stream = connect_with_timeout(name, PIPE_CONNECT_TIMEOUT)?;
         Ok(Connection::new(stream))
     }
 
@@ -1707,6 +1875,63 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Only plain absence (`NotFound`/`ConnectionRefused`) lets a bind reclaim
+    /// an existing socket path. Any other probe failure may be a live endpoint
+    /// this process cannot connect to, so the socket file must survive.
+    #[test]
+    fn a_socket_whose_probe_is_not_plain_absence_is_preserved() {
+        let candidates = temp_candidates("probe-other");
+        let dir = candidates[0].parent().expect("has parent").to_path_buf();
+        let short = candidates[0].clone();
+        {
+            let _listener = bind(&candidates).expect("binds the short path");
+        }
+        // Move the socket to a path longer than `sockaddr_un` can express. The
+        // metadata check still sees a socket, while `connect` fails with a
+        // non-absence error, which must not authorize unlinking what may be a
+        // live endpoint.
+        let long = dir.join("s".repeat(200));
+        std::fs::rename(&short, &long).expect("renames the socket file");
+        let error = bind(std::slice::from_ref(&long))
+            .expect_err("a probe failure that is not plain absence must refuse");
+        assert!(
+            matches!(error, TransportError::Io(_)),
+            "expected an IO error, got {error}"
+        );
+        assert!(
+            long.exists(),
+            "a socket whose connect probe is not plain absence must be preserved"
+        );
+        let _ = std::fs::remove_file(&long);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A socket whose owner-only mode could not be applied is refused and its
+    /// file removed, instead of returning a permissive endpoint as success.
+    #[test]
+    fn a_failed_owner_only_chmod_reports_and_removes_the_bound_socket() {
+        use std::os::unix::net::UnixListener;
+        let candidates = temp_candidates("chmodfail");
+        let dir = candidates[0].parent().expect("has parent").to_path_buf();
+        let path = candidates[0].clone();
+        let listener = UnixListener::bind(&path).expect("binds a raw listener");
+        // Deleting the path before the mode is applied makes `set_permissions`
+        // fail with a host-independent error, standing in for a filesystem or
+        // permission fault in the failure arm the success-only path never hits.
+        std::fs::remove_file(&path).expect("removes the socket file");
+        let error = super::imp::finish_bind(listener, &path, true)
+            .expect_err("an untightenable socket must not be returned as bound");
+        assert!(
+            matches!(error, TransportError::Io(_)),
+            "expected an IO error, got {error}"
+        );
+        assert!(
+            !path.exists(),
+            "the failed bind must not leave a socket behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn connecting_reports_that_no_daemon_is_running() {
         let candidates = temp_candidates("nodemon");
@@ -2065,5 +2290,128 @@ mod windows_tests {
             matches!(outcome, Err(TransportError::Disconnected)),
             "an interrupted accept must report a disconnect: {outcome:?}"
         );
+    }
+
+    /// The listener's first instance claims the name exclusively, so a second
+    /// bind fails as a live-endpoint error and leaves the first running.
+    #[test]
+    fn a_second_bind_fails_while_the_first_stays_live() {
+        let candidates = pipe_candidates("second-bind");
+        let first = bind(&candidates).expect("first listener binds");
+        let error = bind(&candidates).expect_err("a second listener must not share the name");
+        match error {
+            TransportError::Io(error) => assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AlreadyExists
+                ),
+                "an occupied pipe name must be a live-endpoint error, got {:?}",
+                error.kind()
+            ),
+            other => panic!("expected an IO error, got {other}"),
+        }
+        assert!(
+            endpoint_is_live(&first.endpoint().path),
+            "the first listener must remain live after a refused second bind"
+        );
+        cleanup(&first.endpoint().path);
+    }
+
+    /// A client that connects and immediately drops must be a transient accept
+    /// outcome, never a fatal error that would end the accept loop.
+    #[tokio::test]
+    async fn an_abortive_client_disconnect_is_transient_and_accept_continues() {
+        let candidates = pipe_candidates("abortive");
+        let mut listener = bind(&candidates).expect("binds");
+        let endpoint = listener.endpoint().clone();
+
+        // Open the pending instance and drop it without ever writing a frame:
+        // when accept reaches ConnectNamedPipe the peer is already gone.
+        drop(connect(std::slice::from_ref(&endpoint.path)).expect("connects"));
+        let outcome = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("an abortive disconnect must not park accept");
+        assert!(
+            matches!(outcome, Ok(_) | Err(TransportError::Disconnected)),
+            "an aborting client must be a connection or a transient disconnect: {outcome:?}"
+        );
+
+        // The rotated pending instance is still usable by the next client.
+        let client_path = endpoint.path.clone();
+        let client_thread = std::thread::spawn(move || connect(std::slice::from_ref(&client_path)));
+        let server = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("accept must not hang after an abortive client")
+            .expect("accepts the next client");
+        drop(server);
+        client_thread
+            .join()
+            .expect("client thread")
+            .expect("the next client connects");
+        cleanup(&endpoint.path);
+    }
+
+    /// Exhausting the bounded busy-pipe wait is a transport timeout, not
+    /// `NotFound`/`ConnectionRefused` (which would authorize a competing spawn).
+    #[test]
+    fn a_busy_pipe_times_out_as_a_transport_failure() {
+        let candidates = pipe_candidates("busy-timeout");
+        let _listener = bind(&candidates).expect("binds");
+        // Consume the one pending instance without accepting, leaving no free
+        // instance for another client.
+        let _client = connect(&candidates).expect("connects to the pending instance");
+        let error = super::imp::connect_with_timeout(&candidates[0], Duration::from_millis(50))
+            .expect_err("no instance is free");
+        match error {
+            TransportError::Io(error) => assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut,
+                "busy-pipe exhaustion must be a transport timeout, not absence: {error}"
+            ),
+            other => panic!("expected an IO timeout, got {other}"),
+        }
+    }
+
+    /// A client that arrives during the listener's rotation window waits for a
+    /// free instance instead of surfacing `ERROR_PIPE_BUSY` as a failure.
+    #[tokio::test]
+    async fn a_client_waits_for_a_rotated_pipe_instance_instead_of_giving_up() {
+        let candidates = pipe_candidates("busy-rotate");
+        let mut listener = bind(&candidates).expect("binds");
+        let endpoint = listener.endpoint().clone();
+
+        // Occupy the one pending instance without accepting, so a second
+        // client hits ERROR_PIPE_BUSY and waits for the listener to rotate.
+        let first_client = connect(std::slice::from_ref(&endpoint.path)).expect("connects");
+        let second_path = endpoint.path.clone();
+        let second_thread = std::thread::spawn(move || connect(std::slice::from_ref(&second_path)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !second_thread.is_finished() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !second_thread.is_finished(),
+            "the second client must wait for a rotated instance instead of failing with ERROR_PIPE_BUSY"
+        );
+
+        // Accepting rotates a fresh pending instance; the parked client must
+        // wake and connect to it rather than surfacing a busy error.
+        let first_server = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("accept must not hang")
+            .expect("accepts the first client");
+        let second_client = second_thread
+            .join()
+            .expect("second client thread")
+            .expect("the waiting client connects after rotation");
+        let second_server = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("accept must not hang")
+            .expect("accepts the second client");
+        drop(first_server);
+        drop(second_server);
+        drop(first_client);
+        drop(second_client);
+        cleanup(&endpoint.path);
     }
 }

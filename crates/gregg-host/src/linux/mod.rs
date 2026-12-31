@@ -323,7 +323,7 @@ impl HostCollector for LinuxCollector {
         let cpu_frequency_hz = self
             .source
             .cpu_frequency_hz_with_cache(&mut self.cpufreq_cache);
-        Ok(HostSample {
+        let mut sample = HostSample {
             logical_cores,
             cpu_usage_pct: Some(cpu_sample.usage_pct),
             cpu_iowait_pct: Some(cpu_sample.iowait_pct),
@@ -343,7 +343,9 @@ impl HostCollector for LinuxCollector {
             cpu_frequency_hz,
             disk_io: self.collect_disk_io(now),
             network: self.collect_network(now),
-        })
+        };
+        sample.clamp_metric_text(&self.limits);
+        Ok(sample)
     }
 
     fn capabilities(&self) -> HostCapabilities {

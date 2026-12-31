@@ -132,7 +132,9 @@ The client daemon starts automatically when you run `gregg`. To keep it running
 when no TUI is open, use `gregg daemon startup install` (a failed registration
 exits nonzero and prints the manual steps). Client startup is
 always per-user. The monitored `greggd` daemon can be installed as a system
-service. See [Client](docs/client.md) and [Daemon](docs/daemon.md).
+service; on systemd hosts, `greggd startup install` renders a hardened unit for
+the selected `--config` path, including configurations outside `/etc/gregg`.
+See [Client](docs/client.md) and [Daemon](docs/daemon.md).
 
 ## Optional features
 
@@ -141,7 +143,8 @@ throughput when the host and daemon provide them. Missing telemetry is left
 unavailable rather than shown as zero. Older daemons remain usable.
 
 Optional `greggd` scheduled jobs run local maintenance commands from cron
-schedules. The client can display their state and recent output. Scheduler
+schedules. The client can display their state and recent output, including the
+actual load reading that admitted a running job or decided an expiry. Scheduler
 output is available to any client that can reach the unauthenticated daemon
 listener, so keep that listener on a trusted network. See [Daemon](docs/daemon.md).
 

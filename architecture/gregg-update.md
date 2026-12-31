@@ -33,7 +33,7 @@ the wire protocol (`gregg-protocol` is deliberately not involved).
 | `exec` | `src/exec.rs` | `curl`/Cargo discovery, bounded child execution with kill/reap, crates.io `max_stable_version` lookup, downloads (404-only fallback signal) |
 | `verify` | `src/verify.rs` | SHA-256 checksum + staged candidate `version` identity verification (`"<program> X.Y.Z"`) |
 | `stage` | `src/stage.rs` | Owner-private `TempDir` staging, current-exe resolution, permission probe (`check_write_permission_for` names the caller operation), shared `elevated_rerun_command`/`windows_shell_quote` hint helpers (quote exe and selected `--config`, preserve operation flags such as `--purge`), `self-replace` replacement |
-| `uninstall` | `src/uninstall.rs` | Generic executable-uninstall primitives: exact current-exe resolution, shared path equivalence, writable-parent preflight with config-aware `uninstall` elevation hints, `self-replace` self-deletion, Cargo-ownership detection via `cargo install --list` confirmation (never pathname guessing), Cargo handoff/delegation |
+| `uninstall` | `src/uninstall.rs` | Generic executable-uninstall primitives: exact current-exe resolution, shared path equivalence, writable-parent preflight with config-aware `uninstall` elevation hints, `self-replace` self-deletion, Cargo-ownership detection via `cargo install --list` confirmation (never pathname guessing; the executable filename and `bin` parent compare case-sensitively on Unix and case-insensitively only on Windows), Cargo handoff/delegation with platform-quoted roots (`windows_shell_quote` on Windows) |
 
 ## Contract
 

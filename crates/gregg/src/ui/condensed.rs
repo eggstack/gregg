@@ -131,6 +131,14 @@ impl CondensedTableLayout {
 
 const COLUMN_GAP_CELLS: usize = 2;
 
+/// Bounded identity budget reserved on condensed status rows.
+///
+/// A status row shares its width between the system name and the
+/// offline/pending suffix. Reserving up to this many cells for the name keeps
+/// narrow rows distinguishable while still letting the suffix keep its status
+/// word and failure category.
+const MIN_STATUS_NAME_CELLS: usize = 8;
+
 /// Pre-format every online system's value cells so the layout can pick
 /// the widest value per column across the fleet.
 #[derive(Debug, Clone)]
@@ -659,8 +667,32 @@ fn status_line(system: &SystemState, layout: &CondensedTableLayout, status: &str
     // the online HOST numeric-table cell. The online table header
     // already drives the HOST column width, so this branch must not
     // erase device identity when the online fleet has shorter names.
+    // The essential suffix keeps the status word and, for a known offline
+    // reason, its failure category. Detail follows it and is the first part
+    // dropped on a narrow row; the category is the only statement of *why* the
+    // system is offline.
+    let essential_suffix = match (&system.reachability, &system.offline_reason) {
+        (Reachability::Offline, Some(reason)) => format!("  {status} ({})", reason.kind),
+        _ => format!("  {status}"),
+    };
     let row_width = layout.total_width;
-    let status_suffix = text::truncate_width(&format!("  {status}{reason_suffix}"), row_width);
+    // Reserve a bounded identity budget before truncating the status suffix.
+    // Giving the suffix the whole row let a long offline reason erase the
+    // system name at narrow widths, rendering every offline row identically.
+    // The reservation is bounded by the room left after the essential suffix
+    // so the failure category is not lost while it still fits.
+    let essential_width = cell_width(&essential_suffix);
+    let status_head_width = cell_width(&format!("  {status}"));
+    let min_suffix_width = if essential_width <= row_width {
+        essential_width
+    } else {
+        status_head_width.min(row_width)
+    };
+    let identity_budget = MIN_STATUS_NAME_CELLS
+        .min(cell_width(name))
+        .min(row_width.saturating_sub(min_suffix_width));
+    let suffix_budget = row_width.saturating_sub(identity_budget);
+    let status_suffix = text::truncate_width(&format!("  {status}{reason_suffix}"), suffix_budget);
     let status_width = cell_width(&status_suffix);
     let name_budget = row_width.saturating_sub(status_width);
     let truncated = text::truncate_width(name, name_budget);
@@ -996,6 +1028,33 @@ mod tests {
         assert!(
             line.contains("offline (http)"),
             "the failure kind must survive truncation: {line:?}"
+        );
+    }
+
+    /// Narrow rows must retain a bounded identity slice even when the offline
+    /// reason is long; the suffix must not consume the whole row and erase
+    /// every name into the same status text.
+    #[test]
+    fn narrow_offline_rows_keep_distinct_system_names() {
+        let mut first = offline_system(Some("deadpool-prod"), "10.0.0.1");
+        first.offline_reason = Some(OfflineReason::with_detail(OfflineKind::Http, "HTTP 503"));
+        let mut second = offline_system(Some("gateway-staging"), "10.0.0.2");
+        second.offline_reason = Some(OfflineReason::with_detail(OfflineKind::Http, "HTTP 503"));
+        let layout = compute_condensed_table_layout(&[first.clone(), second.clone()], 24);
+        let first_line = status_line(&first, &layout, "offline");
+        let second_line = status_line(&second, &layout, "offline");
+        assert_ne!(
+            first_line, second_line,
+            "identities must not collapse together"
+        );
+        assert!(first_line.contains("deadpool"), "{first_line:?}");
+        assert!(second_line.contains("gateway-"), "{second_line:?}");
+        assert!(first_line.contains("offline (http)"), "{first_line:?}");
+        assert!(second_line.contains("offline (http)"), "{second_line:?}");
+        assert!(
+            UnicodeWidthStr::width(first_line.as_str()) <= 24
+                && UnicodeWidthStr::width(second_line.as_str()) <= 24,
+            "narrow rows must stay within the requested width: {first_line:?} / {second_line:?}"
         );
     }
 }

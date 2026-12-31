@@ -351,7 +351,7 @@ GET/HEAD /v2/scheduler/history    -> SchedulerHistoryV2
 Both routes are validated by `validate_summary` / `validate_history`, which
 return structured `ValidationViolationScheduler` entries rather than serde
 errors. Kinds: `UnsupportedSchemaVersion`, `TooManyJobs`, `TooManyRecords`,
-`FieldTooLong` (job name and schedule raw UTF-8 byte bounds), `EmptyJobName`,
+`FieldTooLong` (job name and schedule **JSON-escaped** byte bounds), `EmptyJobName`,
 `NonFiniteLoad`, `InconsistentLoadDecision`, `ConflictingChildStatus` (a child
 outcome may not carry both `exit_code` and `signal`), `RunningTimestampMismatch`
 (`running_since_unix_ms` is present exactly on a `running` row),
@@ -425,9 +425,8 @@ MAX_SCHEDULER_HISTORY_LIMIT      10      hard per-job maximum
 MAX_SCHEDULER_OUTPUT_BYTES      1024      raw captured tail, per stream
 MAX_SCHEDULER_OUTPUT_TEXT_BYTES  512      published text, per stream,
                                             measured in JSON-ESCAPED bytes
-MAX_SCHEDULER_JOB_NAME_BYTES     128      job name, UTF-8 bytes
-MAX_SCHEDULER_SCHEDULE_BYTES     128      schedule, UTF-8 bytes (daemon config
-                                            also bounds JSON-escaped bytes)
+MAX_SCHEDULER_JOB_NAME_BYTES     128      job name, JSON-escaped UTF-8 bytes
+MAX_SCHEDULER_SCHEDULE_BYTES     128      schedule, JSON-escaped UTF-8 bytes
 MAX_SCHEDULER_HISTORY_BODY_BYTES  1 MiB   client cap
 MAX_SCHEDULER_SUMMARY_BODY_BYTES 64 KiB   client cap
 ~~~
@@ -438,7 +437,10 @@ that to the wire. `json_escaped_len` and `truncate_to_escaped_budget` make the
 published length an exact function of the character sequence, so the maximum
 history body is bounded *by construction*. The measured worst case — 64 jobs at
 depth 10 with every stream filled to the escaped budget — is 832,022 bytes,
-about 21% below the 1 MiB client cap, and a test pins that figure.
+about 21% below the 1 MiB client cap, and a test pins that figure. The same
+escaped-byte accounting bounds job names and schedules, so a maximal valid
+64-job summary serializes under the 64 KiB summary cap by construction (pinned
+by `maximal_valid_summary_serializes_inside_the_body_budget`).
 
 ### Security boundary
 

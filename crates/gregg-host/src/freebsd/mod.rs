@@ -440,7 +440,7 @@ impl<S: FreeBsdSource + Clone + 'static> HostCollector for FreeBsdCollector<S> {
         let load = parse_load(&raw_load)?;
         let memory = compute_memory(&raw_memory)?;
 
-        Ok(HostSample {
+        let mut sample = HostSample {
             logical_cores: self.logical_cores,
             cpu_usage_pct: cpu_pct,
             cpu_iowait_pct: None,
@@ -452,7 +452,9 @@ impl<S: FreeBsdSource + Clone + 'static> HostCollector for FreeBsdCollector<S> {
             cpu_frequency_hz: self.source.cpu_frequency_hz(),
             disk_io: self.collect_disk_io(now),
             network: self.collect_network(now),
-        })
+        };
+        sample.clamp_metric_text(&self.limits);
+        Ok(sample)
     }
 
     fn capabilities(&self) -> HostCapabilities {

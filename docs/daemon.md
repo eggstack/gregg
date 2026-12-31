@@ -25,8 +25,9 @@ sample_interval_ms = 1000
 stale_after_ms = 10000
 ```
 
-Override the file path with `greggd run --config PATH`. The default bind address
-accepts connections from reachable network interfaces. Use
+Override the file path with `greggd run --config PATH`; a relative path,
+including a bare filename, is resolved from the current directory. The default
+bind address accepts connections from reachable network interfaces. Use
 `greggd host 127.0.0.1` to restrict the listener to this machine, for example
 when access is through an SSH tunnel. Config changes apply after the daemon is
 restarted.
@@ -35,7 +36,7 @@ restarted.
 
 Scheduled jobs are optional. They use five-field local cron schedules and run
 commands as direct argv arrays, without an implicit shell. Job names are limited
-to 96 characters and 128 UTF-8 bytes. For example:
+to 96 characters, 128 UTF-8 bytes, and 128 JSON-escaped bytes. For example:
 
 ```toml
 allow_privileged_jobs = false
@@ -89,8 +90,11 @@ maximum wait is at most seven days, and the retry interval cannot exceed it.
 Load thresholds are inclusive. Repeated occurrences coalesce while a job is
 pending, and every scheduler tick refreshes each pending gate so a deferred job
 reports the actual relation (`>` or `<=`) and a future retry countdown rather
-than a stale elapsed retry; a job waiting only for the child slot is reported as
-slot-waiting, not load-delayed. A nonzero command exit
+than a stale elapsed retry; a running job keeps the admission gate that
+launched it (`start load15m ...`) while other rows label a retained gate as
+`last gate ...`, an expired occurrence publishes the reading that decided
+expiry, and a job waiting only for the child slot is reported as slot-waiting,
+not load-delayed. A nonzero command exit
 is recorded but not retried until the next scheduled occurrence. Load windows
 are `1m`, `5m`, or `15m`, with `15m` as the default. See the configuration
 example above for optional load settings.
@@ -155,25 +159,38 @@ startup entries.
 On Linux, the default is systemd when it is running and cron otherwise. macOS
 uses launchd. Systemd and launchd registration require elevated privileges and
 the binary at `/usr/local/bin/greggd`; they do not fall back to cron on a
-permission error. A Linux systemd install ensures the `greggd` system group
+permission error. The selected config path is validated before any unit or
+plist is written; systemd rejects a non-UTF-8 path and launchd rejects a path
+with XML-invalid control characters. The default `/etc/gregg/greggd.toml`
+renders the packaged hardened unit byte-for-byte; a custom config outside the
+standard directories gets writable paths for its config directory and `/tmp`
+(with `PrivateTmp=false`, and `ProtectHome=false` for home paths) so the
+control socket and config remain usable. A Linux systemd install ensures the
+`greggd` system group
 exists before creating the `greggd` user or writing the unit. Cron registration can run without root and preserves
 unrelated crontab entries; managed cron entries are matched across all managed
 blocks by exact marker and command with path equivalence, and paths containing
 spaces, single quotes, percent signs, dollar signs, or XML metacharacters
-round-trip safely through systemd, launchd, and cron ownership parsing. Use
+round-trip safely through systemd, launchd, and cron ownership parsing; a cron
+install verifies the selected configuration exists before rewriting the
+crontab. Use
 `greggd startup instructions` to see the
 commands for your host; they quote the selected executable and explicit
 `--config` path. On Windows, the PowerShell installer registers the SCM
 service when run as Administrator. `greggd startup install` on Windows reports
-service state and does not create the registration. Gregg does not invoke
-`sudo` itself.
+service state and does not create the registration. On Windows, an SCM
+access-denied failure is reported as a permission failure (exit code `4`).
+Gregg does not invoke `sudo` itself.
 
 ## Updating and uninstalling
 
 `greggd update` updates the exact executable that was invoked. It verifies the
 candidate before replacing the binary and restarts only a daemon that was
 running under an owned startup registration or direct run. A stopped daemon
-remains stopped. On Windows the SCM registration is re-queried immediately
+remains stopped. For systemd and launchd, the update re-observes the owned
+unit's ownership and activity after preparation instead of inferring state from
+the selected endpoint; a unit that stopped during preparation is not restarted.
+On Windows the SCM registration is re-queried immediately
 before quiescence and replacement: an owned registration that becomes foreign
 or unreadable during preparation fails before any mutation, and a service that
 stopped during the update is not restarted. If activation fails after

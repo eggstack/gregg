@@ -140,7 +140,8 @@ empty document; a pre-feature daemon returns `404`, which the client reads as
 
 `validate_summary`/`validate_history` return `ValidationViolationScheduler`
 kinds: `UnsupportedSchemaVersion`, `TooManyJobs`, `TooManyRecords`,
-`FieldTooLong` (128-byte job-name and schedule bounds), `EmptyJobName`,
+`FieldTooLong` (job-name and schedule text exceeding 128 JSON-escaped bytes),
+`EmptyJobName`,
 `NonFiniteLoad`, `InconsistentLoadDecision` (`load_high` needs a finite observed
 strictly above threshold; `load_unavailable` carries no observed; deferred rows
 cannot be running and only deferred rows carry `next_retry_unix_ms`; retained

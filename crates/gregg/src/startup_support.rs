@@ -32,14 +32,16 @@ const STDIN_WRITE_SETTLE: Duration = Duration::from_secs(2);
 /// What a bounded manager call produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerOutput {
-    /// Combined stdout and stderr, for diagnostics.
+    /// The manager's standard output — the content, e.g. a `crontab -l` table.
     ///
     /// This is only *lossless* when [`ManagerOutput::lossless`] is true; a lossy
     /// value carries U+FFFD substitutions and must never be written back out.
-    pub combined: String,
+    pub stdout: String,
+    /// The manager's standard error — diagnostics only, never file content.
+    pub stderr: String,
     /// The exit status code, if the process ran.
     pub code: Option<i32>,
-    /// Whether `combined` is the manager's bytes verbatim.
+    /// Whether `stdout` and `stderr` are the manager's bytes verbatim.
     ///
     /// False when the bytes were not valid UTF-8, or when either pipe exceeded
     /// `MAX_MANAGER_OUTPUT_BYTES`. Callers that rewrite a file from this output
@@ -53,17 +55,52 @@ impl ManagerOutput {
     pub fn succeeded(&self) -> bool {
         self.code == Some(0)
     }
+
+    /// Both streams combined for an error diagnostic; never content to rewrite.
+    ///
+    /// A warning on stderr must never become part of a crontab table, so content
+    /// callers read [`ManagerOutput::stdout`] and only diagnostics use this.
+    #[must_use]
+    pub fn diagnostics(&self) -> String {
+        if self.stdout.is_empty() {
+            self.stderr.clone()
+        } else if self.stderr.is_empty() {
+            self.stdout.clone()
+        } else {
+            format!("{}\n{}", self.stdout, self.stderr)
+        }
+    }
+
+    /// Build from the two drained pipes, preserving each stream separately.
+    fn from_streams(
+        out: &[u8],
+        err: &[u8],
+        code: Option<i32>,
+        out_clipped: bool,
+        err_clipped: bool,
+    ) -> Self {
+        Self {
+            stdout: String::from_utf8_lossy(out).into_owned(),
+            stderr: String::from_utf8_lossy(err).into_owned(),
+            code,
+            lossless: is_lossless(out, err, out_clipped, err_clipped),
+        }
+    }
 }
 
-/// Run one manager command, bounded, with no shell.
+/// Run one manager command, bounded, with no shell, reporting why it did not run.
 ///
 /// Only the binaries on this allowlist may be run. That is a deliberate
 /// narrowing rather than a convenience: the caller supplies no binary name from
 /// configuration or environment, so there is no path by which a crafted config
 /// value chooses what gets executed.
-pub fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<ManagerOutput> {
+pub fn run_bounded_detailed(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<ManagerOutput, ManagerCallError> {
     if !ALLOWED.contains(&program) {
-        return None;
+        return Err(ManagerCallError::Unavailable);
     }
     let mut child = std::process::Command::new(program)
         .args(args)
@@ -71,7 +108,7 @@ pub fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<Ma
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .ok()?;
+        .map_err(|_| ManagerCallError::Unavailable)?;
 
     // Drain both pipes *while the child runs*. A pipe holds only a bounded
     // buffer (about 64 KiB on Linux), so a child that writes more than that
@@ -91,26 +128,32 @@ pub fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<Ma
             Ok(Some(status)) => {
                 let (out, out_clipped) = settle(stdout);
                 let (err, err_clipped) = settle(stderr);
-                return Some(ManagerOutput {
-                    combined: format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&out),
-                        String::from_utf8_lossy(&err)
-                    ),
-                    code: status.code(),
-                    lossless: is_lossless(&out, &err, out_clipped, err_clipped),
-                });
+                return Ok(ManagerOutput::from_streams(
+                    &out,
+                    &err,
+                    status.code(),
+                    out_clipped,
+                    err_clipped,
+                ));
             }
             Ok(None) => {}
-            Err(_) => return None,
+            Err(_) => return Err(ManagerCallError::Unavailable),
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Err(ManagerCallError::TimedOut);
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Run one manager command, bounded, with no shell.
+///
+/// The option form collapses "could not start" and "timed out" into `None`;
+/// callers that must report a removal failure use [`run_bounded_detailed`].
+pub fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<ManagerOutput> {
+    run_bounded_detailed(program, args, timeout).ok()
 }
 
 /// Why a bounded manager call did not produce a result.
@@ -190,15 +233,13 @@ pub fn run_bounded_with_stdin(
                     Err(_) => false,
                 };
                 return Ok(ManagerWriteOutput {
-                    output: ManagerOutput {
-                        combined: format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&out),
-                            String::from_utf8_lossy(&err)
-                        ),
-                        code: status.code(),
-                        lossless: is_lossless(&out, &err, out_clipped, err_clipped),
-                    },
+                    output: ManagerOutput::from_streams(
+                        &out,
+                        &err,
+                        status.code(),
+                        out_clipped,
+                        err_clipped,
+                    ),
                     body_delivered,
                 });
             }

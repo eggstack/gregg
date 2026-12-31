@@ -119,9 +119,11 @@ fn parse_cpu_row(label: &str, rest: &str) -> Result<CpuCounters, CollectError> {
 ///
 /// - Returns [`CollectErrorKind::Warming`] when `prev` is `None`; the
 ///   collector establishes a baseline on the first call.
-/// - Returns [`CollectErrorKind::CounterReset`] when any counter decreased
-///   between samples; the caller is expected to discard the baseline and
-///   wait for a subsequent sample.
+/// - Returns [`CollectErrorKind::CounterReset`] when any strict counter
+///   (all fields except `iowait`) decreased between samples; the caller is
+///   expected to discard the baseline and wait for a subsequent sample.
+///   Linux documents `iowait` as non-monotonic, so its delta saturates at
+///   zero instead of discarding an otherwise healthy CPU sample.
 /// - Returns [`CollectErrorKind::CounterReset`] when `delta_total == 0` so a
 ///   caller cannot divide by zero. This is the conservative choice: a zero
 ///   delta is rare in practice but indicates a sampling cadence faster than
@@ -143,30 +145,30 @@ pub fn compute_percentages(
         Ok(diff)
     };
 
-    // Every stored field is a kernel counter: an individual field can
+    // Every strict counter is a kernel counter: an individual field can
     // decrease while the derived `busy`/`total` sums still increase, so
-    // check the raw counters before trusting those aggregates.
-    for (before, after) in [
-        (prev.user, curr.user),
-        (prev.nice, curr.nice),
-        (prev.system, curr.system),
-        (prev.idle, curr.idle),
-        (prev.iowait, curr.iowait),
-        (prev.irq, curr.irq),
-        (prev.softirq, curr.softirq),
-        (prev.steal, curr.steal),
-    ] {
-        delta(before, after)?;
-    }
+    // check the raw counters before trusting those aggregates. Linux
+    // documents `iowait` as possibly non-monotonic (it can dip when a task
+    // leaves I/O wait), so exclude it from the strict check and saturate its
+    // own delta instead of discarding the entire sample.
+    let delta_user = delta(prev.user, curr.user)?;
+    let delta_nice = delta(prev.nice, curr.nice)?;
+    let delta_system = delta(prev.system, curr.system)?;
+    let delta_idle = delta(prev.idle, curr.idle)?;
+    let delta_irq = delta(prev.irq, curr.irq)?;
+    let delta_softirq = delta(prev.softirq, curr.softirq)?;
+    let delta_steal = delta(prev.steal, curr.steal)?;
+    let delta_iowait = curr.iowait.saturating_sub(prev.iowait);
 
-    let busy_curr = curr.busy();
-    let busy_prev = prev.busy();
-    let total_curr = curr.total();
-    let total_prev = prev.total();
-
-    let delta_busy = delta(busy_prev, busy_curr)?;
-    let delta_iowait = delta(prev.iowait, curr.iowait)?;
-    let delta_total = delta(total_prev, total_curr)?;
+    let delta_busy = delta_user
+        .saturating_add(delta_nice)
+        .saturating_add(delta_system)
+        .saturating_add(delta_irq)
+        .saturating_add(delta_softirq)
+        .saturating_add(delta_steal);
+    let delta_total = delta_busy
+        .saturating_add(delta_idle)
+        .saturating_add(delta_iowait);
 
     if delta_total == 0 {
         return Err(CollectError::counter_reset(

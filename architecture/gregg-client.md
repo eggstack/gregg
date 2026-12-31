@@ -23,13 +23,13 @@ renders a Ratatui-based terminal UI.
 | `main` | `src/main.rs` | Entry point and the TUI event loop (4 `select!` biased arms in source order: shutdown, input events, daemon frames, highlight-deadline timer — input before frames so a flood of state documents cannot starve `Quit`). Reads no config file and opens no network connection; `update` is synchronous, before Tokio |
 | `clientd/identity` | `src/clientd/identity.rs` | Per-config FNV-1a identity of the normalized config path; endpoint candidate paths (config-adjacent primary, temp-dir fallback) |
 | `clientd/protocol` | `src/clientd/protocol.rs` | Local IPC wire contract: `PROTOCOL_VERSION`, 8-hex length prefix, `FrontendFrame` / `DaemonRequest`, encode/decode caps. Deliberately **not** in `gregg-protocol` — same binary, same host, version handshake instead of forward compatibility |
-| `clientd/ipc` | `src/clientd/ipc.rs` | Endpoint transport. Unix: `0600` socket, non-blocking discipline, stale reclamation (must be a socket **and** unconnectable). Windows: named pipe `\\.\pipe\gregg-client-<id>` with an owner-only SDDL and `PIPE_REJECT_REMOTE_CLIENTS`; liveness is a `WaitNamedPipeW` probe, never a file check |
+| `clientd/ipc` | `src/clientd/ipc.rs` | Endpoint transport. Unix: `0600` socket (a failed chmod refuses the candidate and removes the file), non-blocking discipline, stale reclamation only when a socket's probe is plain absence (`NotFound`/`ConnectionRefused`; any other error preserves it). Windows: named pipe `\\.\pipe\gregg-client-<id>` with an owner-only SDDL, `PIPE_REJECT_REMOTE_CLIENTS`, and `FILE_FLAG_FIRST_PIPE_INSTANCE` on the listener's first instance; busy connects wait under a bounded `WaitNamedPipeW` retry; abortive clients (`ERROR_OPERATION_ABORTED`/`ERROR_NO_DATA`/`ERROR_PIPE_NOT_CONNECTED`) are transient disconnects; liveness is a `WaitNamedPipeW` probe, never a file check |
 | `clientd/snapshot` | `src/clientd/snapshot.rs` | `FrontendSnapshot` and per-system / EggPool DTOs. Timestamps cross as Unix ms because `Instant` cannot be transported |
 | `clientd/daemon` | `src/clientd/daemon.rs` | The client daemon: owns `FleetState`, the poll scheduler, the EggPool worker, and the `Ctrl-R` reload boundary; `watch`-channel fan-out; `attach` / `status` / `stop` |
 | `clientd/frontend` | `src/clientd/frontend.rs` | The TUI's side: dial, handshake, request sender (`ControlSink`), and the single socket-owning frame reader |
 | `clientd/launch` | `src/clientd/launch.rs` | Lazy activation, the config-specific launch lock, endpoint classification, version rotation, `restart` |
-| `clientd/startup` | `src/clientd/startup.rs` | User-scoped startup render/parse/ownership, candidate-method inspection/removal across every OS-appropriate method, plus the thin install/uninstall execution |
-| `startup_support` | `src/startup_support.rs` | The only place a startup manager is executed: a fixed allowlist, no shell, bounded wait and bounded post-exit pipe settle (a writer left open by a descendant cannot hang the caller) |
+| `clientd/startup` | `src/clientd/startup.rs` | User-scoped startup render/parse/ownership (strict rendered `daemon run` argument shape), candidate-method inspection/removal across every OS-appropriate method (every step's result captured, the rest still attempted, first error returned), cron post-write self-check and newline-path rejection, plus the thin install/uninstall execution |
+| `startup_support` | `src/startup_support.rs` | The only place a startup manager is executed: a fixed allowlist, no shell, bounded wait and bounded post-exit pipe settle (a writer left open by a descendant cannot hang the caller); stdout (content) and stderr (diagnostics) stay separate so a crontab warning can never enter the table |
 | `cli` | `src/cli.rs` | Clap CLI: `add`, `list`, `remove`, `refresh`, `edit`, `version`, `update` (thin adapter over `gregg-update`), `uninstall` (exact-exe removal, dry-run/purge), `eggpool` |
 | `update` | `src/update.rs` | Client adapter over `gregg-update`: prepares the candidate, quiesces the identified daemon under the launch lock, replaces the executable, and relaunches it |
 | `uninstall` | `src/uninstall.rs` | Exact-exe client removal plan/execution (`purge_empty_dir_for` only the standard parent) |
@@ -41,7 +41,7 @@ renders a Ratatui-based terminal UI.
 | `state` | `src/state.rs` | AppState reducer, viewport logic; per-system `offline_reason` provenance set from accepted failures, cleared by accepted successes |
 | `action` | `src/action.rs` | Action enum (18 variants including `Resize`, Plan 087's `ClearSelectionHighlight`, and the cron-view actions `ToggleCron`/`CronJobNext`/`CronJobPrevious`) |
 | `sanitize` | `src/sanitize.rs` | Pure terminal-control sanitizer; remote text is inert before it reaches a cell |
-| `cron` | `src/cron.rs` | Local cron retention: `(epoch, sequence)` dedup, per-job depth, global record ceiling, union intent reduction |
+| `cron` | `src/cron.rs` | Local cron retention: `(epoch, sequence)` dedup, per-job depth, global record ceiling, unconditional per-system job ceiling (`MAX_CRON_JOBS_PER_SYSTEM`), union intent reduction |
 | `qualification` | `src/qualification.rs` | Derives the Plan-161/167 memory and payload bounds from the real constants and asserts them |
 
 ### Polling
@@ -114,8 +114,12 @@ timestamps and latency, so an age that advanced does not force a frame.
 The one exception is the EggPool footer's `Updated for Nm`. That age *is*
 rendered, and the footer's entire purpose is to say that a summary which last
 succeeded hours ago is stale, so an advanced last-success instant is a visible
-change and forces a repaint. Attempt ages stay excluded — no renderer reads
-them. A
+change and forces a repaint. Published success timestamps are the event's own
+Unix instant (`now_unix_ms` minus the time elapsed since the event), adoption
+reconstructs that past `Instant`, and the repaint check compares the rendered
+age label so a later document carrying the *same* success instant still
+repaints exactly when the footer's displayed age advances. Attempt ages stay
+excluded — no renderer reads them. A
 document that is not newer than the last applied one is skipped, not rendered —
 that is the point of a latest-state channel. Unmapped keys and channel wakeups
 that do not change visible state do not rebuild a frame. Gregg still submits
@@ -172,13 +176,24 @@ Frontend B ─┴─────────────────────
   queued slot: `FrameStream` flushes queued outbound bytes on every iteration,
   pulls a request only when the outbound buffer is clear, and writes it before
   pulling the next, so a backpressured request cannot be overwritten. Documents
-  on the daemon side still coalesce to the newest state.
+  on the daemon side still coalesce to the newest state. `FrameStream::next`
+  sleeps for `FRAME_IDLE_WAIT` (10 ms) when a read yields no new bytes and the
+  buffered frame is still incomplete, instead of yielding in a full-speed spin
+  on a length prefix whose body has not arrived; once bytes are read it loops
+  immediately after a cooperative yield.
 - **`Hello` is always the first frame.** A frontend identifies its daemon by the
   first frame it receives, so a document may never be written before the
   handshake is answered — doing so makes a healthy daemon indistinguishable
   from a refusing one, and the connection is dropped. The handshake reply
   already carries the current state, so withholding the premature write costs
   the frontend nothing.
+- **Shutdown is an explicit frame.** When the hub's shutdown token fires (a stop
+  request, the outer cancellation, or a fatal task failure ending the engine),
+  an attached handshaken frontend receives any queued control acknowledgements
+  first and then `FrontendFrame::ShuttingDown` before the connection closes, so
+  a deliberate stop is distinguishable from a transport failure; a connection
+  that has not completed its handshake gets a clean close rather than a
+  shutdown frame it could mistake for its "Hello".
 - **Ownership boundary in code.** `FleetState` holds the reducer that consumes
   poll batches, EggPool results, and reloads. `AppState` in a frontend has no
   such entry point; its only fleet writer is `adopt_snapshot`. The
@@ -301,7 +316,18 @@ the code is ever edited:
 
 `ERROR_OPERATION_ABORTED` is reported as a disconnect, not a connection: no
 client attached, and the accept loop's existing `Disconnected` arm already
-tolerates that without giving up.
+tolerates that without giving up. `ERROR_NO_DATA` and `ERROR_PIPE_NOT_CONNECTED`
+map to the same transient disconnect when a client aborts between opening the
+instance and `ConnectNamedPipe`, so an abortive client never ends the accept
+loop. The listener's first instance carries `FILE_FLAG_FIRST_PIPE_INSTANCE` so
+a second daemon's bind fails as a live-endpoint error (`AddrInUse`/
+`AlreadyExists`) instead of silently sharing the name; rotation creates the
+additional pending instance without that flag. A client that arrives during
+the rotation window sees `ERROR_PIPE_BUSY` and retries `CreateFileW` after
+`WaitNamedPipeW` under the bounded `PIPE_CONNECT_TIMEOUT` (5 s); exhaustion is
+a `TimedOut` transport error — never `NotFound` or `ConnectionRefused` — so the
+launcher reports a transport failure and never spawns a competing daemon over a
+live one (`launch::classify` has a distinct `Transport` classification).
 
 The handle must be a real handle, not a thread **id**: ids are recycled when a
 thread exits, so cancelling by id could interrupt an unrelated thread. That is
@@ -363,7 +389,9 @@ gregg
   Unix; a non-absence failure on an earlier candidate (for example
   `PermissionDenied` or an over-long path) is reported ahead of a later
   candidate's absence, so a blocked primary socket is never misread as an absent
-  daemon that authorizes a competing spawn.
+  daemon that authorizes a competing spawn. A Windows busy-pipe connect that
+  exhausts its bounded wait is classified `Transport` — neither absence (no
+  spawn is authorized) nor a foreign peer (nothing answered).
 - **Status is honest about uncertainty, and the CLI exit reflects it.**
   `daemon::status` reports compatible and owned protocol-mismatched daemons as
   running (the latter with `version: None`, the daemon's protocol, and a
@@ -413,11 +441,15 @@ gregg
   path equivalence. `gregg daemon startup status` and `remove` inspect every
   OS-appropriate candidate method (Windows Startup folder; macOS LaunchAgent;
   Linux/BSD systemd user plus managed cron) instead of one guessed method.
-  Removal continues past an individual method failure, reports each outcome,
-  and returns the first error after attempting the rest. `UninstallPlan`
-  carries a `MethodInspection` per candidate, preflights every owned artifact
-  parent, lists and removes every present owned entry, and keeps the
-  all-absent wording when nothing is registered.
+  Removal captures every manager step's result (including `disable --now`,
+  `daemon-reload`, `bootout`, and `unload -w`), continues past an individual
+  failure, reports each outcome, and returns the first error after attempting
+  the rest. `UninstallPlan` carries a `MethodInspection` per candidate,
+  preflights every owned artifact parent, lists and removes every present owned
+  entry, and keeps the all-absent wording when nothing is registered. Ownership
+  requires the exact rendered argument shape (`daemon run` positions and no
+  trailing arguments) on systemd, launchd, and Windows Startup entries; a
+  different verb or an extra argument is `Foreign`, never `Owned`.
 - **Ownership is proven by parsing what would be written**, then re-read after
   writing as a self-check. `Unknown` (unreadable) is treated exactly like
   `Foreign`: "I could not read it" is not a licence to delete it. Ownership is
@@ -440,7 +472,12 @@ gregg
   "failure reads as absence" case. The table is written through the same
   bounded runner's stdin variant, on its own thread, and a body that did not
   land in full is an error rather than a silent success: a manager that exits
-  successfully without reading its input has installed nothing.
+  successfully without reading its input has installed nothing. `crontab -l`
+  stdout is the table and stderr is diagnostics only, so a manager warning can
+  never be written back as a job line. A rendered block that cannot parse back
+  (for example a newline in either path) fails loudly before writing rather
+  than reporting `Installed`, and after a write the table is re-read to verify
+  the exact owned managed block is present.
 - **Update is prepare-then-quiesce.** The candidate is fully prepared and
   verified first, then, under the launch lock, the daemon's status is probed: a
   probe error is reported (never read as "not running"), a daemon started
@@ -833,7 +870,10 @@ explicit `available_bytes` when present, otherwise the compatibility
 fallback `total_bytes - used_bytes`. Percent always uses
 `used / total`. Narrow terminals degrade through Compact
 (`name  (remaining) percent`) and Minimal (`name  percent`) without
-overflow. Plan 086 centralizes the indent/gap/separator cells as named
+overflow. The header is rendered per selected `DriveDetailMode` with the same
+column widths and alignment as the rows (`DRIVE/MOUNT`, `USED`/`TOTAL`,
+`REMAIN`, `PERCENT`, and `R/s`/`W/s` only in modes that show them), so a
+table heading never names dropped columns or shifts the rows beneath it. Plan 086 centralizes the indent/gap/separator cells as named
 constants (`DRIVE_INDENT_CELLS`, `DRIVE_GAP_CELLS`, `DRIVE_SLASH_CELLS`)
 shared between the fit calculation and the renderer, and rewrites the
 Compact fallback so Compact considers a truncated name before falling to
@@ -884,9 +924,12 @@ memoized row. The stable failure category is **not** condensed away: an offline
 status row appends the same ` (refused)` / ` (http) HTTP 503` suffix the normal
 view renders, inside the same width budget, because the compact view is the
 same operator surface and must not drop the only statement of *why* a system is
-offline. A pending row has no poll result and so never carries a reason. The
-composed status suffix is truncated to the row width before the name budget is
-computed, so the row never overflows and the offline-kind prefix stays visible.
+offline. A pending row has no poll result and so never carries a reason. Before
+truncating the suffix, `status_line` reserves up to `MIN_STATUS_NAME_CELLS`
+(8 cells) for the identity, bounded by the room left after the essential
+status/category text, so a long offline reason cannot consume the whole row and
+collapse distinct systems to identical status text while the failure category
+stays visible; the name and suffix then share the remaining width.
 
 Condensed tiers add `NET` between `DISK` and `LOAD` where the tier fits:
 Wide includes `NET` and `IOWAIT`, Medium includes `NET` and `LOAD`, Narrow
@@ -903,8 +946,12 @@ returns normalization errors instead of falling back to raw host text. An
 encoded `%25` separator without a zone name is rejected rather than persisted
 as a malformed host. A zoned endpoint is polled with a zone-free HTTP URL plus
 an interface-scoped address pinned through eggfetch's `resolved_addresses`
-(`poller::request_target`); resolution failure maps to `DnsFailure` for metrics
-and to a cron transport error. `gregg add` accepts a zoned IPv6 HTTP URL
+(`poller::request_target`); a cached `ResolutionFailed` is retried at the start
+of each later generation from the retained host and zone (the blocking lookup
+runs off the async executor), so an interface that becomes available recovers,
+while static `InvalidHost` errors stay cached; failure still maps to
+`DnsFailure` for metrics and to a cron transport error. `gregg add` accepts a
+zoned IPv6 HTTP URL
 (including path/query), treats a portless bracketed IPv6 URL as the default
 port so `cmd_add` reports `ExplicitPortRequired`, rejects HTTPS zoned input as
 `UnsupportedScheme`, and rejects credentials as `HasCredentials`. EggPool has
@@ -1347,9 +1394,10 @@ A fourth bound sits beside them: **a per-system ceiling on retained job
 histories** (`MAX_CRON_JOBS_PER_SYSTEM`, 64). A remote configured with more jobs
 than that is a supported configuration, not a misconfiguration, so the client
 must bound it rather than grow per remote configuration. It is enforced
-unconditionally on every history merge — separately from the stale-job sweep,
-which answers a different question (has this job gone away) and is a no-op when
-every cached job is still live.
+unconditionally on every history merge — including a history-only system with
+no summary yet — separately from the stale-job sweep, which answers a different
+question (has this job gone away) and is a no-op when every cached job is
+still live.
 
 The global ceiling is a **constant, not a setting**: a user who raises the
 per-job depth must not be able to turn a bounded cache into an unbounded one.

@@ -78,7 +78,9 @@ macOS binaries are unsigned. See the supported-target table in the
 ## Updating and uninstalling
 
 Rerun the bootstrap installer at the same installation scope to replace its
-component. For an installed binary, use `gregg update` or `greggd update` to
+component. On Windows, the installer stops an owned per-user client daemon
+before replacing its binary and restores it if the copy fails. For an installed
+binary, use `gregg update` or `greggd update` to
 update that exact executable.
 
 Preview removal before making changes:

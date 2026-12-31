@@ -1714,6 +1714,148 @@ mod cron_intent_tests {
     }
 
     #[test]
+    fn a_past_event_publishes_a_past_timestamp_and_round_trips() {
+        let now = Instant::now();
+        let event = now
+            .checked_sub(Duration::from_secs(600))
+            .expect("ten minutes ago is representable");
+        let now_unix_ms = 1_700_000_000_000;
+        let stamp = elapsed_to_unix_ms(Some(event), now, now_unix_ms);
+        assert_eq!(
+            stamp,
+            Some(now_unix_ms - 600_000),
+            "a ten-minute-old event must publish ten minutes in the past"
+        );
+        assert_eq!(
+            instant_from_unix_ms(stamp, now, now_unix_ms),
+            Some(event),
+            "adoption must reconstruct the event instant, not now"
+        );
+        assert_eq!(
+            elapsed_to_unix_ms(
+                instant_from_unix_ms(stamp, now, now_unix_ms),
+                now,
+                now_unix_ms
+            ),
+            stamp,
+            "publish/adopt must round-trip the event stamp"
+        );
+        // A future event saturates to the current wall clock rather than
+        // subtracting a negative elapsed time.
+        let future = now + Duration::from_secs(10);
+        assert_eq!(
+            elapsed_to_unix_ms(Some(future), now, now_unix_ms),
+            Some(now_unix_ms)
+        );
+    }
+
+    fn eggpool_config() -> Config {
+        Config {
+            eggpool: Some(crate::config::EggpoolEntry {
+                id: "pool".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+                scheme: crate::config::EggpoolScheme::Http,
+                name: None,
+                api_key_env: None,
+            }),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn adopting_a_past_success_stamp_preserves_its_age() {
+        let config = eggpool_config();
+        let mut fleet = FleetState::from_config(&config);
+        let now = Instant::now();
+        let now_unix_ms = 1_700_000_000_000;
+        let success = now
+            .checked_sub(Duration::from_secs(600))
+            .expect("ten minutes ago is representable");
+        let eggpool = fleet.eggpool.as_mut().expect("configured");
+        eggpool.last_success_at = Some(success);
+        eggpool.worker_state = EggpoolWorkerState::Idle;
+        let document = fleet.to_dto(now, now_unix_ms, 1);
+
+        let mut app = AppState::blank();
+        assert!(
+            app.adopt_snapshot_inner(&document, now, now_unix_ms),
+            "the first document carrying eggpool state repaints"
+        );
+        let adopted = app
+            .eggpool
+            .as_ref()
+            .and_then(|eggpool| eggpool.last_success_at)
+            .expect("adopted success instant");
+        assert_eq!(
+            adopted, success,
+            "adoption must keep the event instant, not move it to now"
+        );
+        assert_eq!(
+            now.saturating_duration_since(adopted),
+            Duration::from_secs(600),
+            "the adopted age must be the real ten minutes, not zero"
+        );
+    }
+
+    #[test]
+    fn a_later_document_with_the_same_success_instant_repaints_when_the_age_advances() {
+        let config = eggpool_config();
+        let mut fleet = FleetState::from_config(&config);
+        let now = Instant::now();
+        let now_unix_ms = 1_700_000_000_000;
+        let success = now
+            .checked_sub(Duration::from_secs(90))
+            .expect("a minute and a half ago is representable");
+        let eggpool = fleet.eggpool.as_mut().expect("configured");
+        eggpool.last_success_at = Some(success);
+        eggpool.worker_state = EggpoolWorkerState::Idle;
+
+        let first = fleet.to_dto(now, now_unix_ms, 1);
+        let first_stamp = first
+            .eggpool
+            .as_ref()
+            .and_then(|eggpool| eggpool.last_success_at_unix_ms);
+        assert_eq!(first_stamp, Some(now_unix_ms - 90_000));
+        let mut app = AppState::blank();
+        assert!(app.adopt_snapshot_inner(&first, now, now_unix_ms));
+
+        // Same instant and same observation time: the footer would render the
+        // same `1m30s`, so a newer document is not a render-visible change.
+        let same_time = fleet.to_dto(now, now_unix_ms, 2);
+        assert_eq!(
+            same_time
+                .eggpool
+                .as_ref()
+                .and_then(|eggpool| eggpool.last_success_at_unix_ms),
+            first_stamp,
+            "the fixture must carry the same success instant"
+        );
+        assert!(
+            !app.adopt_snapshot_inner(&same_time, now, now_unix_ms),
+            "an unchanged rendered age must not force a frame"
+        );
+
+        // Later publication, same success event: the footer's age would
+        // advance from `1m30s` to `2m00s`, so the pane must repaint.
+        let later_now = now + Duration::from_secs(30);
+        let later_unix_ms = now_unix_ms + 30_000;
+        let later = fleet.to_dto(later_now, later_unix_ms, 3);
+        assert_eq!(
+            later
+                .eggpool
+                .as_ref()
+                .and_then(|eggpool| eggpool.last_success_at_unix_ms),
+            first_stamp,
+            "the later document must carry the same success instant"
+        );
+        assert!(
+            app.adopt_snapshot_inner(&later, later_now, later_unix_ms),
+            "a rendered age advancing from 1m30s to 2m00s must repaint"
+        );
+    }
+
+    #[test]
     fn an_unchanged_scheduler_read_is_not_a_render_visible_change() {
         // Timestamps move on every publication; treating that as a change would
         // redraw on every poll.
@@ -1932,19 +2074,20 @@ pub fn now_unix_ms() -> u64 {
 /// Convert a process-local `Instant` into Unix milliseconds relative to the
 /// daemon's own wall clock.
 ///
+/// The published value is the event's Unix timestamp: `now_unix_ms` minus the
+/// time elapsed since the event, so a success ten minutes ago publishes ten
+/// minutes in the past rather than ten minutes in the future.
+///
 /// `None` stays `None`: a never-polled system must stay distinguishable from a
 /// polled one, and a zero timestamp would read as "1970".
 #[must_use]
 fn elapsed_to_unix_ms(value: Option<Instant>, now: Instant, now_unix_ms: u64) -> Option<u64> {
     let value = value?;
-    // `saturating_sub` keeps a clock that stepped backwards between the event
-    // and publication from wrapping into the far future.
+    // `saturating_duration_since` keeps a clock that stepped backwards between
+    // the event and publication from wrapping; `saturating_sub` keeps an event
+    // older than the Unix epoch from wrapping past zero.
     let elapsed_ms = now.saturating_duration_since(value).as_millis();
-    Some(
-        u64::try_from(elapsed_ms)
-            .unwrap_or(u64::MAX)
-            .saturating_add(now_unix_ms),
-    )
+    Some(now_unix_ms.saturating_sub(u64::try_from(elapsed_ms).unwrap_or(u64::MAX)))
 }
 
 /// Rebuild a local `Instant` from Unix milliseconds published by the daemon.
@@ -1993,11 +2136,16 @@ fn systems_visibly_differ(old: &[SystemState], new: &[SystemSnapshotDto]) -> boo
 /// elapsed `Updated for Nm`, and its entire purpose is to say that a summary
 /// which last succeeded hours ago is stale — so a pane whose every other field
 /// is unchanged but whose footer would print a new age must repaint, or it
-/// keeps asserting an age the footer exists to correct.
+/// keeps asserting an age the footer exists to correct. A later document
+/// carrying the *same* success instant must also repaint when the footer's
+/// rendered age label advances; comparing timestamps alone would miss it,
+/// because the same instant reconstructs identically at every publication.
 #[must_use]
 fn eggpool_visibly_differ(
     old: Option<&EggpoolState>,
     new: Option<&EggpoolSnapshotDto>,
+    old_success_age_label: Option<&str>,
+    new_success_age_label: Option<&str>,
     now: Instant,
     now_unix_ms: u64,
 ) -> bool {
@@ -2017,8 +2165,23 @@ fn eggpool_visibly_differ(
                 || old.last_error != new.last_error
                 || old.last_health_error != new.last_health_error
                 || old_success != new.last_success_at_unix_ms
+                || old_success_age_label != new_success_age_label
         }
     }
+}
+
+/// The age text the `EggPool` footer renders for an adopted success instant.
+///
+/// Deliberately shares the footer's duration ladder so "would the rendered age
+/// advance?" is the same question on both sides of the adoption boundary. The
+/// footer adds its own `for ` prefix; equality is unaffected by a constant
+/// prefix.
+fn eggpool_success_age_label(at: Option<Instant>, now: Instant) -> Option<String> {
+    at.map(|at| {
+        let age = now.saturating_duration_since(at);
+        let millis = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+        crate::ui::cron::duration_label(millis)
+    })
 }
 
 fn system_to_dto(system: &SystemState, now: Instant, now_unix_ms: u64) -> SystemSnapshotDto {
@@ -2156,6 +2319,15 @@ pub struct AppState {
     /// that was served the pre-poll document must still get it when the first
     /// batch arrives.
     saw_reachability: bool,
+    /// The `EggPool` footer age label rendered for the last adopted success
+    /// instant, if any.
+    ///
+    /// Frontend-local and written only by [`Self::adopt_snapshot`]. A later
+    /// document carrying the same success instant reconstructs the same
+    /// `Instant`, so comparing timestamps alone cannot tell that the live
+    /// `Updated for Nm` text advanced; comparing the last emitted label with
+    /// the label this document would render can.
+    eggpool_success_age_label: Option<String>,
 }
 
 impl AppState {
@@ -2238,6 +2410,7 @@ impl AppState {
             #[cfg(test)]
             test_generation: 0,
             saw_reachability: false,
+            eggpool_success_age_label: None,
         }
     }
 
@@ -2304,9 +2477,19 @@ impl AppState {
             dto.endpoint.host = clean(&dto.endpoint.host);
             dto.endpoint.name = dto.endpoint.name.as_deref().map(clean);
         }
+        let new_eggpool_success_at = instant_from_unix_ms(
+            clean_eggpool
+                .as_ref()
+                .and_then(|dto| dto.last_success_at_unix_ms),
+            now,
+            now_unix_ms,
+        );
+        let new_eggpool_success_age_label = eggpool_success_age_label(new_eggpool_success_at, now);
         let eggpool_changed = eggpool_visibly_differ(
             self.eggpool.as_ref(),
             clean_eggpool.as_ref(),
+            self.eggpool_success_age_label.as_deref(),
+            new_eggpool_success_age_label.as_deref(),
             now,
             now_unix_ms,
         );
@@ -2316,7 +2499,7 @@ impl AppState {
             request_generation: dto.request_generation,
             worker_state: dto.worker_state,
             summary: dto.summary.clone(),
-            last_success_at: instant_from_unix_ms(dto.last_success_at_unix_ms, now, now_unix_ms),
+            last_success_at: new_eggpool_success_at,
             last_attempt_at: instant_from_unix_ms(dto.last_attempt_at_unix_ms, now, now_unix_ms),
             last_error: dto.last_error.clone(),
             health: dto.health.clone(),
@@ -2332,6 +2515,7 @@ impl AppState {
             ),
             last_health_error: dto.last_health_error.clone(),
         });
+        self.eggpool_success_age_label = new_eggpool_success_age_label;
         // The document's own strings are cleaned once, and both the stored state
         // and the visible-change comparison are built from that same cleaned
         // copy. Comparing the stored (cleaned) state against the raw document
@@ -5268,6 +5452,7 @@ mod tests {
             viewport_top_id: Some("test".into()),
             last_snapshot_generation: 0,
             saw_reachability: false,
+            eggpool_success_age_label: None,
             refresh_status: RefreshStatus::Idle,
             config_reload_error: None,
             cron: Vec::new(),

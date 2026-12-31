@@ -9,6 +9,39 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-6 correctness fixes (Plan 192):** scheduler running
+  rows keep the admission gate that launched them while other rows publish the
+  retained `last gate` and expired occurrences publish the reading that decided
+  expiry; protocol/config job-name and schedule bounds are enforced in
+  JSON-escaped bytes so a maximal valid summary serializes inside the 64 KiB
+  body cap; `greggd` config writes accept bare relative filenames and Windows
+  SCM failures classify access-denied as a permission error (exit 4) with
+  injectable wait timing; `greggd update` re-observes owned systemd/launchd
+  activity after preparation instead of downgrading through the selected
+  endpoint; startup writers/parsers require exact rendered `daemon run` shapes,
+  reject non-UTF-8 and XML-invalid paths loudly, preserve the selected config
+  before cron writes, self-check written cron tables and newline paths, stop the
+  strict cron scanner at the first non-matching line, derive custom systemd
+  config hardening (`ReadWritePaths` config dir plus `/tmp`, `PrivateTmp`/
+  `ProtectHome` adjustments, default unit byte-identical), match exact launchctl
+  labels, validate direct-restart config before stop, quote elevated restart
+  hints, preserve full permission bits on repair, and handle case-sensitive
+  Unix Cargo roots and Windows root quoting; client-daemon startup captures
+  every removal step, separates crontab stdout from diagnostics, requires
+  exact ownership shapes, and adds Windows named-pipe first-instance/busy/
+  disconnect handling plus Unix stale-socket/chmod fixes, an explicit
+  `ShuttingDown` frontend frame, and partial-frame sleep instead of busy-spin;
+  EggPool publishes and adopts success event instants truthfully and repaints
+  when the rendered age advances, cached zoned IPv6 resolution failures retry
+  off the async executor, the per-system cron job ceiling is unconditional,
+  drive-detail headers match their layout modes and condensed offline rows
+  reserve a bounded identity budget; host collectors clip metric text to
+  collection limits on a UTF-8 boundary, fall back from whitespace-only
+  identities, saturate decreasing Linux iowait deltas, and fix macOS
+  `host_page_size` out-parameter width; the Windows installer stops and
+  restores an owned user-local client daemon around binary replacement; and
+  FreeBSD tests compile against `.records`.
+
 - **Repository audit cycle-5 correctness fixes (Plan 191):** scheduler cron
   fall-back occurrences run both repeated instances in order, published
   stdout/stderr retain the newest tail within the escaped budget, forward

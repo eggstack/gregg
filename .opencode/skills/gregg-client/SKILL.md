@@ -74,9 +74,18 @@ fleet state, the `EggPool` worker, and the `Ctrl-R` reload boundary. The TUI
 reads no config file and opens no network connection.
 
 - **Identity/endpoint:** FNV-1a of the normalized config path, `0600` Unix
-  socket beside that config (temp-dir fallback), Windows named pipe with an
-  owner-only SDDL and `PIPE_REJECT_REMOTE_CLIENTS`. One daemon per config; two
-  configs never share one.
+  socket beside that config (temp-dir fallback; a failed chmod refuses the
+  candidate and removes the file), Windows named pipe with an owner-only SDDL,
+  `PIPE_REJECT_REMOTE_CLIENTS`, and `FILE_FLAG_FIRST_PIPE_INSTANCE` on the
+  listener's first instance (a second bind is a live-endpoint error; rotation
+  creates additional instances without the flag). One daemon per config; two
+  configs never share one. Unix stale cleanup unlinks only a socket whose probe
+  is plain absence (`NotFound`/`ConnectionRefused`); any other connect error
+  preserves it. Windows busy-pipe connects retry `CreateFileW`/`WaitNamedPipeW`
+  under a bounded 5 s timeout and exhaust as a `TimedOut` transport failure
+  (never absence, never foreign); abortive clients
+  (`ERROR_OPERATION_ABORTED`/`ERROR_NO_DATA`/`ERROR_PIPE_NOT_CONNECTED`) are
+  transient disconnects.
 - **Handshake:** carries `PROTOCOL_VERSION` *and* the expected config identity.
   Both terminal frames (`Hello` and `VersionMismatch`) are checked against the
   expected `daemon_id`; a foreign identity is refused, never rotated or
@@ -93,10 +102,18 @@ reads no config file and opens no network connection.
   acks ride a small per-connection channel. A frontend serializes its own
   requests against the connection's single queued slot (`FrameStream` flushes
   outbound bytes each iteration and pulls the next request only once the slot is
-  clear), so a backpressured request cannot overwrite another.
+  clear), so a backpressured request cannot overwrite another. `FrameStream::next`
+  sleeps `FRAME_IDLE_WAIT` (10 ms) when no bytes arrived and the frame is still
+  incomplete instead of spinning on `yield_now`; after progress it loops
+  immediately following a cooperative yield.
 - **Ordering:** the `Hello` is always the first frame. Never write a document
   before the handshake is answered — a frontend identifies its daemon by its
   first frame, and the handshake reply already carries the current state.
+- **Shutdown frame:** when the hub's shutdown token fires (stop request, outer
+  cancellation, or fatal task failure ending the engine), an attached
+  handshaken frontend receives any queued control acks first and then
+  `FrontendFrame::ShuttingDown` before the connection closes; a connection that
+  has not completed its handshake gets a clean close instead.
 - **Ownership boundary:** `FleetState` holds the reducers. `AppState` in a TUI
   has no batch/EggPool/reload entry point; `AppState::adopt_snapshot` is its
   only fleet writer. `#[cfg(test)] test_fleet` lets renderer tests drive the
@@ -141,8 +158,11 @@ on Windows the endpoint is a `\\.\pipe\` name, not a filesystem path, so the loc
 is a per-user temporary file named from the config identity.
 
 Only `NotFound` and `ConnectionRefused` are plain absence. Any other `Io`
-(`EMFILE`/`ENFILE`, `EACCES` on the socket, an endpoint already held) is **not**
-absence and must not authorize a spawn; when Unix `ipc::connect` has several
+(`EMFILE`/`ENFILE`, `EACCES` on the socket, an endpoint already held, or a
+Windows busy-pipe connect that exhausts its bounded wait) is **not** absence
+and must not authorize a spawn; `launch::classify` reports the timed-out
+busy-pipe wait as `Classification::Transport`/`EnsureError::Transport`, not as
+foreign or absent. When Unix `ipc::connect` has several
 candidates, the first non-absence failure is reported ahead of a later
 candidate's absence. `restart` follows the same rule for its own window: take
 the launch lock *before* deciding to stop anything, re-decide running-or-not from
@@ -160,7 +180,14 @@ user crontab watchdog. Never a system unit, never `LocalService` SCM, never
 `sudo`; a root install registers nothing. Render/parse/ownership are pure and
 tested; only the manager calls touch the OS, through `startup_support`'s fixed
 allowlist with no shell and a bounded wait. `Unknown` ownership is preserved
-exactly like `Foreign`. The generated systemd user unit puts
+exactly like `Foreign`. Ownership parsers require the exact rendered
+`--config <path> daemon run` shape for systemd, launchd, and Windows Startup
+entries; a mismatched or extra-argument command is not owned. A cron install
+parses its rendered block back, re-reads the written table, and verifies the
+block is present and owned before reporting success; a path that cannot be
+represented (a newline) fails before writing, and `crontab -l` stdout is
+treated as table content while stderr is diagnostics only. The generated
+systemd user unit puts
 `Restart=always`/`RestartSec=5` in `[Service]`, never `[Unit]`, and
 `quote_systemd` escapes `%` as `%%` and `$` as `$$` (the `ExecStart` parser
 decodes both). The systemd user unit lives at
@@ -178,7 +205,10 @@ across every managed block with path equivalence. `startup status`/`remove`
 inspect every OS-appropriate candidate method (Windows Startup folder; macOS
 LaunchAgent; Linux/BSD systemd user + managed cron), report each entry,
 continue past an individual removal failure, and return the first error after
-attempting the rest.
+attempting the rest. Each removal step captures its result (including
+`systemctl --user disable --now`, `daemon-reload`, `launchctl bootout` and
+`unload -w`), still runs the remaining steps, and reports a timeout instead of
+silently skipping it.
 
 **Managed cron ownership is exact.** A marker owns only the next line when it
 has the managed `@reboot … daemon run` shape; marker identity is matched
@@ -225,8 +255,10 @@ The loop draws the initial frame immediately and then gates complete-frame
 draws with a local dirty flag. An adopted document sets it when
 `adopt_snapshot` sees a render-visible change — endpoint, configured name,
 reachability, normalized snapshot, offline reason, EggPool window/worker/data
-planes. Timestamps and latency are excluded on purpose, so an advancing age
-does not force a frame. A document that is not newer than the last applied one
+planes. System timestamps and latency are excluded on purpose, so an advancing
+system age does not force a frame; the EggPool success instant is included
+through the rendered `Updated for ...` age label, so a later document with the
+same event instant still repaints when that label advances. A document that is not newer than the last applied one
 is skipped entirely. Mapped render-visible actions, resize, and highlight
 expiry also set it; unmapped keys and no-op wakeups do not draw. The highlight
 timer is parked at a far-future sleep when inactive; the select arm never fires
@@ -297,7 +329,10 @@ malformed entry does not produce a misleading duplicate diagnostic.
   enabled as an empty flag only so a zoned IPv6 target can use pinned
   `resolved_addresses` — `poller::request_target` constructs a zone-free URL
   plus an interface-scoped address and maps resolution failure to `DnsFailure`
-  (metrics) or a cron transport error; EggPool has no zone-ID support
+  (metrics) or a cron transport error; EggPool has no zone-ID support. A
+  cached `ResolutionFailed` target is re-resolved on a later generation from
+  the retained host and zone inside `spawn_blocking`, so a returning link
+  recovers; a static `InvalidHost` target stays cached.
 - 256 KiB decoded-body cap owned by eggfetch (`MAX_RESPONSE_BYTES`); typed `NetworkFailureKind` drives DNS/refused/connect mapping
 - Body-stage typed timeouts map to `Timeout`; ordinary post-header body failures stay `NetworkError`
 - `PollOutcome`: 2 success (`Online`/`OnlineV2`), 10 failure/cancellation
@@ -494,7 +529,9 @@ eligible drive in the selected system. The full shape is
 `available_bytes` inside `(...)` when present, otherwise the
 compatibility fallback `total_bytes - used_bytes`. The percentage is
 always `used / total`. Layouts are computed before the visible subset
-is taken so vertical clipping never shifts horizontal columns. Narrow
+is taken so vertical clipping never shifts horizontal columns.
+`render_drive_detail_header` follows the active mode's rows and column widths,
+so the heading aligns with Throughput, Compact, and Minimal rows. Narrow
 terminals degrade through Compact (`name  (remaining) percent`) and
 Minimal (`name  percent`). Plan 086 centralizes the
 `DRIVE_INDENT_CELLS` / `DRIVE_GAP_CELLS` / `DRIVE_SLASH_CELLS`
@@ -524,9 +561,10 @@ layout falls back to the next narrower tier before any numeric column
 is clipped. Plan 086 widens the HOST budget to include every visible
 system name (online/offline/pending) and decouples status-row width
 budgeting from the online numeric table so offline/pending rows never
-collapse to anonymous status text. The composed offline status suffix is
-truncated to the row width before the HOST budget is computed, so a narrow
-terminal keeps the offline-kind prefix visible without overflowing the row.
+collapse to anonymous status text. Status rows reserve a bounded identity
+budget (`MIN_STATUS_NAME_CELLS = 8`) before truncating the composed suffix, so
+a narrow terminal keeps distinct system names and the essential
+`offline (<kind>)` category without overflowing the row.
 
 Condensed layout preparation preformats each online system once per render and
 borrows configured names/hosts for width measurement. Normal metric rows use a
@@ -779,7 +817,8 @@ Ten rules govern this plane and are easy to break:
    `load15m 9.24 > 8.00`, and an admitting gate prints `<=` even if the
    configured threshold changed while that gate was retained; a running row
    prints `start load15m 1.20 <= 8.00`; an idle or slot-waiting row prints
-   `last gate ...` so an old reading is not presented as current load; and with
+   `last gate ...` so an old reading is not presented as current load; an
+   expired occurrence publishes the reading that decided expiry; and with
    no reading there is no comparison at all — `load15m unavailable (max 8.00)`,
    never `— > 8.00` and never `0.00`. A time-only job has no load token.
 11. **Elapsed grammar, and two time bases.** Elapsed states read `for 3m`,
@@ -803,6 +842,10 @@ Ten rules govern this plane and are easy to break:
     truncation is reported with `… more cron rows not shown` — a different fact
     from remote `stdout+` truncation. Never add a second scroll model, a
     scrollbar, or mouse handling to solve this.
+13. **The per-system job ceiling is unconditional.** `MAX_CRON_JOBS_PER_SYSTEM`
+    (64) is enforced even when a history-only system has no summary yet, so the
+    stale-job sweep's "every job is still live" early return can never bypass
+    the clamp; retention evicts those jobs oldest-key-first.
 Remote text is inert before it reaches a cell: controls render in `cat -v` caret
 notation rather than being stripped, escaping happens at the `adopt_snapshot`
 chokepoint *and* locally in the renderer, and the line bound in `sanitize` is

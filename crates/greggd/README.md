@@ -46,13 +46,16 @@ create the registration.
 
 Optional `[[jobs]]` entries run local commands on five-field cron schedules.
 Commands are argv arrays and run without an implicit shell. Job names are
-limited to 96 characters and 128 UTF-8 bytes, and schedules to 128 bytes
-(raw and JSON-escaped). When both day fields are explicit, either may match; a
+limited to 96 characters, 128 UTF-8 bytes, and 128 JSON-escaped bytes; schedules
+to 128 bytes (raw and JSON-escaped). When both day fields are explicit, either may match; a
 wildcard day field restricts by intersection, and calendar-impossible
 schedules are rejected before startup. Jobs run as the daemon's OS user, one at
 a time. Load gates are supported on Unix; Windows supports time-based jobs
 only, and a pending load gate is refreshed every tick so deferred state and
-retry countdowns reflect the current reading.
+retry countdowns reflect the current reading. A running row keeps the admission
+gate that launched it, and an expired occurrence publishes the reading that
+decided expiry. On systemd, a custom `--config` outside the standard
+directories renders a unit with writable config and `/tmp` paths.
 
 Scheduler history is kept in memory and may include bounded command output. The
 HTTP listener is unauthenticated, so any host that can reach it can read that

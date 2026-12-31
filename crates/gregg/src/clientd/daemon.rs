@@ -1237,6 +1237,30 @@ async fn serve_inner(
 
         let mut write_state = false;
         tokio::select! {
+            // The daemon is winding down: a stop request from any frontend,
+            // the outer cancellation, or a fatal task failure that ends the
+            // engine (all of which cancel this same token before teardown
+            // completes). Tell an attached frontend explicitly so the close
+            // is a deliberate `ShuttingDown` frame, not a transport failure.
+            () = hub.shutdown.cancelled() => {
+                if !handshake_done {
+                    // `Hello` must be the first frame on a connection; an
+                    // un-handshaken peer gets a clean close rather than a
+                    // shutdown frame it could mistake for identification.
+                    return Ok(());
+                }
+                // A stop requester's acknowledgement can still be queued when
+                // the token is cancelled. Drain acks first so `ShuttingDown`
+                // never overtakes the acknowledgement `daemon stop` waits
+                // for.
+                while let Ok(frame) = ack_rx.try_recv() {
+                    let _ = connection.write_frame(&frame);
+                }
+                let _ = connection.write_frame(&FrontendFrame::ShuttingDown);
+                // Push any tail a briefly backpressured peer could not take.
+                let _ = connection.flush_outbound();
+                return Ok(());
+            }
             changed = snapshots.changed() => {
                 if changed.is_err() {
                     // The daemon is gone. Report the reason rather than
@@ -3557,6 +3581,48 @@ mod tests {
             .expect("handshakes");
         let (_sender, mut frames) = link.split();
         next_snapshot_within(&mut frames, DOCUMENT_BUDGET).await;
+
+        running.shutdown().await;
+    }
+
+    /// An attached frontend must be told the daemon is shutting down, rather
+    /// than only observing the connection close as a transport failure.
+    #[tokio::test]
+    async fn an_attached_frontend_is_told_before_the_daemon_closes() {
+        let dir = TempDir::new("shutdown-frame");
+        let running = Running::start(&dir, write_empty_config(&dir));
+        running.ready().await;
+
+        let mut link = FrontendLink::connect(&running.identity.candidates()).expect("connects");
+        link.handshake(&running.identity, "test")
+            .expect("handshakes");
+        let (_sender, mut frames) = link.split();
+        next_snapshot_within(&mut frames, DOCUMENT_BUDGET).await;
+
+        // The harness stops the daemon through the outer cancellation. The
+        // attached frontend must see the explicit shutdown frame before the
+        // connection closes.
+        running.cancel.cancel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_shutdown = false;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, frames.next()).await {
+                Ok(Ok(FrontendFrame::ShuttingDown)) => {
+                    saw_shutdown = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    panic!("the connection closed without a shutdown frame: {error}")
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_shutdown,
+            "an attached frontend must be told the daemon is shutting down"
+        );
 
         running.shutdown().await;
     }

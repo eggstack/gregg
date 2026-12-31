@@ -201,6 +201,11 @@ async fn probe(identity: &ClientDaemonIdentity, version: &str) -> Result<Probe, 
             Classification::Absent => Ok(Probe::Absent),
             Classification::Rotate => Ok(Probe::Replaceable),
             Classification::Foreign => Err(EnsureError::ForeignPeer(error.to_string())),
+            // A bounded connect wait that timed out (a busy named pipe that
+            // never rotated) is a transport failure: it is neither plain
+            // absence, which would authorize a competing spawn, nor proof that
+            // the endpoint belongs to a foreign peer.
+            Classification::Transport => Err(EnsureError::Transport(error)),
             Classification::Incompatible => Err(EnsureError::IncompatibleOwned {
                 daemon: match &error {
                     AttachError::VersionMismatch { daemon, .. } => *daemon,
@@ -270,6 +275,12 @@ enum Classification {
     Rotate,
     /// Something answered that is not our daemon for this config.
     Foreign,
+    /// The connect itself timed out (every transport instance stayed busy).
+    ///
+    /// Distinct from [`Self::Foreign`]: nothing identified itself, so the
+    /// endpoint is reported as a transport failure rather than an owned or
+    /// foreign peer, and no spawn is authorized over it.
+    Transport,
     /// Our daemon for this config, but it cannot be reconciled from here.
     Incompatible,
 }
@@ -281,6 +292,14 @@ fn classify(error: &AttachError) -> Classification {
         return Classification::Absent;
     }
     match error {
+        // A connect that spent its bounded wait on a busy endpoint is a
+        // transport failure, not a foreign peer: nothing answered, and the
+        // endpoint may well be this config's own daemon mid-rotation.
+        AttachError::Transport(TransportError::Io(io_error))
+            if io_error.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            Classification::Transport
+        }
         // A mismatch frame is identity-verified by `daemon::attach` (the
         // payload names this config's daemon) before it reaches here, so the
         // peer is positively identified as this config's daemon. Replacing it
@@ -807,6 +826,19 @@ mod tests {
                 "{kind:?} must not authorize a spawn"
             );
         }
+    }
+
+    /// A bounded wait that timed out while every transport instance was busy
+    /// is a transport failure, not a foreign peer and not absence.
+    #[test]
+    fn a_timed_out_connect_is_a_transport_failure_not_a_foreign_peer() {
+        let timed_out = AttachError::Transport(TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "every pipe instance stayed busy",
+        )));
+        assert_eq!(classify(&timed_out), Classification::Transport);
+        assert_ne!(classify(&timed_out), Classification::Foreign);
+        assert_ne!(classify(&timed_out), Classification::Absent);
     }
 
     #[test]

@@ -110,13 +110,17 @@ impl CargoOwnership {
     /// name, which never contains a space or a quote, and is rendered bare.
     #[must_use]
     pub fn uninstall_command(&self) -> String {
-        let root = if cfg!(windows) {
-            format!("\"{}\"", self.root.display())
-        } else {
-            crate::stage::unix_shell_quote(&self.root)
-        };
-        format!("cargo uninstall --root {root} {}", self.package)
+        cargo_uninstall_command(&self.root, &self.package, cfg!(windows))
     }
+}
+
+fn cargo_uninstall_command(root: &Path, package: &str, windows: bool) -> String {
+    let root = if windows {
+        crate::windows_shell_quote(root)
+    } else {
+        crate::stage::unix_shell_quote(root)
+    };
+    format!("cargo uninstall --root {root} {package}")
 }
 
 /// Derive the candidate Cargo root for an executable path without
@@ -129,20 +133,31 @@ impl CargoOwnership {
 /// Cargo-owned. A path merely containing `.cargo` is never sufficient.
 #[must_use]
 pub fn candidate_cargo_root_for_exe(exe_path: &Path, program: &str) -> Option<PathBuf> {
-    let file_name = exe_path.file_name()?.to_string_lossy();
+    let file_name = exe_path.file_name()?;
     let expected = if cfg!(windows) {
         format!("{program}.exe")
     } else {
         program.to_string()
     };
-    if !file_name.eq_ignore_ascii_case(&expected) {
+    let file_matches = if cfg!(windows) {
+        file_name.to_string_lossy().eq_ignore_ascii_case(&expected)
+    } else {
+        file_name == std::ffi::OsStr::new(&expected)
+    };
+    if !file_matches {
         return None;
     }
     let bin_dir = exe_path.parent()?;
-    if !bin_dir
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
-    {
+    let bin_matches = if cfg!(windows) {
+        bin_dir
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("bin"))
+    } else {
+        bin_dir
+            .file_name()
+            .is_some_and(|name| name == std::ffi::OsStr::new("bin"))
+    };
+    if !bin_matches {
         return None;
     }
     bin_dir.parent().map(Path::to_path_buf)
@@ -415,6 +430,47 @@ mod tests {
         assert_eq!(
             spaced.uninstall_command(),
             "cargo uninstall --root \"/home/user name/.cargo\" greggd"
+        );
+    }
+
+    #[test]
+    fn cargo_candidate_compares_case_sensitively_on_unix() {
+        #[cfg(not(windows))]
+        {
+            let upper_bin = PathBuf::from("/root/BIN/greggd");
+            assert_eq!(candidate_cargo_root_for_exe(&upper_bin, "greggd"), None);
+            let upper_exe = PathBuf::from("/root/bin/Greggd");
+            assert_eq!(candidate_cargo_root_for_exe(&upper_exe, "greggd"), None);
+            let exact = PathBuf::from("/root/bin/greggd");
+            assert_eq!(
+                candidate_cargo_root_for_exe(&exact, "greggd"),
+                Some(PathBuf::from("/root"))
+            );
+        }
+        #[cfg(windows)]
+        {
+            let upper_bin = PathBuf::from(r"C:\root\BIN\greggd.exe");
+            assert_eq!(
+                candidate_cargo_root_for_exe(&upper_bin, "greggd"),
+                Some(PathBuf::from(r"C:\root"))
+            );
+            let upper_exe = PathBuf::from(r"C:\root\bin\Greggd.EXE");
+            assert_eq!(
+                candidate_cargo_root_for_exe(&upper_exe, "greggd"),
+                Some(PathBuf::from(r"C:\root"))
+            );
+        }
+    }
+
+    #[test]
+    fn windows_cargo_hint_quotes_quotes_and_trailing_backslashes() {
+        assert_eq!(
+            cargo_uninstall_command(Path::new("C:\\say \"hi\"\\greggd\\"), "greggd", true),
+            r#"cargo uninstall --root "C:\say \"hi\"\greggd\\" greggd"#
+        );
+        assert_eq!(
+            cargo_uninstall_command(Path::new("C:\\Users\\a'b\\"), "greggd", true),
+            r#"cargo uninstall --root "C:\Users\a'b\\" greggd"#
         );
     }
 

@@ -84,6 +84,36 @@ fn masked_raw_field_decrease_returns_counter_reset() {
 }
 
 #[test]
+fn iowait_decrease_does_not_reset_healthy_cpu_sample() {
+    use super::CpuCounters;
+    let prev = CpuCounters {
+        user: 100,
+        nice: 0,
+        system: 50,
+        idle: 8000,
+        iowait: 80,
+        irq: 5,
+        softirq: 2,
+        steal: 1,
+    };
+    let curr = CpuCounters {
+        user: 150,
+        nice: 0,
+        system: 60,
+        idle: 8050,
+        iowait: 30,
+        irq: 6,
+        softirq: 3,
+        steal: 1,
+    };
+    let sample = compute_percentages(&prev, &curr).expect("iowait dip is not a reset");
+    // Deltas: user 50 + system 10 + irq 1 + softirq 1 = 62 busy; idle 50;
+    // iowait saturates to 0; total = 112.
+    assert!((sample.usage_pct - (62.0 * 100.0 / 112.0)).abs() < 1e-3);
+    assert!(sample.iowait_pct.abs() < 1e-6);
+}
+
+#[test]
 fn counter_delta_matches_hand_calculated_fixture() {
     use super::CpuCounters;
     let prev = CpuCounters {
@@ -338,6 +368,84 @@ fn absent_swap_total_fails_closed_instead_of_reporting_zero_swap() {
     let swap = compute_swap(&populated).expect("populated swap");
     assert_eq!(swap.total_bytes, 4_000_000 * 1024);
     assert_eq!(swap.used_bytes, 3_000_000 * 1024);
+}
+
+#[test]
+fn over_limit_disk_and_network_names_are_clipped_to_collection_limits() {
+    use super::source::{MemorySource, ProcSource};
+    use crate::model::CollectionLimits;
+    use crate::HostCollector;
+    use std::path::Path;
+    use std::time::Duration;
+
+    let mut mem = MemorySource::new().with_logical_cores(4);
+    mem.add_file(Path::new("/proc/stat"), "cpu  100 0 50 8000 30 5 2 1 0 0\n");
+    mem.add_file(Path::new("/proc/loadavg"), "0.10 0.20 0.30 1/50 1\n");
+    mem.add_file(
+        Path::new("/proc/meminfo"),
+        "MemTotal:        8000000 kB\nMemAvailable:     4000000 kB\nSwapTotal:              0 kB\nSwapFree:               0 kB\n",
+    );
+    mem.add_file(Path::new("/proc/sys/kernel/hostname"), "limit-host\n");
+    mem.add_file(
+        Path::new("/sys/block/very-long-disk-id/stat"),
+        "1 2 10 4 5 6 20 8 9 10 11\n",
+    );
+    mem.add_file(
+        Path::new("/proc/net/dev"),
+        "Inter-|   Receive\n face |bytes packets\nvery-long-interface: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0\n",
+    );
+    let source = ProcSource::for_memory(mem);
+    let limits = CollectionLimits {
+        max_disk_id_bytes: 8,
+        max_disk_name_bytes: 8,
+        max_network_id_bytes: 8,
+        max_network_name_bytes: 8,
+        ..CollectionLimits::gregg_defaults()
+    };
+    let mut collector =
+        LinuxCollector::with_source_and_limits(source, None, limits).expect("collector constructs");
+    // Seed cumulative-counter baselines directly in the collector's child test
+    // scope so the second sample already has a positive monotonic interval.
+    let baseline = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .expect("baseline instant");
+    collector
+        .disk_baselines
+        .observe("very-long-disk-id", baseline, 0, 0);
+    collector
+        .network_baselines
+        .observe("very-long-interface", baseline, 0, 0);
+
+    let _ = collector.sample().expect_err("first sample warms CPU");
+    collector
+        .source_mut()
+        .memory_source_mut()
+        .expect("memory source")
+        .add_file(Path::new("/proc/stat"), "cpu  150 0 60 8050 50 6 3 1 0 0\n");
+    let sample = collector.sample().expect("second sample publishes rates");
+    let disk = sample.disk_io.expect("disk rates");
+    assert_eq!(disk.devices.len(), 1);
+    assert_eq!(disk.devices[0].id, "very-lon");
+    assert_eq!(disk.devices[0].name, "very-lon");
+    let network = sample.network.expect("network rates");
+    assert_eq!(network.interfaces.len(), 1);
+    assert_eq!(network.interfaces[0].id, "very-lon");
+    assert_eq!(network.interfaces[0].name, "very-lon");
+}
+
+#[test]
+fn whitespace_only_display_name_falls_back_to_hostname() {
+    let source = source_from(
+        &[
+            ("ubuntu_x86_64_proc_stat_a.txt", "/proc/stat"),
+            ("ubuntu_x86_64_proc_loadavg.txt", "/proc/loadavg"),
+            ("ubuntu_x86_64_proc_meminfo.txt", "/proc/meminfo"),
+        ],
+        8,
+        Some("ubuntu_x86_64_os_release.txt"),
+    );
+    let identity = collect_identity(&source, Some("   \t")).expect("identity");
+    assert_eq!(identity.name, identity.hostname);
 }
 
 #[test]

@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use crate::clientd::identity::ClientDaemonIdentity;
 use crate::clientd::ipc::{self, Connection, TransportError};
 use crate::clientd::protocol::{
-    encode_frame, DaemonRequest, DecodeError, FrontendFrame, LEN_PREFIX_BYTES, PROTOCOL_VERSION,
+    encode_frame, DaemonRequest, DecodeError, FrontendFrame, PROTOCOL_VERSION,
 };
 use crate::clientd::snapshot::FrontendSnapshot;
 use crate::eggpool::EggpoolPeriod;
@@ -24,6 +24,13 @@ const REQUEST_CHANNEL_CAPACITY: usize = 8;
 
 /// Read buffer for the frontend's connection.
 const READ_BUFFER_BYTES: usize = 8192;
+
+/// How long the frame reader sleeps when no new bytes arrived and the frame is
+/// still incomplete.
+///
+/// Sleeping, not yielding, is what stops a buffered length prefix with a
+/// missing body from spinning the task at full speed.
+const FRAME_IDLE_WAIT: Duration = Duration::from_millis(10);
 
 /// How long a frontend waits for a terminal frame before giving up.
 ///
@@ -346,26 +353,28 @@ impl FrameStream {
                 return Ok(frame);
             }
             let mut read_buffer = [0_u8; READ_BUFFER_BYTES];
-            match self.connection.read_available(&mut read_buffer) {
-                Ok(count) => self
-                    .connection
-                    .push_bytes(&read_buffer[..count])
-                    .map_err(FrontError::Transport)?,
-                // Nothing yet. Yield and let the caller retry.
-                Err(TransportError::WouldBlock) => {}
+            let received = match self.connection.read_available(&mut read_buffer) {
+                Ok(count) => {
+                    self.connection
+                        .push_bytes(&read_buffer[..count])
+                        .map_err(FrontError::Transport)?;
+                    true
+                }
+                // Nothing is available right now; the payload is incomplete.
+                Err(TransportError::WouldBlock) => false,
                 Err(TransportError::Disconnected) => return Err(FrontError::Disconnected),
                 Err(error) => return Err(FrontError::Transport(error)),
-            }
-            // Yield unless more of the frame is already buffered. Reading a
-            // partial frame and then looping with no await point would spin
-            // this task at full speed: the loop condition only depends on
-            // bytes already in hand, and the socket has nothing more until the
-            // event loop is polled again — a busy loop the poll interval was
-            // meant to prevent.
-            if self.connection.buffered() < LEN_PREFIX_BYTES {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            } else {
+            };
+            if received {
+                // New bytes are in hand, so check again immediately; yield so
+                // a streaming peer cannot starve the rest of the runtime.
                 tokio::task::yield_now().await;
+            } else {
+                // No new bytes arrived and the frame is still incomplete.
+                // Yielding here would spin at full speed whenever the length
+                // prefix is buffered but the body is not; sleep instead, and
+                // loop immediately again once a read makes progress.
+                tokio::time::sleep(FRAME_IDLE_WAIT).await;
             }
         }
     }
@@ -433,7 +442,7 @@ pub fn placeholder_snapshot() -> FrontendSnapshot {
 mod tests {
     use super::*;
     use crate::clientd::ipc;
-    use crate::clientd::protocol::{DaemonRequest, HelloPayload};
+    use crate::clientd::protocol::{DaemonRequest, HelloPayload, LEN_PREFIX_BYTES};
     use std::time::Duration;
 
     /// Three large requests cannot all fit in the socket at once. A request
@@ -527,6 +536,88 @@ mod tests {
                 other => panic!("unexpected request: {other:?}"),
             }
         }
+        ipc::cleanup(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A frame whose length prefix arrived but whose body is still incomplete
+    /// must park on the idle sleep instead of spinning on `yield_now`.
+    #[tokio::test(start_paused = true)]
+    async fn a_partial_frame_sleeps_instead_of_busy_spinning() {
+        use std::future::Future as _;
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct WakeCounter(AtomicUsize);
+        impl Wake for WakeCounter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "gregg-frontend-partial-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("gregg-client-test.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("binds raw socket");
+        let link = FrontendLink::connect(std::slice::from_ref(&path)).expect("connects");
+        let (_sender, mut frames) = link.split();
+        let (mut server, _) = listener.accept().expect("accepts the frontend");
+
+        let hello = FrontendFrame::Hello(Box::new(HelloPayload {
+            protocol_version: PROTOCOL_VERSION,
+            version: "test".to_owned(),
+            daemon_id: "0123456789abcdef".to_owned(),
+            current_generation: 0,
+        }));
+        let encoded = encode_frame(&hello).expect("encodes");
+        let split_at = LEN_PREFIX_BYTES + 2;
+        assert!(
+            encoded.len() > split_at,
+            "the frame must have a longer body"
+        );
+        server
+            .write_all(&encoded[..split_at])
+            .expect("writes a partial frame");
+
+        let wake_counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_counter));
+        let mut context = Context::from_waker(&waker);
+        let mut next = Box::pin(frames.next());
+        // First poll consumes the bytes that did arrive and yields once after
+        // making progress.
+        assert!(matches!(next.as_mut().poll(&mut context), Poll::Pending));
+        let baseline = wake_counter.0.load(Ordering::SeqCst);
+        // With the prefix buffered and no new bytes, another poll must park on
+        // the idle sleep. `yield_now` would wake itself on every poll instead.
+        for _ in 0..8 {
+            assert!(matches!(next.as_mut().poll(&mut context), Poll::Pending));
+        }
+        assert_eq!(
+            wake_counter.0.load(Ordering::SeqCst),
+            baseline,
+            "an incomplete frame with no new bytes must sleep rather than re-wake itself"
+        );
+        drop(next);
+
+        // Completing the body still delivers the frame.
+        server
+            .write_all(&encoded[split_at..])
+            .expect("writes the rest of the frame");
+        let frame = tokio::time::timeout(Duration::from_secs(5), frames.next())
+            .await
+            .expect("the completed frame must arrive")
+            .expect("reads the frame");
+        assert!(matches!(frame, FrontendFrame::Hello(_)), "got {frame:?}");
         ipc::cleanup(&path);
         let _ = std::fs::remove_dir_all(&dir);
     }

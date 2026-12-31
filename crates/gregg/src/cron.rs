@@ -352,31 +352,32 @@ impl CronSystemState {
         added
     }
 
-    /// Drop job histories for names the remote no longer serves.
+    /// Drop stale job histories and enforce the per-system job ceiling.
     ///
-    /// Without this, a job removed from a remote's configuration would keep its
-    /// records alive for the daemon's whole life. A job that vanished is not
-    /// evidence of anything current, and the bound matters more than the
+    /// Without stale eviction, a job removed from a remote's configuration would
+    /// keep its records alive for the daemon's whole life. A job that vanished is
+    /// not evidence of anything current, and the bound matters more than the
     /// archaeology.
     ///
-    /// Only runs when a summary is actually known. "This job is no longer
-    /// configured" is a fact that can only come from a summary, and a history
-    /// document that arrived before one must not be read as "the remote serves
-    /// no jobs at all" — that would silently discard everything.
+    /// Stale eviction only runs when a summary is actually known. "This job is
+    /// no longer configured" is a fact that can only come from a summary, and a
+    /// history document that arrived before one must not be read as "the remote
+    /// serves no jobs at all" — that would silently discard everything. The
+    /// per-system job ceiling is a separate, unconditional bound: a history-only
+    /// system is clamped without being emptied.
     fn evict_stale_jobs(&mut self) {
-        let Some(summary) = self.summary.as_ref() else {
-            return;
-        };
-        // A `HashSet` of borrowed names: the membership test is the whole cost
-        // of this function, and it runs over every retained key.
-        let live: HashSet<&str> = summary.jobs.iter().map(|job| job.name.as_str()).collect();
-        // The ceiling is unconditional. It used to sit behind an early return
-        // that fired whenever every cached job was still live, so a remote
-        // advertising more than the cap retained all of them.
-        let all_live = self.jobs.keys().all(|name| live.contains(name.as_str()));
-        if !all_live {
-            self.jobs.retain(|name, _| live.contains(name.as_str()));
+        if let Some(summary) = self.summary.as_ref() {
+            // A `HashSet` of borrowed names: the membership test is the whole
+            // cost of this function, and it runs over every retained key.
+            let live: HashSet<&str> = summary.jobs.iter().map(|job| job.name.as_str()).collect();
+            let all_live = self.jobs.keys().all(|name| live.contains(name.as_str()));
+            if !all_live {
+                self.jobs.retain(|name, _| live.contains(name.as_str()));
+            }
         }
+        // The ceiling is unconditional. It used to sit behind a summary-absent
+        // early return (and, before that, behind an all-live early return), so
+        // a remote advertising more than the cap retained all of them.
         while self.jobs.len() > MAX_CRON_JOBS_PER_SYSTEM {
             if let Some(key) = self.jobs.keys().next().cloned() {
                 self.jobs.remove(&key);
@@ -1163,6 +1164,36 @@ mod tests {
             );
         }
         assert_eq!(state.jobs.len(), MAX_CRON_JOBS_PER_SYSTEM);
+    }
+
+    /// The ceiling is unconditional: history can arrive before any summary (an
+    /// older daemon serves no summary), and it must still be clamped.
+    #[test]
+    fn a_history_only_system_is_clamped_to_the_job_ceiling() {
+        let mut state = CronSystemState::unknown();
+        let jobs: Vec<SchedulerJobHistoryV2> = (0..=MAX_CRON_JOBS_PER_SYSTEM)
+            .map(|index| SchedulerJobHistoryV2 {
+                name: format!("job-{index:03}"),
+                records: vec![record(index as u64 + 1, 1_700_000_001_000)],
+            })
+            .collect();
+        let added = state.apply_history(
+            &SchedulerHistoryV2 {
+                schema_version: 2,
+                generated_at_unix_ms: 1_700_000_000_000,
+                epoch: epoch(1_000, 1),
+                history_revision: 1,
+                jobs,
+            },
+            1,
+        );
+        assert!(added, "the history records must be retained");
+        assert!(state.summary.is_none(), "no summary has arrived yet");
+        assert_eq!(
+            state.jobs.len(),
+            MAX_CRON_JOBS_PER_SYSTEM,
+            "the ceiling must apply even before a summary exists"
+        );
     }
 
     #[test]

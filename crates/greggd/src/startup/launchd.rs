@@ -1,8 +1,9 @@
 //! launchd plist content, installation, and restart.
 
 use super::install::{
-    config_flag_required, elevated_command, ensure_config_preserved, is_privileged,
-    manager_error_is_permission, repair_system_config_permissions, write_atomic_text, InstallError,
+    config_flag_required, config_path_utf8, elevated_command, ensure_config_preserved,
+    is_privileged, manager_error_is_permission, parse_config_arg_tokens,
+    repair_system_config_permissions, write_atomic_text, InstallError, ParsedConfigArg,
 };
 #[cfg(test)]
 use super::method::standard_launchd_config;
@@ -26,14 +27,44 @@ use std::path::{Path, PathBuf};
 /// packaged plist byte-for-byte.
 ///
 /// The plist is rendered from the template below.
-pub fn launchd_plist_content(config_path: &Path) -> String {
-    LAUNCHD_PLIST_TEMPLATE.replace(
+///
+/// Returns an error when the config path is not valid UTF-8 or contains a
+/// character XML 1.0 cannot represent (for example `U+0001`): a lossy or
+/// invalid plist would register a job launchd cannot load or that points at a
+/// different path than the operator selected.
+pub fn launchd_plist_content(config_path: &Path) -> Result<String, InstallError> {
+    let config_str = config_path_utf8(config_path, "launchd plist")?;
+    validate_xml_path(config_path, config_str)?;
+    Ok(LAUNCHD_PLIST_TEMPLATE.replace(
         "        <string>/Library/Application Support/gregg/greggd.toml</string>",
-        &format!(
-            "        <string>{}</string>",
-            xml_escape(&config_path.to_string_lossy()),
-        ),
+        &format!("        <string>{}</string>", xml_escape(config_str)),
+    ))
+}
+
+/// XML 1.0 `Char` production: tab, LF, CR, printable ASCII and above, minus
+/// the noncharacters U+FFFE/U+FFFF (Rust `char` cannot hold surrogates).
+fn is_xml_1_0_char(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\r'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
     )
+}
+
+/// Reject characters XML 1.0 cannot carry so the written plist always loads.
+fn validate_xml_path(config_path: &Path, config_str: &str) -> Result<(), InstallError> {
+    if let Some(invalid) = config_str.chars().find(|c| !is_xml_1_0_char(*c)) {
+        return Err(InstallError::InvalidConfigPath {
+            path: config_path.to_path_buf(),
+            message: format!(
+                "config path contains XML-1.0-invalid control character U+{:04X} and cannot be rendered into the launchd plist",
+                u32::from(invalid)
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Minimal XML escape for plist string values (`&`, `<`, `>`, `"`, `'`).
@@ -108,6 +139,21 @@ const LAUNCHD_PLIST_TEMPLATE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 pub(crate) fn launchd_plist_exists() -> bool {
     standard_launchd_plist_path().exists()
 }
+/// Exact label-column match for `launchctl list` output.
+///
+/// Each job line is `PID<TAB>Status<TAB>Label`. Matching the whole label
+/// token (rather than a substring) keeps a similarly named job such as
+/// `com.eggstack.greggd.helper` from being mistaken for the Gregg job.
+fn launchctl_list_has_label(stdout: &str, label: &str) -> bool {
+    stdout.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        matches!(
+            (fields.next(), fields.next(), fields.next(), fields.next()),
+            (Some(_), Some(_), Some(found), None) if found == label
+        )
+    })
+}
+
 #[allow(dead_code)]
 pub(crate) fn launchd_is_loaded() -> bool {
     // `launchctl print system/com.eggstack.greggd` exits 0 when loaded on
@@ -126,7 +172,7 @@ pub(crate) fn launchd_is_loaded() -> bool {
     if let Ok(output) = run_bounded_command("launchctl", &["list"], MANAGER_COMMAND_TIMEOUT) {
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.contains(launchd_label()) {
+            if launchctl_list_has_label(&stdout, launchd_label()) {
                 return true;
             }
         }
@@ -152,13 +198,14 @@ pub fn parse_program_arguments(text: &str) -> Option<(PathBuf, Option<PathBuf>)>
         .map(PathBuf::from)
         .collect();
     let target = args.first()?.clone();
-    if args.is_empty() || target.as_os_str().is_empty() {
+    if target.as_os_str().is_empty() {
         return None;
     }
-    let config = args
-        .windows(2)
-        .find(|pair| pair[0].as_os_str() == "--config")
-        .map(|pair| pair[1].clone());
+    let config = match parse_config_arg_tokens(&args) {
+        ParsedConfigArg::Absent => None,
+        ParsedConfigArg::Present(path) => Some(path),
+        ParsedConfigArg::Unknown => return None,
+    };
     Some((target, config))
 }
 
@@ -274,6 +321,9 @@ pub fn install_launchd(exe: &Path, config_path: &Path, explicit: bool) -> Result
             message: format!("permission denied: rerun as root: {cmd}"),
         });
     }
+    // Render before any install mutation so an unrenderable config path
+    // (non-UTF-8 or XML-invalid) fails without creating files.
+    let plist_content = launchd_plist_content(config_path)?;
     // Ensure the selected config dir and config exist. Using `config_path`
     // (not the hardcoded standard path) is what makes an explicit
     // `--config /custom.toml` install register the file the daemon reads.
@@ -288,7 +338,6 @@ pub fn install_launchd(exe: &Path, config_path: &Path, explicit: bool) -> Result
         source: e,
     })?;
     // Write plist atomically
-    let plist_content = launchd_plist_content(config_path);
     let plist_path = standard_launchd_plist_path();
     if let Some(parent) = plist_path.parent() {
         fs::create_dir_all(parent).map_err(|e| InstallError::Io {
@@ -563,18 +612,51 @@ mod tests {
 
     #[test]
     fn launchd_plist_content_contains_label() {
-        let content = launchd_plist_content(&standard_launchd_config());
+        let content = launchd_plist_content(&standard_launchd_config()).unwrap();
         assert!(content.contains("com.eggstack.greggd"));
         assert!(content.contains("/usr/local/bin/greggd"));
         assert!(content.contains("KeepAlive"));
     }
     #[test]
     fn launchd_plist_renders_the_selected_config_path() {
-        let content = launchd_plist_content(Path::new("/srv/gregg/custom.toml"));
+        let content = launchd_plist_content(Path::new("/srv/gregg/custom.toml")).unwrap();
         assert!(content.contains("<string>/srv/gregg/custom.toml</string>"));
         assert!(!content.contains("/Library/Application Support/gregg/greggd.toml"));
         assert!(launchd_plist_content(&standard_launchd_config())
+            .unwrap()
             .contains("<string>/Library/Application Support/gregg/greggd.toml</string>"));
+    }
+
+    #[test]
+    fn launchd_plist_rejects_xml_invalid_control_characters_and_accepts_whitespace() {
+        let invalid = launchd_plist_content(Path::new("/srv/gregg/ctrl\u{1}char/greggd.toml"))
+            .expect_err("C0 control other than tab/LF/CR is not valid XML 1.0");
+        assert!(matches!(invalid, InstallError::InvalidConfigPath { .. }));
+        assert!(invalid.to_string().contains("U+0001"), "{invalid}");
+
+        for valid_path in [
+            "/srv/gregg/tab\there/greggd.toml",
+            "/srv/gregg/lf\nhere/greggd.toml",
+            "/srv/gregg/cr\rhere/greggd.toml",
+        ] {
+            let content = launchd_plist_content(Path::new(valid_path))
+                .unwrap_or_else(|e| panic!("{valid_path:?} must render: {e}"));
+            assert!(
+                content.contains(valid_path),
+                "valid XML whitespace must round-trip: {content}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launchd_plist_rejects_non_utf8_config_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let path = PathBuf::from(OsString::from_vec(b"/srv/gregg/\xffcustom.toml".to_vec()));
+        let error = launchd_plist_content(&path).expect_err("non-UTF-8 must fail");
+        assert!(matches!(error, InstallError::InvalidConfigPath { .. }));
+        assert!(error.to_string().contains("UTF-8"), "{error}");
     }
 
     #[test]
@@ -587,7 +669,7 @@ mod tests {
                 file_norm.push('\n');
             }
             assert_eq!(
-                launchd_plist_content(&standard_launchd_config()),
+                launchd_plist_content(&standard_launchd_config()).unwrap(),
                 file_norm,
                 "embedded launchd plist must stay synchronized with packaging/launchd/com.eggstack.greggd.plist"
             );
@@ -666,11 +748,54 @@ mod tests {
     }
 
     #[test]
+    fn program_arguments_distinguish_absent_dangling_and_empty_config() {
+        let absent = "<key>ProgramArguments</key><array><string>/usr/local/bin/greggd</string><string>run</string></array>";
+        assert_eq!(
+            parse_program_arguments(absent),
+            Some((PathBuf::from("/usr/local/bin/greggd"), None)),
+            "absent --config is the default-config form"
+        );
+        let dangling = "<key>ProgramArguments</key><array><string>/usr/local/bin/greggd</string><string>run</string><string>--config</string></array>";
+        assert!(
+            parse_program_arguments(dangling).is_none(),
+            "trailing --config must be Unknown, not default"
+        );
+        let empty = "<key>ProgramArguments</key><array><string>/usr/local/bin/greggd</string><string>run</string><string>--config</string><string></string></array>";
+        assert!(
+            parse_program_arguments(empty).is_none(),
+            "empty --config value must be Unknown, not default"
+        );
+        let repeated = "<key>ProgramArguments</key><array><string>/usr/local/bin/greggd</string><string>--config</string><string>/a.toml</string><string>--config</string><string>/b.toml</string></array>";
+        assert!(
+            parse_program_arguments(repeated).is_none(),
+            "repeated --config must be Unknown"
+        );
+    }
+
+    #[test]
+    fn launchctl_list_matches_only_the_exact_label_column() {
+        let label = "com.eggstack.greggd";
+        assert!(launchctl_list_has_label(
+            "PID\tStatus\tLabel\n123\t0\tcom.eggstack.greggd\n",
+            label
+        ));
+        assert!(!launchctl_list_has_label(
+            "123\t0\tprefix.com.eggstack.greggd\n",
+            label
+        ));
+        assert!(!launchctl_list_has_label(
+            "123\t0\tcom.eggstack.greggd.helper\n",
+            label
+        ));
+        assert!(!launchctl_list_has_label("123\t0\n", label));
+    }
+
+    #[test]
     fn rendered_plist_round_trips_xml_entities_to_ownership() {
         let exe = Path::new("/usr/local/bin/greggd");
         let config =
             Path::new("/Library/Application Support/A&B <gregg> \"quoted\" 'single'/greggd.toml");
-        let content = launchd_plist_content(config);
+        let content = launchd_plist_content(config).unwrap();
         assert!(content.contains("&amp;"), "{content}");
         assert!(content.contains("&lt;"), "{content}");
         assert!(content.contains("&gt;"), "{content}");

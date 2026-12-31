@@ -191,6 +191,11 @@ extra JSON fields stay tolerated.
   a bounded `Providers: N ready · M degraded ...` count
 - Keeps same-period prior result visible when a later refresh fails, and marks
   a retained health snapshot stale after a failed health refresh
+- The footer's `Updated for ...` age is computed from the success result's event
+  instant (the daemon publishes it as a past timestamp rather than the local
+  receipt time), reconstructed on adoption from the transport millisecond, and
+  repaints when the displayed age label advances even when a later document
+  carries the same success instant
 - Pane, period, and drive-expansion state are transient
 
 ## Key constraints

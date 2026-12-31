@@ -65,24 +65,40 @@ pub(crate) trait ScmAdapter: Send + Sync {
     fn delete_service(&self) -> Result<(), ServiceError>;
 }
 
-/// Wait for the service to reach the target state, polling periodically.
+/// Wait for the service to reach the target state using production timing.
 ///
 /// Returns `Ok(())` when the target state is reached, or
 /// `ServiceError::Timeout` if `STATE_TRANSITION_TIMEOUT_MS` elapses.
 #[cfg(any(test, target_os = "windows"))]
 fn wait_for_state(adapter: &dyn ScmAdapter, target: ServiceState) -> Result<(), ServiceError> {
-    let deadline = Duration::from_millis(STATE_TRANSITION_TIMEOUT_MS);
-    let poll = Duration::from_millis(STATE_POLL_INTERVAL_MS);
-    let start = std::time::Instant::now();
+    wait_for_state_with(
+        adapter,
+        target,
+        Duration::from_millis(STATE_TRANSITION_TIMEOUT_MS),
+        Duration::from_millis(STATE_POLL_INTERVAL_MS),
+    )
+}
 
+/// Wait for `target` with explicit timeout and poll bounds.
+///
+/// Production callers use [`wait_for_state`]; tests inject millisecond bounds
+/// so timeout paths do not sleep production intervals.
+#[cfg(any(test, target_os = "windows"))]
+fn wait_for_state_with(
+    adapter: &dyn ScmAdapter,
+    target: ServiceState,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<(), ServiceError> {
+    let start = std::time::Instant::now();
     loop {
         let current = adapter.query_state()?;
         if current == target {
             return Ok(());
         }
-        if start.elapsed() >= deadline {
+        if start.elapsed() >= timeout {
             return Err(ServiceError::Timeout {
-                waited_ms: STATE_TRANSITION_TIMEOUT_MS,
+                waited_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             });
         }
         std::thread::sleep(poll);
@@ -119,9 +135,7 @@ impl ScmAdapter for NativeScmAdapter {
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| ServiceError::StateQueryFailed {
-            source: std::io::Error::other(e),
-        })?;
+            .map_err(native_query_error)?;
 
         let service = match manager.open_service(
             &self.service_name,
@@ -131,18 +145,10 @@ impl ScmAdapter for NativeScmAdapter {
             // A missing registration is a stable state, not a query
             // failure: stop/uninstall treat it as idempotent.
             Err(e) if is_missing_service(&e) => return Ok(ServiceState::NotInstalled),
-            Err(e) => {
-                return Err(ServiceError::StateQueryFailed {
-                    source: std::io::Error::other(e),
-                });
-            }
+            Err(e) => return Err(native_query_error(e)),
         };
 
-        let status = service
-            .query_status()
-            .map_err(|e| ServiceError::StateQueryFailed {
-                source: std::io::Error::other(e),
-            })?;
+        let status = service.query_status().map_err(native_query_error)?;
 
         Ok(map_service_state(status.current_state))
     }
@@ -187,25 +193,20 @@ impl ScmAdapter for NativeScmAdapter {
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| ServiceError::ExecFailed {
-            command: "ServiceManager::connect".into(),
-            source: std::io::Error::other(e),
-        })?;
+            .map_err(|e| native_command_error("ServiceManager::connect".into(), e))?;
 
         let service = manager
             .open_service(
                 &self.service_name,
                 windows_service::service::ServiceAccess::START,
             )
-            .map_err(|e| ServiceError::ExecFailed {
-                command: format!("open service `{}`", self.service_name),
-                source: std::io::Error::other(e),
+            .map_err(|e| {
+                native_command_error(format!("open service `{}`", self.service_name), e)
             })?;
 
         let args: [&str; 0] = [];
-        service.start(&args).map_err(|e| ServiceError::ExecFailed {
-            command: format!("start service `{}`", self.service_name),
-            source: std::io::Error::other(e),
+        service.start(&args).map_err(|e| {
+            native_command_error(format!("start service `{}`", self.service_name), e)
         })?;
 
         Ok(())
@@ -215,24 +216,19 @@ impl ScmAdapter for NativeScmAdapter {
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| ServiceError::ExecFailed {
-            command: "ServiceManager::connect".into(),
-            source: std::io::Error::other(e),
-        })?;
+            .map_err(|e| native_command_error("ServiceManager::connect".into(), e))?;
 
         let service = manager
             .open_service(
                 &self.service_name,
                 windows_service::service::ServiceAccess::STOP,
             )
-            .map_err(|e| ServiceError::ExecFailed {
-                command: format!("open service `{}`", self.service_name),
-                source: std::io::Error::other(e),
+            .map_err(|e| {
+                native_command_error(format!("open service `{}`", self.service_name), e)
             })?;
 
-        service.stop().map_err(|e| ServiceError::ExecFailed {
-            command: format!("stop service `{}`", self.service_name),
-            source: std::io::Error::other(e),
+        service.stop().map_err(|e| {
+            native_command_error(format!("stop service `{}`", self.service_name), e)
         })?;
 
         Ok(())
@@ -242,10 +238,7 @@ impl ScmAdapter for NativeScmAdapter {
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| ServiceError::ExecFailed {
-            command: "ServiceManager::connect".into(),
-            source: std::io::Error::other(e),
-        })?;
+            .map_err(|e| native_command_error("ServiceManager::connect".into(), e))?;
 
         let service = match manager.open_service(
             &self.service_name,
@@ -254,12 +247,11 @@ impl ScmAdapter for NativeScmAdapter {
             Ok(service) => service,
             // Not registered: the uninstall goal is already met.
             Err(e) if is_missing_service(&e) => return Ok(()),
-            Err(e) if is_access_denied_error(&e) => return Err(ServiceError::AccessDenied),
             Err(e) => {
-                return Err(ServiceError::ExecFailed {
-                    command: format!("open service `{}`", self.service_name),
-                    source: std::io::Error::other(e),
-                });
+                return Err(native_command_error(
+                    format!("open service `{}`", self.service_name),
+                    e,
+                ));
             }
         };
 
@@ -268,11 +260,10 @@ impl ScmAdapter for NativeScmAdapter {
             // Already fully removed, or marked for delete pending stop:
             // either way there is no live registration left to own.
             Err(e) if is_missing_service(&e) || is_marked_for_delete(&e) => Ok(()),
-            Err(e) if is_access_denied_error(&e) => Err(ServiceError::AccessDenied),
-            Err(e) => Err(ServiceError::ExecFailed {
-                command: format!("delete service `{}`", self.service_name),
-                source: std::io::Error::other(e),
-            }),
+            Err(e) => Err(native_command_error(
+                format!("delete service `{}`", self.service_name),
+                e,
+            )),
         }
     }
 }
@@ -306,13 +297,42 @@ fn parse_service_executable(command: &Path) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+/// Preserve the underlying OS error for a `windows-service` failure.
+///
+/// The crate's `Display` for `Error::Winapi` is the generic "IO error in
+/// winapi call", which hides the real Win32 message and code. Unwrapping the
+/// inner `io::Error` keeps useful OS detail in diagnostics.
+#[cfg(target_os = "windows")]
+fn native_error(error: windows_service::Error) -> std::io::Error {
+    match error {
+        windows_service::Error::Winapi(io) => io,
+        other => std::io::Error::other(other),
+    }
+}
+
+/// Classify an SCM query error, preserving access-denied as its own variant.
 #[cfg(target_os = "windows")]
 fn native_query_error(error: windows_service::Error) -> ServiceError {
     if is_access_denied_error(&error) {
         ServiceError::AccessDenied
     } else {
         ServiceError::StateQueryFailed {
-            source: std::io::Error::other(error),
+            source: native_error(error),
+        }
+    }
+}
+
+/// Classify an SCM mutation error, preserving access-denied as its own
+/// variant so callers can emit elevation guidance instead of a generic
+/// failure.
+#[cfg(target_os = "windows")]
+fn native_command_error(command: String, error: windows_service::Error) -> ServiceError {
+    if is_access_denied_error(&error) {
+        ServiceError::AccessDenied
+    } else {
+        ServiceError::ExecFailed {
+            command,
+            source: native_error(error),
         }
     }
 }
@@ -332,14 +352,27 @@ fn is_missing_service(error: &windows_service::Error) -> bool {
     scm_raw_code(error) == Some(1060)
 }
 
+/// Classify a Win32 code / message pair as access denied (5).
+///
+/// Kept free of `windows_service` types so host-side unit tests exercise both
+/// the raw-code and OS-message fallbacks.
+#[cfg(any(test, target_os = "windows"))]
+fn access_denied_parts(raw_code: Option<i32>, message: &str) -> bool {
+    if raw_code == Some(5) {
+        return true;
+    }
+    let message = message.to_ascii_lowercase();
+    message.contains("access is denied") || message.contains("access denied")
+}
+
 /// Classify a `windows-service` error as access denied (5).
 #[cfg(target_os = "windows")]
 fn is_access_denied_error(error: &windows_service::Error) -> bool {
-    if scm_raw_code(error) == Some(5) {
-        return true;
-    }
-    let message = error.to_string().to_ascii_lowercase();
-    message.contains("access is denied") || message.contains("access denied")
+    let message = match error {
+        windows_service::Error::Winapi(io) => io.to_string(),
+        other => other.to_string(),
+    };
+    access_denied_parts(scm_raw_code(error), &message)
 }
 
 /// Classify a `windows-service` error as already marked for delete (1072).
@@ -519,6 +552,9 @@ fn update_status(
 #[cfg(any(test, target_os = "windows"))]
 pub struct WindowsServiceManager {
     adapter: Box<dyn ScmAdapter>,
+    /// `None` uses the production wait constants; tests inject millisecond
+    /// bounds so timeout paths never sleep production intervals.
+    transition_timing: Option<(Duration, Duration)>,
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -543,6 +579,7 @@ impl WindowsServiceManager {
         {
             Self {
                 adapter: Box::new(NativeScmAdapter::new(SERVICE_NAME)),
+                transition_timing: None,
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -551,11 +588,26 @@ impl WindowsServiceManager {
         }
     }
 
-    /// Create a manager with a custom adapter (for testing).
+    /// Create a manager with a custom adapter and injected transition timing.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn with_adapter(adapter: Box<dyn ScmAdapter>) -> Self {
-        Self { adapter }
+    pub(crate) fn with_adapter_timing(
+        adapter: Box<dyn ScmAdapter>,
+        timeout: Duration,
+        poll: Duration,
+    ) -> Self {
+        Self {
+            adapter,
+            transition_timing: Some((timeout, poll)),
+        }
+    }
+
+    /// Wait for a service state using the configured timing bounds.
+    fn wait_for_target(&self, target: ServiceState) -> Result<(), ServiceError> {
+        match self.transition_timing {
+            Some((timeout, poll)) => wait_for_state_with(&*self.adapter, target, timeout, poll),
+            None => wait_for_state(&*self.adapter, target),
+        }
     }
 }
 
@@ -575,13 +627,13 @@ impl ServiceManager for WindowsServiceManager {
             }
             ServiceState::StopPending => {
                 // Wait for stop to complete, then start.
-                wait_for_state(&*self.adapter, ServiceState::Stopped)?;
+                self.wait_for_target(ServiceState::Stopped)?;
                 self.adapter.start_service()?;
-                wait_for_state(&*self.adapter, ServiceState::Running)
+                self.wait_for_target(ServiceState::Running)
             }
             ServiceState::Stopped | ServiceState::NotInstalled => {
                 self.adapter.start_service()?;
-                wait_for_state(&*self.adapter, ServiceState::Running)
+                self.wait_for_target(ServiceState::Running)
             }
         }
     }
@@ -596,11 +648,11 @@ impl ServiceManager for WindowsServiceManager {
             }
             ServiceState::Running | ServiceState::StartPending => {
                 self.adapter.stop_service()?;
-                wait_for_state(&*self.adapter, ServiceState::Stopped)
+                self.wait_for_target(ServiceState::Stopped)
             }
             ServiceState::StopPending => {
                 // Already stopping — wait for it.
-                wait_for_state(&*self.adapter, ServiceState::Stopped)
+                self.wait_for_target(ServiceState::Stopped)
             }
         }
     }
@@ -623,11 +675,11 @@ impl ServiceManager for WindowsServiceManager {
             ServiceState::Stopped => self.adapter.delete_service(),
             ServiceState::Running | ServiceState::StartPending => {
                 self.adapter.stop_service()?;
-                wait_for_state(&*self.adapter, ServiceState::Stopped)?;
+                self.wait_for_target(ServiceState::Stopped)?;
                 self.adapter.delete_service()
             }
             ServiceState::StopPending => {
-                wait_for_state(&*self.adapter, ServiceState::Stopped)?;
+                self.wait_for_target(ServiceState::Stopped)?;
                 self.adapter.delete_service()
             }
         }
@@ -647,7 +699,7 @@ mod tests {
         delete_error: Mutex<Option<ServiceError>>,
         query_error: Mutex<Option<ServiceError>>,
         /// When true, stop transitions straight to `Stopped` so
-        /// unregister tests need no 30s timeout wait.
+        /// unregister tests do not hit the transition timeout.
         immediate_stop: bool,
         calls: Mutex<Vec<&'static str>>,
     }
@@ -742,9 +794,76 @@ mod tests {
     fn manager_with_mock(
         mock: Arc<MockScmAdapter>,
     ) -> (WindowsServiceManager, Arc<MockScmAdapter>) {
-        let mgr =
-            WindowsServiceManager::with_adapter(Box::new(MockScmAdapterWrapper(Arc::clone(&mock))));
+        // Millisecond bounds keep timeout-path tests from sleeping production
+        // intervals while still exercising the same wait loop.
+        const TEST_TIMEOUT_MS: u64 = 20;
+        const TEST_POLL_MS: u64 = 1;
+        let mgr = WindowsServiceManager::with_adapter_timing(
+            Box::new(MockScmAdapterWrapper(Arc::clone(&mock))),
+            Duration::from_millis(TEST_TIMEOUT_MS),
+            Duration::from_millis(TEST_POLL_MS),
+        );
         (mgr, mock)
+    }
+
+    #[test]
+    fn wait_for_state_returns_immediately_when_already_in_target() {
+        let mock = MockScmAdapter::new(ServiceState::Stopped);
+        let adapter: &dyn ScmAdapter = &*mock;
+        assert!(wait_for_state(adapter, ServiceState::Stopped).is_ok());
+    }
+
+    #[test]
+    fn access_denied_classification_checks_code_and_message() {
+        assert!(access_denied_parts(Some(5), "whatever"));
+        assert!(access_denied_parts(None, "Access is denied."));
+        assert!(access_denied_parts(None, "Access denied"));
+        assert!(!access_denied_parts(
+            Some(1060),
+            "The specified service does not exist"
+        ));
+        assert!(!access_denied_parts(
+            None,
+            "The specified service does not exist"
+        ));
+    }
+
+    #[test]
+    fn start_propagates_access_denied() {
+        let mock = MockScmAdapter::new(ServiceState::Stopped);
+        mock.start_error
+            .lock()
+            .unwrap()
+            .replace(ServiceError::AccessDenied);
+        let (mgr, _mock_ref) = manager_with_mock(mock);
+        assert!(matches!(
+            mgr.start().unwrap_err(),
+            ServiceError::AccessDenied
+        ));
+    }
+
+    #[test]
+    fn stop_propagates_access_denied() {
+        let mock = MockScmAdapter::new(ServiceState::Running);
+        mock.stop_error
+            .lock()
+            .unwrap()
+            .replace(ServiceError::AccessDenied);
+        let (mgr, _mock_ref) = manager_with_mock(mock);
+        assert!(matches!(
+            mgr.stop().unwrap_err(),
+            ServiceError::AccessDenied
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn native_access_denied_winapi_error_is_classified() {
+        let denied = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(5));
+        assert!(is_access_denied_error(&denied));
+        assert_eq!(native_error(denied).raw_os_error(), Some(5));
+        let missing = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(1060));
+        assert!(!is_access_denied_error(&missing));
     }
 
     // --- State enum tests ---
@@ -805,7 +924,10 @@ mod tests {
 
         let result = mgr.stop();
         assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), ServiceError::Timeout { .. }));
+        assert!(matches!(
+            result.unwrap_err(),
+            ServiceError::Timeout { waited_ms: 20 }
+        ));
     }
 
     // --- Restart tests ---

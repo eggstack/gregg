@@ -168,7 +168,9 @@ source-only hosts (Linux ARMv7, Windows ARM64) or an HTTP-404 missing release
 asset. A checksum/version mismatch is a hard error with no
 Cargo fallback; staged `greggd` acquisition converges with the prebuilt
 replacement and startup/config finalization path, including SCM-safe
-stop/replace/register/restart on Windows; installers never silently invoke
+stop/replace/register/restart on Windows (the PowerShell installer stops an
+owned per-user client daemon before replacing `gregg.exe` and restores it if
+the copy fails); installers never silently invoke
 `sudo`. On Unix, a non-root install whose `$HOME/.local/bin` is absent from
 `PATH` persists it to the user profile for future shells (idempotent,
 `--no-shell-profile` opts out, system installs never touch profiles);

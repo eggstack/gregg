@@ -446,10 +446,11 @@ extern "C" {
         info_out_cnt: *mut mach_msg_type_number_t,
     ) -> kern_return_t;
 
-    /// `host_page_size` takes a `vm_size_t *`, which is a 32-bit `unsigned int`
-    /// — not a pointer-sized integer. Declaring it wider would make the write
-    /// straddle four bytes of adjacent stack memory.
-    fn host_page_size(host_priv: mach_port_t, page_size: *mut u32) -> kern_return_t;
+    /// `host_page_size` writes a `vm_size_t` through its out-parameter. On
+    /// Darwin `vm_size_t` is `uintptr_t` — pointer-sized (64-bit on modern
+    /// LP64 macOS) — so declaring it narrower would let the kernel overwrite
+    /// adjacent stack memory.
+    fn host_page_size(host_priv: mach_port_t, page_size: *mut usize) -> kern_return_t;
 
     fn sysctlbyname(
         name: *const std::ffi::c_char,
@@ -1907,10 +1908,10 @@ fn read_page_size() -> Result<u64, CollectError> {
 
 fn read_page_size_uncached() -> Result<u64, CollectError> {
     let host = HostPort::current()?;
-    let mut page_size: u32 = 0;
-    // Safety: `host_page_size` writes a single `vm_size_t` (`u32`) value. The
-    // pointer is valid, writable, and correctly aligned for that type. The
-    // return status is validated.
+    let mut page_size: usize = 0;
+    // Safety: `host_page_size` writes a single `vm_size_t` (`uintptr_t`, i.e.
+    // `usize`) value. The pointer is valid, writable, and correctly aligned
+    // for that type. The return status is validated.
     let kr = unsafe { host_page_size(host.raw(), &mut page_size) };
     if kr != KERN_SUCCESS {
         return Err(CollectError::new(
@@ -1926,7 +1927,8 @@ fn read_page_size_uncached() -> Result<u64, CollectError> {
             "host_page_size reported zero",
         ));
     }
-    Ok(u64::from(page_size))
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(page_size as u64)
 }
 
 /// Read swap usage from sysctl `vm.swapusage`.
@@ -2194,6 +2196,17 @@ mod native_tests {
         assert_eq!(widen_natural(i32::MAX), u64::from(i32::MAX as u32));
         assert_eq!(widen_natural(-1), u64::from(u32::MAX));
         assert_eq!(widen_natural(i32::MIN), u64::from(0x8000_0000u32));
+    }
+
+    #[test]
+    fn host_page_size_out_parameter_matches_darwin_vm_size_t() {
+        // XNU's `vm_size_t` is `uintptr_t`; the declared out-parameter is
+        // `usize` and must remain pointer-sized on every Darwin target.
+        assert_eq!(
+            std::mem::size_of::<usize>(),
+            std::mem::size_of::<libc::vm_size_t>(),
+            "host_page_size out-parameter width must match Darwin vm_size_t"
+        );
     }
 
     #[test]

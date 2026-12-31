@@ -45,9 +45,10 @@ gregg uninstall --dry-run  Preview removal
 ```
 
 Offline hosts are polled at the configured interval and recover automatically.
-The offline row may include the failure category, such as `refused` or an HTTP
-status. A failed scheduler or EggPool request does not change system
-reachability.
+A transient name-resolution failure is retried on later polls, while an invalid
+static host stays a configuration error. The offline row may include the
+failure category, such as `refused` or an HTTP status. A failed scheduler or
+EggPool request does not change system reachability.
 
 ## Configuration
 
@@ -115,7 +116,13 @@ instructions` prints the complete unit or plist body to save with executable,
 config, and artifact paths quoted in its manual commands. `gregg daemon
 startup status` and `remove` inspect every startup method available on this OS
 (including both user systemd and managed cron on Linux), report each entry, and
-continue removing the rest if one method fails. On Linux the systemd user unit
+continue removing the rest if one method fails. Installing an owned artifact
+requires the exact rendered `daemon run` argument shape; a different command
+with the same executable is not treated as owned, and removal still attempts
+the remaining steps and reports the first error. A cron install verifies the
+written table before reporting success, and a config path containing a newline
+fails loudly rather than writing a block that cannot be parsed back. On Linux
+the systemd user unit
 lives under `$XDG_CONFIG_HOME/systemd/user/` (default
 `~/.config/systemd/user/`). Installing a second config merges its managed cron
 block beside the first config's known Gregg block and any unrelated jobs.
@@ -165,7 +172,9 @@ average TTFT for `1h`, `24h`, `7d`, or `30d`. They require EggPool's dashboard
 routes. The health route remains authenticated even when the dashboard is
 public, so health may report authentication required while metrics remain
 available. Older EggPool versions without the health route still provide
-metrics when supported. `Ctrl-R` refreshes the active pane.
+metrics when supported. `Ctrl-R` refreshes the active pane. The footer's
+`Updated for ...` age is computed from the success result's event instant and
+refreshes when the displayed age advances, even if no new result arrives.
 
 ## Scheduled-job view
 

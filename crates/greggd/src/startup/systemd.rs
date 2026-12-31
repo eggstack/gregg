@@ -1,15 +1,13 @@
 //! systemd unit content, installation, and restart.
 
 use super::install::{
-    config_flag_required, elevated_command, ensure_config_preserved, ensure_standard_binary,
-    is_privileged, manager_error_is_permission, repair_system_config_permissions,
-    write_atomic_text, InstallError,
+    config_flag_required, config_path_utf8, elevated_command, ensure_config_preserved,
+    ensure_standard_binary, is_privileged, manager_error_is_permission, parse_config_arg_tokens,
+    repair_system_config_permissions, write_atomic_text, InstallError, ParsedConfigArg,
 };
-#[cfg(test)]
-use super::method::standard_systemd_config;
 use super::method::{
-    is_systemd_environment, standard_systemd_binary, standard_systemd_config_dir,
-    standard_systemd_unit_path, StartupMethodArg,
+    is_systemd_environment, standard_systemd_binary, standard_systemd_config,
+    standard_systemd_config_dir, standard_systemd_unit_path, StartupMethodArg,
 };
 use super::process::{run_bounded_command, MANAGER_COMMAND_TIMEOUT};
 use super::ArtifactOwnership;
@@ -28,15 +26,95 @@ use std::path::{Path, PathBuf};
 /// --method systemd` registers the unit that actually reads that file; the
 /// default installation passes the standard `/etc/gregg/greggd.toml` and
 /// produces the packaged unit byte-for-byte.
-pub fn systemd_unit_content(config_path: &Path) -> String {
-    let template = SYSTEMD_UNIT_TEMPLATE.replace(
+///
+/// A custom config path also derives the sandbox hardening so the selected
+/// config stays readable and its control-socket directories writable:
+/// `ReadWritePaths` names the config's parent directory (the primary control
+/// socket lives beside the config) and `/tmp` (the fallback control socket
+/// lives in the host temp dir), `PrivateTmp` is disabled because the
+/// fallback control socket lives in the host temp dir (and a config under
+/// `/tmp` would otherwise be hidden), and `ProtectHome` is disabled when the
+/// config lives under `/home`, `/root`, or `/run/user`. The standard config
+/// keeps the packaged unit byte-for-byte.
+pub fn systemd_unit_content(config_path: &Path) -> Result<String, InstallError> {
+    let config_str = config_path_utf8(config_path, "systemd unit")?;
+    let mut template = SYSTEMD_UNIT_TEMPLATE.replace(
         "ExecStart=/usr/local/bin/greggd run --config /etc/gregg/greggd.toml",
         &format!(
             "ExecStart=/usr/local/bin/greggd run --config {}",
-            systemd_quote_path(config_path),
+            systemd_quote_path(config_str),
         ),
     );
-    template
+    if config_path != standard_systemd_config().as_path() {
+        if let Some(config_dir) = systemd_config_write_dir(config_path)? {
+            if config_dir != standard_systemd_config_dir() {
+                // The daemon's runtime environment is a clean systemd service
+                // environment (no TMPDIR), so its fallback control socket is
+                // under /tmp. With ProtectSystem=strict and PrivateTmp=false,
+                // /tmp must be explicitly writable or that fallback bind fails.
+                let mut write_dirs = vec![config_dir.clone()];
+                let fallback_dir = PathBuf::from("/tmp");
+                if config_dir != fallback_dir {
+                    write_dirs.push(fallback_dir);
+                }
+                let rendered_paths = write_dirs
+                    .iter()
+                    .map(|dir| {
+                        dir.to_str()
+                            .map(systemd_quote_path)
+                            .ok_or_else(|| InstallError::InvalidConfigPath {
+                                path: dir.clone(),
+                                message: "config directory is not valid UTF-8 and cannot be rendered into the systemd unit".to_string(),
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(" ");
+                template = template.replace(
+                    "ReadWritePaths=/etc/gregg",
+                    &format!("ReadWritePaths={rendered_paths}"),
+                );
+                template = template.replace("PrivateTmp=true", "PrivateTmp=false");
+                if systemd_path_is_home_managed(&config_dir) {
+                    template = template.replace("ProtectHome=true", "ProtectHome=false");
+                }
+            }
+        }
+    }
+    Ok(template)
+}
+
+/// Directory the unit must be able to write for the primary control socket.
+/// Existing configs resolve through `canonicalize` so a symlinked config's
+/// real parent is exposed; absolute-spelling paths are preserved verbatim
+/// (including on non-Unix hosts where systemd units are only rendered/tested).
+fn systemd_config_write_dir(config_path: &Path) -> Result<Option<PathBuf>, InstallError> {
+    let resolved = if let Ok(canonical) = fs::canonicalize(config_path) {
+        canonical
+    } else if config_path.is_absolute() || config_path.has_root() {
+        config_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_or_else(|_| config_path.to_path_buf(), |cwd| cwd.join(config_path))
+    };
+    let Some(parent) = resolved.parent() else {
+        return Ok(None);
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    if parent.to_str().is_none() {
+        return Err(InstallError::InvalidConfigPath {
+            path: parent.to_path_buf(),
+            message:
+                "config directory is not valid UTF-8 and cannot be rendered into the systemd unit"
+                    .to_string(),
+        });
+    }
+    Ok(Some(parent.to_path_buf()))
+}
+
+fn systemd_path_is_home_managed(path: &Path) -> bool {
+    path.starts_with("/home") || path.starts_with("/root") || path.starts_with("/run/user")
 }
 
 /// Quote a path for systemd `ExecStart`.
@@ -48,10 +126,10 @@ pub fn systemd_unit_content(config_path: &Path) -> String {
 /// because systemd expands specifiers and variables after unquoting,
 /// backslash and double quote are escaped, and control characters use the
 /// C escapes from `systemd.syntax`.
-fn systemd_quote_path(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let escaped = systemd_escape_value(&s);
-    if systemd_needs_quote(&s) {
+fn systemd_quote_path(path: &str) -> String {
+    let s = path;
+    let escaped = systemd_escape_value(s);
+    if systemd_needs_quote(s) {
         format!("\"{escaped}\"")
     } else {
         escaped
@@ -192,12 +270,11 @@ fn command_target_from_tokens(tokens: &[String]) -> Option<(PathBuf, Option<Path
     if target.is_empty() || target.contains('=') || !target.starts_with('/') {
         return None;
     }
-    let config = tokens
-        .windows(2)
-        .find(|pair| pair[0] == "--config")
-        .and_then(|pair| pair.get(1))
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+    let config = match parse_config_arg_tokens(tokens) {
+        ParsedConfigArg::Absent => None,
+        ParsedConfigArg::Present(path) => Some(path),
+        ParsedConfigArg::Unknown => return None,
+    };
     Some((PathBuf::from(target), config))
 }
 
@@ -236,12 +313,11 @@ fn parse_systemctl_show_exec_start(text: &str) -> Option<(PathBuf, Option<PathBu
     if target.is_empty() || target.contains('=') || !target.starts_with('/') {
         return None;
     }
-    let config = argv
-        .windows(2)
-        .find(|pair| pair[0] == "--config")
-        .and_then(|pair| pair.get(1))
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+    let config = match parse_config_arg_tokens(&argv) {
+        ParsedConfigArg::Absent => None,
+        ParsedConfigArg::Present(path) => Some(path),
+        ParsedConfigArg::Unknown => return None,
+    };
     Some((PathBuf::from(target), config))
 }
 
@@ -720,6 +796,9 @@ pub fn install_systemd(exe: &Path, config_path: &Path, explicit: bool) -> Result
             message: format!("permission denied: rerun as root: {cmd}"),
         });
     }
+    // Render the unit before any install mutation so an unrenderable config
+    // path (non-UTF-8) fails without creating users or files.
+    let unit_content = systemd_unit_content(config_path)?;
     // Device steps (idempotent)
     ensure_greggd_user().map_err(|e| InstallError::Io {
         path: PathBuf::from("greggd system user/group"),
@@ -744,7 +823,6 @@ pub fn install_systemd(exe: &Path, config_path: &Path, explicit: bool) -> Result
         source: e,
     })?;
     // Write unit atomically.
-    let unit_content = systemd_unit_content(config_path);
     let unit_path = standard_systemd_unit_path();
     write_atomic_text(&unit_path, &unit_content).map_err(|e| {
         if e.kind() == io::ErrorKind::PermissionDenied {
@@ -991,23 +1069,84 @@ mod tests {
 
     #[test]
     fn systemd_unit_content_contains_hardening() {
-        let content = systemd_unit_content(&standard_systemd_config());
+        let content = systemd_unit_content(&standard_systemd_config()).unwrap();
         assert!(content.contains("ExecStart=/usr/local/bin/greggd"));
         assert!(content.contains("NoNewPrivileges"));
         assert!(content.contains("ProtectSystem"));
         assert!(content.contains("[Service]"));
         assert!(content.contains("[Unit]"));
+        assert!(content.contains("ProtectHome=true"));
+        assert!(content.contains("PrivateTmp=true"));
+        assert!(content.contains("ReadWritePaths=/etc/gregg"));
     }
     #[test]
     fn systemd_unit_renders_the_selected_config_path() {
-        let content = systemd_unit_content(Path::new("/srv/gregg/custom.toml"));
+        let content = systemd_unit_content(Path::new("/srv/gregg/custom.toml")).unwrap();
         assert!(
             content.contains("ExecStart=/usr/local/bin/greggd run --config /srv/gregg/custom.toml")
         );
         assert!(!content.contains("/etc/gregg/greggd.toml"));
         // The default spelling must still be what the packaged unit has.
         assert!(systemd_unit_content(&standard_systemd_config())
+            .unwrap()
             .contains("ExecStart=/usr/local/bin/greggd run --config /etc/gregg/greggd.toml"));
+    }
+
+    #[test]
+    fn systemd_unit_derives_hardening_from_config_path() {
+        let custom = systemd_unit_content(Path::new("/srv/gregg/custom.toml")).unwrap();
+        assert!(
+            custom.contains("ReadWritePaths=/srv/gregg /tmp"),
+            "{custom}"
+        );
+        assert!(!custom.contains("ReadWritePaths=/etc/gregg"), "{custom}");
+        assert!(custom.contains("PrivateTmp=false"), "{custom}");
+        assert!(custom.contains("ProtectHome=true"), "{custom}");
+
+        let home = systemd_unit_content(Path::new("/home/alice/greggd.toml")).unwrap();
+        assert!(home.contains("ReadWritePaths=/home/alice /tmp"), "{home}");
+        assert!(home.contains("ProtectHome=false"), "{home}");
+        assert!(!home.contains("ProtectHome=true"), "{home}");
+        assert!(home.contains("PrivateTmp=false"), "{home}");
+
+        let root_home = systemd_unit_content(Path::new("/root/.gregg/greggd.toml")).unwrap();
+        assert!(root_home.contains("ProtectHome=false"), "{root_home}");
+        assert!(
+            root_home.contains("ReadWritePaths=/root/.gregg /tmp"),
+            "{root_home}"
+        );
+
+        let spaced = systemd_unit_content(Path::new("/srv/my gregg/custom.toml")).unwrap();
+        assert!(
+            spaced.contains("ReadWritePaths=\"/srv/my gregg\" /tmp"),
+            "{spaced}"
+        );
+
+        // A config directly under /tmp needs only that directory, not a
+        // duplicate entry.
+        let under_tmp = systemd_unit_content(Path::new("/tmp/greggd.toml")).unwrap();
+        assert!(under_tmp.contains("ReadWritePaths=/tmp\n"), "{under_tmp}");
+        assert!(
+            under_tmp.contains("PrivateTmp=false"),
+            "a config under /tmp must not be hidden by a private tmpfs: {under_tmp}"
+        );
+
+        // A custom file in the standard config directory keeps the standard
+        // hardening (only ExecStart changes).
+        let standard_dir_custom =
+            systemd_unit_content(Path::new("/etc/gregg/custom.toml")).unwrap();
+        assert!(
+            standard_dir_custom.contains("ReadWritePaths=/etc/gregg"),
+            "{standard_dir_custom}"
+        );
+        assert!(
+            standard_dir_custom.contains("ProtectHome=true"),
+            "{standard_dir_custom}"
+        );
+        assert!(
+            standard_dir_custom.contains("PrivateTmp=true"),
+            "{standard_dir_custom}"
+        );
     }
 
     #[test]
@@ -1020,7 +1159,7 @@ mod tests {
                 file_norm.push('\n');
             }
             assert_eq!(
-                systemd_unit_content(&standard_systemd_config()),
+                systemd_unit_content(&standard_systemd_config()).unwrap(),
                 file_norm,
                 "embedded systemd unit must stay synchronized with packaging/systemd/greggd.service"
             );
@@ -1114,7 +1253,7 @@ mod tests {
 
     #[test]
     fn systemd_unit_runs_with_the_greggd_group() {
-        let content = systemd_unit_content(&standard_systemd_config());
+        let content = systemd_unit_content(&standard_systemd_config()).unwrap();
         assert!(content.contains("User=greggd"));
         assert!(content.contains("Group=greggd"));
     }
@@ -1145,6 +1284,52 @@ mod tests {
     }
 
     #[test]
+    fn dangling_or_empty_config_argument_is_unknown_not_default() {
+        let absent = parse_exec_start_target("ExecStart=/usr/local/bin/greggd run\n").unwrap();
+        assert_eq!(absent.1, None, "no --config token is the default form");
+        assert!(
+            parse_exec_start_target("ExecStart=/usr/local/bin/greggd run --config").is_none(),
+            "trailing --config must be Unknown/None, not default"
+        );
+        assert!(
+            parse_exec_start_target("ExecStart=/usr/local/bin/greggd run --config \"\"").is_none(),
+            "empty --config value must be Unknown/None, not default"
+        );
+        assert!(
+            parse_exec_start_target(
+                "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config ; }"
+            )
+            .is_none(),
+            "dangling --config in systemctl show must be Unknown/None"
+        );
+        assert!(
+            parse_exec_start_target(
+                "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run --config \"\" ; }"
+            )
+            .is_none(),
+            "empty --config in systemctl show must be Unknown/None"
+        );
+        let show_absent = parse_exec_start_target(
+            "{ path=/usr/local/bin/greggd ; argv[]=/usr/local/bin/greggd run ; }",
+        )
+        .unwrap();
+        assert_eq!(show_absent.1, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_unit_rejects_non_utf8_config_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let path =
+            std::path::PathBuf::from(OsString::from_vec(b"/srv/gregg/\xffcustom.toml".to_vec()));
+        let error = systemd_unit_content(&path).expect_err("non-UTF-8 must fail");
+        let message = error.to_string();
+        assert!(matches!(error, InstallError::InvalidConfigPath { .. }));
+        assert!(message.contains("UTF-8"), "{message}");
+    }
+
+    #[test]
     fn systemd_quoting_round_trips_special_paths_through_the_unit() {
         for raw in [
             "/srv/My Configs/greggd.toml",
@@ -1159,7 +1344,7 @@ mod tests {
             "/srv/ctrl\u{1}char/greggd.toml",
         ] {
             let path = PathBuf::from(raw);
-            let content = systemd_unit_content(&path);
+            let content = systemd_unit_content(&path).unwrap();
             let (target, config) = parse_exec_start_target(&content)
                 .unwrap_or_else(|| panic!("rendered unit must parse for {raw:?}: {content}"));
             assert_eq!(target, PathBuf::from("/usr/local/bin/greggd"));
@@ -1169,14 +1354,14 @@ mod tests {
                 "config round-trips for {raw:?}"
             );
         }
-        let quoted = systemd_unit_content(Path::new("/srv/100%/greggd.toml"));
+        let quoted = systemd_unit_content(Path::new("/srv/100%/greggd.toml")).unwrap();
         assert!(
             quoted.contains("%%"),
             "literal percent is doubled: {quoted}"
         );
-        let quoted = systemd_unit_content(Path::new("/srv/$HOME/greggd.toml"));
+        let quoted = systemd_unit_content(Path::new("/srv/$HOME/greggd.toml")).unwrap();
         assert!(quoted.contains("$$"), "literal dollar is doubled: {quoted}");
-        let quoted = systemd_unit_content(Path::new("/srv/ctrl\u{1}char/greggd.toml"));
+        let quoted = systemd_unit_content(Path::new("/srv/ctrl\u{1}char/greggd.toml")).unwrap();
         assert!(
             quoted.contains("\\x01"),
             "control char uses a C escape: {quoted}"

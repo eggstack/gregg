@@ -242,9 +242,9 @@ mod tests {
     #[test]
     fn a_maximum_shaped_summary_fits_the_published_summary_cap() {
         use gregg_protocol::{SchedulerJobStateV2, SchedulerJobV2, SchedulerSummaryV2};
-        // Both fields at their escaped maxima: 96 quote characters escape to
-        // 192 bytes, and 59 trailing tabs escape to a 128-byte schedule.
-        let name = "\"".repeat(96);
+        // Both fields at their escaped maxima: a unique 3-byte prefix plus 62
+        // quotes (124 escaped bytes) and one plain byte is exactly 128 escaped
+        // bytes, and 59 trailing tabs escape to a 128-byte schedule.
         let schedule = format!("0 0 * * * {}", "\t".repeat(59));
         assert_eq!(
             schedule
@@ -252,6 +252,14 @@ mod tests {
                 .map(gregg_protocol::json_escaped_len)
                 .sum::<usize>(),
             MAX_SCHEDULER_SCHEDULE_BYTES
+        );
+        let example_name = format!("{:02}-{}{}", 0, "\"".repeat(62), "x");
+        assert_eq!(
+            example_name
+                .chars()
+                .map(gregg_protocol::json_escaped_len)
+                .sum::<usize>(),
+            MAX_SCHEDULER_JOB_NAME_BYTES
         );
         let body = serde_json::to_vec(&SchedulerSummaryV2 {
             schema_version: SCHEDULER_SCHEMA_VERSION,
@@ -262,8 +270,8 @@ mod tests {
             },
             history_revision: u64::MAX,
             jobs: (0..MAX_SCHEDULER_JOBS)
-                .map(|_| SchedulerJobV2 {
-                    name: name.clone(),
+                .map(|index| SchedulerJobV2 {
+                    name: format!("{index:02}-{}{}", "\"".repeat(62), "x"),
                     schedule: schedule.clone(),
                     next_due_unix_ms: u64::MAX,
                     state: SchedulerJobStateV2::Idle,

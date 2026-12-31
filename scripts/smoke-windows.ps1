@@ -329,6 +329,23 @@ if ($funcs.Count -ne $wanted.Count) {
 foreach ($func in $funcs) {
     Invoke-Expression $func.Extent.Text
 }
+# A mapped gregg.exe cannot be replaced while the detached user-local client
+# daemon runs it: Install-VerifiedCandidate must stop that identified daemon
+# before Copy-Item, and callers must pass the stopped state through to the
+# post-copy restart.
+$installerText = Get-Content -LiteralPath $InstallPs1 -Raw
+$verifiedStart = $installerText.IndexOf('function Install-VerifiedCandidate')
+if ($verifiedStart -lt 0) {
+    throw "install.ps1 is missing Install-VerifiedCandidate"
+}
+$stopIndex = $installerText.IndexOf('daemon stop', $verifiedStart)
+$copyIndex = $installerText.IndexOf('Copy-Item -Path $Candidate', $verifiedStart)
+if ($stopIndex -lt 0 -or $copyIndex -lt 0 -or $stopIndex -gt $copyIndex) {
+    throw "install.ps1 must stop the client daemon before replacing gregg.exe"
+}
+if ($installerText -notmatch '-StoppedBeforeCopy') {
+    throw "install.ps1 must pass the pre-copy stopped state into Transition-UserLocalClientd"
+}
 $HelperCheckDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gregg-helper-check-" + [System.IO.Path]::GetRandomFileName())
 New-Item -ItemType Directory -Path $HelperCheckDir -Force | Out-Null
 try {

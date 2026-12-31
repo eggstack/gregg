@@ -124,6 +124,15 @@ struct JobState {
 struct Engine<'a> {
     configs: &'a [ScheduledJobConfig],
     states: Vec<JobState>,
+    /// Load-gate decision that admitted the job currently holding the global
+    /// child slot, keyed by configuration index.
+    ///
+    /// Kept separate from `JobState::last_gate`: while a child runs, a later
+    /// occurrence can become pending and `refresh_pending_gates` rewrites
+    /// `last_gate` with the current reading. The running row must keep
+    /// reporting the reading it was admitted under, and clearing the running
+    /// handle clears this admission gate with it.
+    admission_gate: Option<(usize, SchedulerLoadGateV2)>,
     /// Bounded history plus the published read-only snapshot. The
     /// engine owns it because it is the only thing that knows when an
     /// externally visible transition happened.
@@ -144,9 +153,15 @@ struct Launch {
     coalesced: bool,
 }
 
-/// Cached-load gate evaluation for a load-gated job: the inclusive verdict,
-/// the selected window, the observed value, and the configured threshold. A
-/// time-only job has no gate. Warming, failed, or missing load fails closed.
+/// Build the wire snapshot of one gate decision.
+fn gate_snapshot(window: &str, threshold: f32, observed: Option<f32>) -> SchedulerLoadGateV2 {
+    SchedulerLoadGateV2 {
+        window: window.to_owned(),
+        threshold,
+        observed,
+    }
+}
+
 /// Whether a retained load-gate reading currently blocks the job: the
 /// reading is missing/not ready, non-finite, or strictly above its threshold.
 fn load_gate_delays(gate: &SchedulerLoadGateV2) -> bool {
@@ -154,6 +169,9 @@ fn load_gate_delays(gate: &SchedulerLoadGateV2) -> bool {
         .is_none_or(|observed| !observed.is_finite() || observed > gate.threshold)
 }
 
+/// Cached-load gate evaluation for a load-gated job: the inclusive verdict,
+/// the selected window, the observed value, and the configured threshold. A
+/// time-only job has no gate. Warming, failed, or missing load fails closed.
 fn load_gate(
     config: &ScheduledJobConfig,
     load: LoadGateState,
@@ -213,6 +231,7 @@ impl<'a> Engine<'a> {
         Ok(Self {
             configs,
             states,
+            admission_gate: None,
             observer,
         })
     }
@@ -224,6 +243,17 @@ impl<'a> Engine<'a> {
     /// Plan-160 one-minute reconciliation wake publishes nothing when no
     /// externally visible state changed.
     async fn publish(&mut self, wall_now: DateTime<Local>, running: Option<(usize, u64)>) {
+        // The admission gate belongs to one running handle. Clear it as soon
+        // as that handle is absent or names a different job, so it can never
+        // be published for a later run or leak into a non-running row.
+        if self
+            .admission_gate
+            .as_ref()
+            .is_some_and(|(index, _)| running.map(|(active, _)| active) != Some(*index))
+        {
+            self.admission_gate = None;
+        }
+        let admission_gate = self.admission_gate.as_ref();
         let jobs: Vec<SchedulerJobV2> = self
             .states
             .iter()
@@ -239,12 +269,22 @@ impl<'a> Engine<'a> {
                 let pending = state.pending.as_ref();
                 let gate = pending.and(state.last_gate.as_ref());
                 let deferred = running_here.is_none() && gate.is_some_and(load_gate_delays);
+                // A running row names the gate that admitted it. A later
+                // pending occurrence's current reading stays in the pending
+                // gate `refresh_pending_gates` maintains for non-running rows.
+                let load = if running_here.is_some() {
+                    admission_gate
+                        .filter(|(active, _)| *active == index)
+                        .map(|(_, gate)| gate.clone())
+                } else {
+                    state.last_gate.clone()
+                };
                 SchedulerJobV2 {
                     name: config.name.clone(),
                     schedule: config.schedule.clone(),
                     next_due_unix_ms: state.next_due.timestamp_millis().max(0).unsigned_abs(),
                     state: job_state(running_here.is_some(), pending.is_some(), gate),
-                    load: state.last_gate.clone(),
+                    load,
                     pending_since_unix_ms: pending.map(|p| p.since_unix_ms),
                     // A retry time is only meaningful while a load gate is
                     // actually holding the occurrence back.
@@ -284,11 +324,7 @@ impl<'a> Engine<'a> {
             let Some((allowed, window, observed, threshold)) = load_gate(config, load) else {
                 continue;
             };
-            state.last_gate = Some(SchedulerLoadGateV2 {
-                window: window.to_owned(),
-                threshold,
-                observed,
-            });
+            state.last_gate = Some(gate_snapshot(window, threshold, observed));
             if allowed {
                 continue;
             }
@@ -340,8 +376,9 @@ impl<'a> Engine<'a> {
         config: &ScheduledJobConfig,
         load: LoadGateState,
     ) -> Option<u64> {
+        let gate = load_gate(config, load);
         let state = &mut self.states[index];
-        let load_blocked = load_gate(config, load).is_some_and(|(allowed, ..)| !allowed);
+        let load_blocked = gate.is_some_and(|(allowed, ..)| !allowed);
         let expired = load_blocked
             && state.pending.as_ref().is_some_and(|pending| {
                 now.saturating_duration_since(pending.since)
@@ -350,6 +387,11 @@ impl<'a> Engine<'a> {
         if !expired {
             return None;
         }
+        // Retain the reading that decided expiry. The pending is gone after
+        // this, so `refresh_pending_gates` will skip the job and this becomes
+        // the idle row's published `last gate` reading.
+        state.last_gate =
+            gate.map(|(_, window, observed, threshold)| gate_snapshot(window, threshold, observed));
         let pending = state.pending.take().expect("pending checked above");
         let pending_age_ms = duration_millis(now.saturating_duration_since(pending.since));
         self.observer.record_terminal(
@@ -462,15 +504,12 @@ impl<'a> Engine<'a> {
             .expect("selected candidate is pending");
         let gate = load_gate(&configs[index], load);
         // Remember the decision that let this job through, so an operator can
-        // see the load it ran under.
-        self.states[index].last_gate = gate.map(|(allowed, window, observed, threshold)| {
-            let _ = allowed;
-            SchedulerLoadGateV2 {
-                window: window.to_owned(),
-                threshold,
-                observed,
-            }
-        });
+        // see the load it ran under. It is both the job's last gate and the
+        // admission gate for the running handle that publication clears.
+        let decision =
+            gate.map(|(_, window, observed, threshold)| gate_snapshot(window, threshold, observed));
+        self.states[index].last_gate.clone_from(&decision);
+        self.admission_gate = decision.map(|gate| (index, gate));
         Ok(Some(Launch {
             index,
             pending_age: now.saturating_duration_since(pending.since),
@@ -1055,6 +1094,7 @@ impl<'a> Engine<'a> {
         Self {
             configs,
             states,
+            admission_gate: None,
             observer: SchedulerObserver::new(&names, 5, now_unix_ms(), SchedulerPublisher::empty()),
         }
     }
@@ -1566,6 +1606,138 @@ mod tests {
             job.load.as_ref().and_then(|gate| gate.observed),
             Some(1.0),
             "the gate that admitted the job is retained for the `last gate` row"
+        );
+    }
+
+    /// A running job keeps the gate that admitted it even when a later
+    /// occurrence appears under a blocking reading while the child still
+    /// holds the single global child slot.
+    #[tokio::test]
+    async fn a_running_job_keeps_its_admission_gate_when_a_later_occurrence_is_blocked() {
+        let wall = wall_time();
+        let mut config = job("gated", Some(8.0));
+        config.retry_interval_ms = Some(10_000);
+        config.max_wait_ms = Some(600_000);
+        let publisher = SchedulerPublisher::empty();
+        let mut engine =
+            Engine::new(std::slice::from_ref(&config), wall, 5, publisher.clone()).unwrap();
+        let due = engine.states[0].next_due;
+        let mono = Instant::now();
+        let launch = engine
+            .tick(due, mono, ready(1.0, 1.0, 1.0), true)
+            .unwrap()
+            .expect("an open gate launches");
+        let next_due = engine.states[0].next_due;
+        // The next civil occurrence arrives while the child still holds the
+        // slot, and the current load reading blocks it.
+        assert!(engine
+            .tick(
+                next_due,
+                mono + Duration::from_secs(30),
+                ready(9.0, 9.0, 9.0),
+                false,
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            engine.states[0]
+                .pending
+                .as_ref()
+                .expect("later occurrence pending")
+                .since,
+            mono + Duration::from_secs(30)
+        );
+        assert_eq!(
+            engine.states[0]
+                .last_gate
+                .as_ref()
+                .and_then(|gate| gate.observed),
+            Some(9.0),
+            "the pending gate carries the blocking reading"
+        );
+        let started = now_unix_ms();
+        engine
+            .publish(next_due, Some((launch.index, started)))
+            .await;
+        let publication = publisher.current().await;
+        let summary: SchedulerSummaryV2 =
+            serde_json::from_slice(&publication.summary_bytes).expect("valid summary");
+        summary.validate().expect("summary validates");
+        let row = &summary.jobs[launch.index];
+        assert_eq!(row.state, SchedulerJobStateV2::Running);
+        assert_eq!(
+            row.load.as_ref().and_then(|gate| gate.observed),
+            Some(1.0),
+            "the running row keeps the reading that admitted it"
+        );
+        assert!(row.pending_since_unix_ms.is_some());
+        assert_eq!(row.next_retry_unix_ms, None);
+
+        // Once the running handle is gone, the same state publishes the
+        // pending occurrence's current blocking reading.
+        engine.publish(next_due, None).await;
+        let publication = publisher.current().await;
+        let summary: SchedulerSummaryV2 =
+            serde_json::from_slice(&publication.summary_bytes).expect("valid summary");
+        summary.validate().expect("summary validates");
+        let row = &summary.jobs[launch.index];
+        assert_eq!(row.state, SchedulerJobStateV2::LoadHigh);
+        assert_eq!(row.load.as_ref().and_then(|gate| gate.observed), Some(9.0));
+    }
+
+    /// Expiry keeps the reading that decided it instead of the older reading
+    /// from when the occurrence first became pending.
+    #[tokio::test]
+    async fn an_expired_occurrence_publishes_the_reading_that_decided_expiry() {
+        let wall = wall_time();
+        let mut config = job("heavy", Some(1.0));
+        config.retry_interval_ms = Some(10_000);
+        config.max_wait_ms = Some(1_000);
+        let publisher = SchedulerPublisher::empty();
+        let mut engine =
+            Engine::new(std::slice::from_ref(&config), wall, 5, publisher.clone()).unwrap();
+        let due = engine.states[0].next_due;
+        let mono = Instant::now();
+        // Tick 1: due under an allowing reading while another job holds the
+        // slot, so the occurrence stays pending with that gate.
+        assert!(engine
+            .tick(due, mono, ready(0.5, 0.5, 0.5), false)
+            .unwrap()
+            .is_none());
+        assert_eq!(engine.pending_count(), 1);
+        assert_eq!(
+            engine.states[0]
+                .last_gate
+                .as_ref()
+                .and_then(|gate| gate.observed),
+            Some(0.5)
+        );
+        // Tick 2: past max_wait the reading blocks, so the occurrence expires.
+        assert!(engine
+            .tick(
+                due,
+                mono + Duration::from_secs(5),
+                ready(9.0, 9.0, 9.0),
+                false,
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(engine.pending_count(), 0);
+        engine.publish(due, None).await;
+        let publication = publisher.current().await;
+        let summary: SchedulerSummaryV2 =
+            serde_json::from_slice(&publication.summary_bytes).expect("valid summary");
+        summary.validate().expect("summary validates");
+        let row = &summary.jobs[0];
+        assert_eq!(row.state, SchedulerJobStateV2::Idle);
+        assert_eq!(
+            row.load.as_ref().and_then(|gate| gate.observed),
+            Some(9.0),
+            "the idle load_expired row names the reading that decided expiry"
+        );
+        assert_eq!(
+            row.last.as_ref().map(|last| last.outcome),
+            Some(SchedulerOutcomeV2::LoadExpired)
         );
     }
 

@@ -45,7 +45,9 @@ visible with its reason.
 ## Drive and network details
 
 Press `d` to expand drive details. When disk-I/O data is available, the view
-includes read and write rates and a daemon-provided total. Per-drive rates are
+includes read and write rates and a daemon-provided total. The detail header
+matches the active layout (full, compact, or minimal) and its column widths, so
+labels align with the values at every terminal width. Per-drive rates are
 shown only for an unambiguous device match. The aggregate is not recalculated
 from the displayed drive rows.
 
@@ -64,8 +66,10 @@ are independent and share the available vertical space.
 
 Load-gated jobs show the load observation and threshold that delayed a run,
 with the comparison (`>` or `<=`) reflecting the actual reading and threshold;
-running and idle rows label a retained gate as `start` or `last gate` so an old
-reading is not presented as current load. A missing load observation is shown
+a running row keeps the admission gate that launched it as `start load15m ...`,
+other rows label a retained gate as `last gate ...` so an old reading is not
+presented as current load, and an expired occurrence shows the reading that
+decided expiry. A missing load observation is shown
 as unavailable, never as zero. Records for
 runs that did not start a child have no fabricated duration. Older daemons that
 do not provide the scheduler routes are shown as unsupported, not offline.
@@ -88,5 +92,6 @@ Press `v` to switch between normal and condensed views. Condensed view shows one
 comparison row per system with CPU, memory, disk, and network utilization, then
 load and I/O wait when the width permits. At narrow widths, host truncation and
 layout fallbacks preserve the numeric columns. Offline rows retain their failure
-category in either view, and condensed status text is truncated to the row width
-rather than pushing the row past the terminal.
+category in either view; condensed status rows reserve a bounded identity
+budget before truncating the suffix so narrow offline rows keep distinct system
+names and their essential category without pushing the row past the terminal.

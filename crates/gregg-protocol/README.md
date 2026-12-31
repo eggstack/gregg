@@ -39,7 +39,9 @@ No runtime, HTTP, or terminal libraries are included.
 
 Semantic validation runs after serde has allocated owned strings. Callers that
 deserialize untrusted bytes directly should impose an input-size limit first;
-the protocol crate does not provide a serde-level allocation cap.
+the protocol crate does not provide a serde-level allocation cap. Scheduler job
+names and schedules are bounded in JSON-escaped bytes as well as raw UTF-8
+bytes, so a maximal valid summary serializes inside its 64 KiB body cap.
 
 Version 2 status responses use a flat `StatusPayloadV2` wrapper. Its optional
 `drives`, `cpu_frequency_hz`, `disk_io`, and `network` fields are additive;

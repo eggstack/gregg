@@ -58,6 +58,12 @@ error on every backend. Three Linux edges this crate holds that line on:
   kernel identity/architecture fields fall back to documented non-empty defaults
   on Linux and macOS. Stacked mounts on one Linux mount point keep only the
   topmost mount, and shared normalization deduplicates trimmed drive names.
+- **Text limits and counter edges are enforced at the shared boundary.**
+  Drive/interface names and display names are clipped on a UTF-8 boundary to
+  `CollectionLimits` (whitespace-only display names fall back to the hostname on
+  every backend), Linux `iowait` uses a saturating delta so a decreasing
+  counter does not reset an otherwise healthy CPU sample, and macOS declares
+  `host_page_size`'s out-parameter at Darwin's `usize` width.
 
 ## Platform support
 

@@ -447,11 +447,21 @@ impl Config {
     /// Returns [`ConfigError`] if any step fails. On failure, the
     /// temporary file is cleaned up and the original file is left intact.
     pub fn write_atomic(&self, path: &Path) -> Result<(), ConfigError> {
-        // 1. Resolve and validate the destination directory.
-        let dir = path.parent().ok_or_else(|| ConfigError::AtomicWrite {
-            path: path.to_path_buf(),
-            source: AtomicWriteError::NoParentDirectory,
-        })?;
+        // 1. Resolve and validate the destination directory. A bare relative
+        // filename has an empty parent (`Path::new("")`); normalize it to the
+        // current directory so stale cleanup, temp creation, rename, and
+        // parent sync all operate on the real directory. A path with no parent
+        // at all (such as the filesystem root) is still rejected.
+        let dir = match path.parent() {
+            Some(dir) if dir.as_os_str().is_empty() => Path::new("."),
+            Some(dir) => dir,
+            None => {
+                return Err(ConfigError::AtomicWrite {
+                    path: path.to_path_buf(),
+                    source: AtomicWriteError::NoParentDirectory,
+                });
+            }
+        };
         #[cfg(unix)]
         ensure_config_directory(dir).map_err(|e| ConfigError::AtomicWrite {
             path: path.to_path_buf(),
@@ -654,6 +664,20 @@ impl ScheduledJobConfig {
         if self.name.len() > gregg_protocol::MAX_SCHEDULER_JOB_NAME_BYTES {
             errors.push(format!(
                 "name exceeds {} UTF-8 bytes",
+                gregg_protocol::MAX_SCHEDULER_JOB_NAME_BYTES
+            ));
+        } else if self
+            .name
+            .chars()
+            .map(gregg_protocol::json_escaped_len)
+            .sum::<usize>()
+            > gregg_protocol::MAX_SCHEDULER_JOB_NAME_BYTES
+        {
+            // The wire contract bounds the JSON-escaped form; quotes and
+            // backslashes double on the wire and an unbounded escaped name
+            // would let a valid configured job overflow the summary body cap.
+            errors.push(format!(
+                "name exceeds {} JSON-escaped bytes",
                 gregg_protocol::MAX_SCHEDULER_JOB_NAME_BYTES
             ));
         }
@@ -1263,6 +1287,27 @@ mod tests {
     }
 
     #[test]
+    fn escaped_job_name_length_must_fit_the_protocol_name_bound() {
+        // 65 quotes are 65 raw bytes but escape to 130 wire bytes.
+        let mut config = Config::default();
+        config.jobs = vec![test_job(&"\"".repeat(65))];
+        let text = config
+            .validate()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("JSON-escaped bytes"),
+            "expected escaped name bound violation, got {text:?}"
+        );
+
+        // 64 quotes are exactly 128 escaped bytes and remain valid.
+        config.jobs = vec![test_job(&"\"".repeat(64))];
+        assert_eq!(config.validate(), []);
+    }
+
+    #[test]
     fn every_scheduler_bound_and_load_relationship_is_enforced() {
         let mut config = Config::default();
         let mut job = test_job(&"n".repeat(MAX_JOB_NAME_CHARS + 1));
@@ -1862,6 +1907,38 @@ unknown_field = "oops"
             }) => {}
             other => panic!("expected NoParentDirectory, got {other:?}"),
         }
+    }
+
+    /// Restores the process working directory when dropped, so a panic in the
+    /// relative-path test cannot leak its temp cwd to other tests.
+    struct CwdRestore(PathBuf);
+
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn write_atomic_accepts_a_bare_relative_filename() {
+        let dir = std::env::temp_dir().join("greggd_test_relative_write");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let previous = std::env::current_dir().unwrap();
+        {
+            let _lock = CWD_LOCK.lock().unwrap();
+            std::env::set_current_dir(&dir).unwrap();
+            let _restore = CwdRestore(previous);
+            let config = Config {
+                name: "relative-write".to_owned(),
+                ..Config::default()
+            };
+            config.write_atomic(Path::new("relative.toml")).unwrap();
+            assert_eq!(Config::load(&dir.join("relative.toml")).unwrap(), config);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

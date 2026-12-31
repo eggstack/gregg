@@ -38,10 +38,16 @@ pub const MAX_SCHEDULER_OUTPUT_BYTES: usize = 1024;
 /// has room to keep useful tail text after replacing invalid sequences.
 pub const MAX_SCHEDULER_OUTPUT_TEXT_BYTES: usize = 512;
 
-/// Maximum UTF-8 byte length of a scheduler job name.
+/// Maximum JSON-escaped UTF-8 byte length of a scheduler job name.
+///
+/// Bounded in the JSON-escaped form that reaches the wire, so quotes,
+/// backslashes, and control characters cannot multiply past the summary body
+/// cap. Non-ASCII text passes through `serde_json` unchanged.
 pub const MAX_SCHEDULER_JOB_NAME_BYTES: usize = 128;
 
-/// Maximum UTF-8 byte length of a configured schedule string.
+/// Maximum JSON-escaped UTF-8 byte length of a configured schedule string.
+///
+/// Bounded in the JSON-escaped form for the same reason as the job name.
 pub const MAX_SCHEDULER_SCHEDULE_BYTES: usize = 128;
 
 /// Maximum response body Gregg's remote history client accepts.
@@ -55,8 +61,10 @@ pub const MAX_SCHEDULER_HISTORY_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum response body Gregg's remote scheduler-summary client accepts.
 ///
 /// A summary carries no command output: at most 64 jobs of a few bounded
-/// scalar fields. 64 KiB is orders of magnitude above that shape and is the
-/// same order as the existing v2 status payload cap.
+/// scalar fields. Names and schedules are each bounded to
+/// [`MAX_SCHEDULER_JOB_NAME_BYTES`] / [`MAX_SCHEDULER_SCHEDULE_BYTES`] in
+/// **JSON-escaped** bytes, so the serialized maximum stays under 64 KiB by
+/// construction and the cap is the same order as the v2 status payload cap.
 pub const MAX_SCHEDULER_SUMMARY_BODY_BYTES: usize = 64 * 1024;
 
 /// Hard deserialization bound for the per-job record list.

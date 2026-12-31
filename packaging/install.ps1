@@ -157,6 +157,7 @@ function Install-VerifiedCandidate {
         [string]$ExistingVersion
     )
 
+    $clientDaemonWasStopped = $false
     New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
     if ($Program -eq "greggd") {
         $ProgramDataDir = Join-Path $env:ProgramData "gregg"
@@ -194,7 +195,31 @@ stale_after_ms = 10000
         }
     }
 
-    Copy-Item -Path $Candidate -Destination $DestPath -Force
+    # A detached user-local client daemon maps this executable on Windows, so
+    # stop the positively identified daemon from the existing image before
+    # replacing the path, then relaunch it from the new image after the copy.
+    if ($Program -eq "gregg" -and -not $IsAdmin -and $Scope -eq "replace" -and (Test-Path -LiteralPath $DestPath -PathType Leaf)) {
+        & $DestPath daemon status *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & $DestPath daemon stop
+            if ($LASTEXITCODE -ne 0) {
+                throw "client-daemon stop was not confirmed; binary not replaced. Retry: `"$DestPath`" daemon stop"
+            }
+            $clientDaemonWasStopped = $true
+        }
+    }
+
+    try {
+        Copy-Item -Path $Candidate -Destination $DestPath -Force
+    } catch {
+        if ($clientDaemonWasStopped) {
+            & $DestPath daemon restart
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "binary replacement failed and the previous client daemon could not be restarted. Retry: `"$DestPath`" daemon restart"
+            }
+        }
+        throw
+    }
     if ($Scope -eq "replace") {
         $NewVersion = Get-ExistingVersion -DestPath $DestPath
         Write-Host "Updated $Program at $DestPath ($ExistingVersion -> $NewVersion)"
@@ -245,6 +270,7 @@ stale_after_ms = 10000
     if (-not (Test-OnPath $DestDir)) {
         Write-Host "note: $DestDir is not in PATH; add it to your PATH or use the full path." -ForegroundColor Yellow
     }
+    return $clientDaemonWasStopped
 }
 
 function Invoke-CargoFallback {
@@ -306,12 +332,12 @@ function Invoke-CargoFallback {
 
         $DestDir = Get-DestDir -Program $Program -IsAdmin $IsAdmin
         $DestPath = Join-Path $DestDir "$Program.exe"
-        Install-VerifiedCandidate -Program $Program -Candidate $Staged -DestPath $DestPath -DestDir $DestDir -Scope $Scope -ExistingVersion $ExistingVersion
+        $clientDaemonWasStopped = Install-VerifiedCandidate -Program $Program -Candidate $Staged -DestPath $DestPath -DestDir $DestDir -Scope $Scope -ExistingVersion $ExistingVersion
         if ($Program -eq "gregg") {
             # Staged Cargo and prebuilt candidates share this finalization path;
             # without the transition a same-scope replacement registered a
             # startup entry for the new image while the old daemon kept running.
-            Transition-UserLocalClientd -DestPath $DestPath -Scope $Scope -IsAdmin $IsAdmin
+            Transition-UserLocalClientd -DestPath $DestPath -Scope $Scope -IsAdmin $IsAdmin -StoppedBeforeCopy $clientDaemonWasStopped
             Register-UserLocalClientdStartup -DestPath $DestPath -IsAdmin $IsAdmin
         }
     } finally {
@@ -358,11 +384,19 @@ function Register-UserLocalClientdStartup {
 }
 
 function Transition-UserLocalClientd {
-    param([string]$DestPath, [string]$Scope, [bool]$IsAdmin)
+    param([string]$DestPath, [string]$Scope, [bool]$IsAdmin, [bool]$StoppedBeforeCopy)
 
     if ($IsAdmin) { return }
     if ($Scope -ne "replace") { return }
     if (-not $DestPath) { return }
+
+    if ($StoppedBeforeCopy) {
+        & $DestPath daemon restart
+        if ($LASTEXITCODE -ne 0) {
+            throw "binary updated; client-daemon transition failed: restart did not complete. Retry: `"$DestPath`" daemon restart"
+        }
+        return
+    }
 
     & $DestPath daemon status *> $null
     if ($LASTEXITCODE -ne 0) { return }
@@ -502,13 +536,13 @@ function Install-Program {
         # Do not install an unverified partial download — verification done.
         # Prebuilt and staged-Cargo candidates share the same replacement and
         # daemon post-install finalization path.
-        Install-VerifiedCandidate -Program $Program -Candidate $Candidate -DestPath $DestPath -DestDir $DestDir -Scope $Scope -ExistingVersion $ExistingVersion
+        $clientDaemonWasStopped = Install-VerifiedCandidate -Program $Program -Candidate $Candidate -DestPath $DestPath -DestDir $DestDir -Scope $Scope -ExistingVersion $ExistingVersion
         # Plan 165: the client daemon runs from this very executable, so a
         # same-scope replacement transitions the identified daemon before a
         # startup entry is registered that would otherwise still point at the
         # old image.
         if ($Program -eq "gregg") {
-            Transition-UserLocalClientd -DestPath $DestPath -Scope $Scope -IsAdmin $IsAdmin
+            Transition-UserLocalClientd -DestPath $DestPath -Scope $Scope -IsAdmin $IsAdmin -StoppedBeforeCopy $clientDaemonWasStopped
             Register-UserLocalClientdStartup -DestPath $DestPath -IsAdmin $IsAdmin
         }
     } finally {

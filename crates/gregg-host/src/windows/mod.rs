@@ -326,7 +326,7 @@ impl<S: WindowsSource + Clone + 'static> HostCollector for WindowsCollector<S> {
             )
         })?;
 
-        Ok(HostSample {
+        let mut sample = HostSample {
             logical_cores: self.logical_cores,
             cpu_usage_pct: Some(cpu.usage_pct),
             cpu_iowait_pct: None,
@@ -346,7 +346,9 @@ impl<S: WindowsSource + Clone + 'static> HostCollector for WindowsCollector<S> {
             cpu_frequency_hz: self.source.cpu_frequency_hz().ok().flatten(),
             disk_io: self.collect_disk_io(now),
             network: self.collect_network(now),
-        })
+        };
+        sample.clamp_metric_text(&self.limits);
+        Ok(sample)
     }
 
     fn capabilities(&self) -> HostCapabilities {

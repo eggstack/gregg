@@ -43,12 +43,18 @@ backward elapsed time, and identity disappearance/reappearance all establish a
 fresh baseline. Rates never use the nominal sampler interval. Per-device and per-interface
 rates and capacities are clamped into the wire bounds (`MAX_RATE_BYTES_PER_SEC`,
 `MAX_CAPACITY_BITS_PER_SEC`), and a zero capacity is unknown (`None`) rather
-than a measured zero.
+than a measured zero. Every collector calls `HostSample::clamp_metric_text`
+before publishing, so disk-I/O and network identifiers/names stay within
+`CollectionLimits` byte bounds (UTF-8-boundary clipping, with blank or
+duplicate clipped identities omitted; aggregate accounting is unchanged).
 
 Identity fields are never empty: Linux treats empty or whitespace-only
 `/proc/sys/kernel/*` and architecture content as absent and falls back to the
 documented defaults (`Linux`, `unknown`), and macOS substitutes non-empty
 fallbacks for empty native hostname, OS, kernel, and architecture fields.
+Linux and Windows also fall back to the hostname when the configured display
+name is blank after trimming; Windows trims before clipping so a long
+whitespace prefix cannot consume the 128-byte budget.
 
 ### CollectError taxonomy
 
@@ -121,11 +127,13 @@ usage_pct = delta(busy) / delta(total) * 100
 ```
 
 Guest counters are excluded from both busy and total to avoid double-counting.
-A missing aggregate `cpu ` row is a parse error rather than an empty sample, and
-every stored per-field counter (`user`, `nice`, `system`, `idle`, `iowait`,
-`irq`, `softirq`, `steal`) is checked for a decrease before the aggregate
-deltas, so a decrease masked by the busy/total sum cannot produce a bogus
-percentage.
+A missing aggregate `cpu ` row is a parse error rather than an empty sample.
+Every strict per-field counter (`user`, `nice`, `system`, `idle`, `irq`,
+`softirq`, `steal`) is checked for a decrease before the aggregate deltas, so
+a decrease masked by the busy/total sum cannot produce a bogus percentage.
+Linux documents `iowait` as non-monotonic, so it is excluded from the strict
+check and its delta saturates at zero; the total delta is reconstructed from
+the per-field deltas so one `iowait` dip cannot discard a healthy CPU sample.
 
 ### Memory (`/proc/meminfo`)
 
@@ -269,10 +277,11 @@ genuine `SwapTotal: 0` is a real reading and still yields the zero sample.
 - `mach_host_self()` — RAII `HostPort` wrapper
 - `host_statistics()` — `HOST_CPU_LOAD_INFO` (CPU ticks)
 - `host_statistics64()` — `HOST_VM_INFO64` (VM page counts)
-- `host_page_size()` — page size. Its out-parameter is a `vm_size_t *`, which
-  is a 32-bit `unsigned int`, not a pointer-sized integer: declaring it wider
-  would make the kernel write four bytes past the end of the value. A reported
-  zero is treated as unavailable rather than divided by.
+- `host_page_size()` — page size. Its out-parameter is a `vm_size_t *`,
+  which on Darwin is `uintptr_t` and therefore pointer-sized (`usize` on
+  modern LP64 macOS). Declaring it narrower would let the kernel overwrite
+  adjacent stack memory. The returned value is bounds-converted to `u64`; a
+  reported zero is treated as unavailable rather than divided by.
 - `sysctlbyname()` — kernel parameters
 - `getloadavg()` — load averages
 - `libc::getmntinfo` with `libc::statfs` — mounted filesystems (libc owns the

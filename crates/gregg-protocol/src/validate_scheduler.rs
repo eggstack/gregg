@@ -58,7 +58,7 @@ pub enum ViolationKindScheduler {
         /// Documented maximum.
         max: usize,
     },
-    /// A text field exceeded its byte bound.
+    /// A text field exceeded its JSON-escaped byte bound.
     FieldTooLong {
         /// Byte length found.
         len: usize,
@@ -189,12 +189,14 @@ fn check_text(
     value: &str,
     max: usize,
 ) {
-    if value.len() > max {
+    // Bound the JSON-escaped form: that is what actually reaches the wire, so
+    // a name or schedule full of quotes or control characters cannot multiply
+    // past the summary body cap. Non-ASCII text passes through serde_json
+    // unchanged, so escaped length is never smaller than raw length.
+    let escaped = text_escaped_len(value);
+    if escaped > max {
         violations.push(ValidationViolationScheduler::new(
-            ViolationKindScheduler::FieldTooLong {
-                len: value.len(),
-                max,
-            },
+            ViolationKindScheduler::FieldTooLong { len: escaped, max },
             field,
         ));
     }
@@ -695,7 +697,7 @@ mod tests {
     #![allow(clippy::float_cmp)]
 
     use super::*;
-    use crate::scheduler::{SchedulerEpochV2, SchedulerOutputV2};
+    use crate::scheduler::{SchedulerEpochV2, SchedulerOutputV2, MAX_SCHEDULER_SUMMARY_BODY_BYTES};
 
     const START: u64 = 1_700_000_000_000;
 
@@ -1012,6 +1014,104 @@ mod tests {
         // A one-byte name stays valid: this is a non-empty rule, not a
         // minimum-length rule.
         assert!(summary(vec![job("a")]).validate().is_ok());
+    }
+
+    #[test]
+    fn escaped_name_and_schedule_bounds_are_enforced() {
+        // 65 quotes are only 65 raw bytes but escape to 130 wire bytes.
+        let over_name = "\"".repeat(65);
+        assert!(over_name.len() <= MAX_SCHEDULER_JOB_NAME_BYTES);
+        assert_eq!(text_escaped_len(&over_name), 130);
+        let violations = summary(vec![job(&over_name)])
+            .validate()
+            .expect_err("over-escaped summary name rejected");
+        assert!(
+            violations.iter().any(|v| matches!(
+                v.kind,
+                ViolationKindScheduler::FieldTooLong { len: 130, max }
+                    if max == MAX_SCHEDULER_JOB_NAME_BYTES
+            ) && v.field == "jobs.0.name"),
+            "{violations:?}"
+        );
+
+        // The history route applies the same escaped bound to job names.
+        let violations = history(&over_name, vec![run(SchedulerOutcomeV2::Success, 1)])
+            .validate()
+            .expect_err("over-escaped history name rejected");
+        assert!(violations.iter().any(|v| v.field == "jobs.0.name"));
+
+        // Exactly 128 escaped bytes is accepted for both fields.
+        let exact_name = format!("{}{}", "\"".repeat(63), "xx");
+        let mut exact = job(&exact_name);
+        exact.schedule = format!("0 0 * * * {}", "	".repeat(59));
+        assert_eq!(text_escaped_len(&exact.name), MAX_SCHEDULER_JOB_NAME_BYTES);
+        assert_eq!(
+            text_escaped_len(&exact.schedule),
+            MAX_SCHEDULER_SCHEDULE_BYTES
+        );
+        assert!(summary(vec![exact]).validate().is_ok());
+
+        let mut over_schedule = job(&exact_name);
+        over_schedule.schedule = format!("0 0 * * * {}	", "	".repeat(59));
+        let violations = summary(vec![over_schedule])
+            .validate()
+            .expect_err("over-escaped schedule rejected");
+        assert!(violations.iter().any(|v| v.field == "jobs.0.schedule"));
+    }
+
+    #[test]
+    fn maximal_valid_summary_serializes_inside_the_body_budget() {
+        let schedule = format!("0 0 * * * {}", "	".repeat(59));
+        assert_eq!(text_escaped_len(&schedule), MAX_SCHEDULER_SCHEDULE_BYTES);
+        let jobs: Vec<SchedulerJobV2> = (0..MAX_SCHEDULER_JOBS)
+            .map(|index| {
+                // A unique 3-byte prefix plus 62 quotes (124 escaped bytes)
+                // and one plain byte reaches exactly 128 escaped bytes.
+                let name = format!("{index:02}-{}{}", "\"".repeat(62), "x");
+                assert_eq!(text_escaped_len(&name), MAX_SCHEDULER_JOB_NAME_BYTES);
+                SchedulerJobV2 {
+                    name,
+                    schedule: schedule.clone(),
+                    next_due_unix_ms: MAX_TIMESTAMP_UNIX_MS,
+                    state: SchedulerJobStateV2::LoadHigh,
+                    load: Some(SchedulerLoadGateV2 {
+                        window: "15m".to_owned(),
+                        threshold: 0.0,
+                        observed: Some(f32::MAX),
+                    }),
+                    pending_since_unix_ms: Some(MAX_TIMESTAMP_UNIX_MS),
+                    next_retry_unix_ms: Some(MAX_TIMESTAMP_UNIX_MS),
+                    running_since_unix_ms: None,
+                    last: Some(SchedulerRunSummaryV2 {
+                        sequence: u64::MAX,
+                        scheduled_unix_ms: MAX_TIMESTAMP_UNIX_MS,
+                        finished_unix_ms: MAX_TIMESTAMP_UNIX_MS,
+                        outcome: SchedulerOutcomeV2::Success,
+                        exit_code: Some(i32::MIN),
+                        signal: None,
+                        duration_ms: Some(u64::MAX),
+                        delay_ms: u64::MAX,
+                        coalesced: true,
+                    }),
+                }
+            })
+            .collect();
+        let document = SchedulerSummaryV2 {
+            schema_version: SCHEMA_VERSION_V2,
+            generated_at_unix_ms: MAX_TIMESTAMP_UNIX_MS,
+            epoch: SchedulerEpochV2 {
+                started_at_unix_ms: MAX_TIMESTAMP_UNIX_MS,
+                nonce: u64::MAX,
+            },
+            history_revision: u64::MAX,
+            jobs,
+        };
+        document.validate().expect("maximal summary is valid");
+        let measured = serde_json::to_vec(&document).expect("serializes").len();
+        assert!(
+            measured < MAX_SCHEDULER_SUMMARY_BODY_BYTES,
+            "maximal summary is {measured} B against the {MAX_SCHEDULER_SUMMARY_BODY_BYTES} B cap"
+        );
     }
 
     #[test]
