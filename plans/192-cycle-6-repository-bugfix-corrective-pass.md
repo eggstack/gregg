@@ -390,3 +390,48 @@ PowerShell checks (including the new static `install.ps1`/`smoke-windows.ps1`
 assertion), and a live systemd round-trip were not run locally; the shell tests
 ran through `bash` and the Python tests through `python3 -m unittest`.
 
+## Merged verification addendum
+
+After the cycle-6 implementation and closure were committed locally, pushing
+was rejected because `origin/main` had advanced to `ff06231` with the separate
+tray/GUI forward-port (Plan 193, `apps/gregg-gui`, eggserve 0.5.4 /
+eggserve-primitives 0.2.6). `origin/main` was merged into the cycle-6 history
+at merge commit `1fec3c1da8141f4fabcd23af006b1bdfb1dcd225` (parents
+`0cff276` and `ff06231`), preserving the 42 cycle-6 fixes on the new baseline.
+
+Merge conflicts and their resolutions:
+
+- `crates/gregg-host/src/freebsd/tests.rs`: kept the remote generation
+  assertion together with the F37 `.records`/monotonic/write-advance test
+  updates.
+- `crates/gregg/src/clientd/daemon.rs`: combined the remote
+  `finish_frontend_shutdown` helper with F33 — the Unix path drains queued
+  control acks, writes `FrontendFrame::ShuttingDown`, and flushes for
+  handshaken frontends; the non-Unix path keeps the remote no-write behavior.
+  All four call sites pass `&mut ack_rx`.
+
+Verification re-run on the merged tree `1fec3c1`:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1084 passed / 2 ignored, gregg main 8, gregg lock_helper 0, gregg-host 62,
+  gregg-protocol 131 + 62 integration, gregg-update 58, greggd lib 607, greggd
+  main 3, installer rerun / linux collector / schedule validation 1 each,
+  windows_smoke 0; 0 failed).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=121 fail=0`.
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 50 tests
+  passed.
+
+The same local verification limits apply (Linux `aarch64` host; Windows/macOS/
+FreeBSD cfg-gated code source-verified only; no `shellcheck`, `pytest`,
+`pwsh`, or systemd bus locally). Plan 193 remains a separate in-progress plan
+and is not folded into Plan 192's scope.
+
