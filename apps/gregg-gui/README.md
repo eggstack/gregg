@@ -7,6 +7,8 @@ Current lifecycle: the tray click, Esc and explicit close use the same dismissal
 On macOS, a tray click samples the cursor at callback time, selects its actual screen, and uses the screen's visible frame in logical points. This is a click-relative approximation, not the native icon rectangle. The notch follows the sampled click, clamped within the panel. Display/work-area changes discard the saved click and fall back to the current monitor. A deliberate drag saves a relative offset; the conditional Reset control clears it and returns to the default anchor. Windows and Linux retain the documented approximate monitor-corner fallback (Wayland may leave placement to the compositor). Native click, mixed-DPI desktop and full-screen menu-bar acceptance remain pending.
 
 
+The compact pulldown groups view and host actions from utilities in two short rows. Its header identifies the current daemon state: Live means an attached daemon has supplied a current snapshot, not that every host is healthy. Offline snapshots are labelled Last known fleet; a new attachment waiting for data never shows the previous attachment’s host cards. Tab navigates the action links, Enter or Space activates the focused action, F5 reloads configuration and Esc dismisses the pulldown.
+
 A desktop GUI for Gregg, built on [Slint](https://slint.dev), that attaches to
 the same per-config client daemon the TUI attaches to. It is a **second way to
 look at the fleet**, not a second poller: both frontends share one poll

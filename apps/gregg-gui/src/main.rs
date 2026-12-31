@@ -1616,7 +1616,14 @@ fn empty_detail_section() -> DetailSection {
 /// appears, and it is the only caller that does not already have a model.
 fn content_from_state(state: &UiState, panel: &Pulldown) -> placement::Content {
     let Some(snapshot) = state.snapshot.as_ref() else {
-        return placement::Content::default();
+        return placement::Content {
+            about: !panel.get_about_text().is_empty(),
+            status: !panel.get_status_text().is_empty(),
+            message: !panel.get_panel_message().is_empty(),
+            warning: !panel.get_tray_warning().is_empty(),
+            form: !state.view_mode.is_panel(),
+            ..placement::Content::default()
+        };
     };
     let model = model::project(snapshot, &state.selection, &state.connection, now_unix_ms());
     content_for(state, panel, &model)
@@ -1917,12 +1924,27 @@ fn render_panel(state: &mut UiState, panel: Option<&slint::Weak<Pulldown>>) {
         return;
     };
 
+    let (badge, live) = panel_connection_badge(&state.connection, state.snapshot.is_some());
+    panel.set_connection_badge(badge.into());
+    panel.set_connection_live(live);
     let model: Option<GuiViewModel> = state.snapshot.as_ref().map(|snapshot| {
         model::project(snapshot, &state.selection, &state.connection, now_unix_ms())
     });
 
     let Some(model) = model else {
         panel.set_status_text(SharedString::from(connection_text(&state.connection)));
+        panel.set_fleet_summary(SharedString::new());
+        panel.set_hosts(slint::ModelRc::default());
+        panel.set_detail_host(empty_fleet_host());
+        panel.set_detail_sections(slint::ModelRc::default());
+        panel.set_jobs(slint::ModelRc::default());
+        panel.set_cron_records(SharedString::new());
+        panel.set_eggpool_section(empty_detail_section());
+        panel.set_eggpool_height(0.0);
+        panel.set_selected_host_id(SharedString::new());
+        let content = content_from_state(state, &panel);
+        panel.set_pane_box_height(placement::box_height(&content));
+        resize_panel(state, &panel, &content);
         return;
     };
 
@@ -1994,7 +2016,11 @@ fn render_panel(state: &mut UiState, panel: Option<&slint::Weak<Pulldown>>) {
         .unwrap_or_default();
     panel.set_cron_records(records.into());
 
-    panel.set_fleet_summary(model.tray_summary.clone().into());
+    panel.set_fleet_summary(if live {
+        model.tray_summary.clone().into()
+    } else {
+        "Last known fleet".into()
+    });
     panel.set_status_text(SharedString::from(connection_text(&state.connection)));
 
     // The selected host's own actions are in the pulldown, aimed at the
@@ -2087,12 +2113,20 @@ fn resize_panel(state: &mut UiState, panel: &Pulldown, content: &placement::Cont
     update_panel_pointer(state, panel, size.width);
 }
 
-/// The connection state, in one line.
-///
-/// A healthy attachment says nothing: there is nothing to report, and a line
-/// that reports nothing is chrome. The daemon's identity is not reported
-/// either — it is a hash that means nothing to an operator looking at a
-/// pulldown.
+fn panel_connection_badge(
+    connection: &ConnectionState,
+    has_snapshot: bool,
+) -> (&'static str, bool) {
+    match connection {
+        ConnectionState::Connected { .. } if has_snapshot => ("Live", true),
+        ConnectionState::Connected { .. } => ("Waiting", false),
+        ConnectionState::Connecting => ("Connecting", false),
+        ConnectionState::Disconnected { .. } => ("Offline", false),
+        ConnectionState::Incompatible { .. } => ("Incompatible", false),
+    }
+}
+
+/// Additional diagnostic for non-live attachment states.
 fn connection_text(connection: &ConnectionState) -> String {
     match connection {
         ConnectionState::Connecting => "connecting to the client daemon…".to_owned(),
@@ -2360,6 +2394,182 @@ mod tests {
             1,
             "one place asks to remove a host"
         );
+    }
+
+    #[test]
+    fn software_panel_drops_previous_attachment_cards() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, WindowAdapter};
+        use slint::Model;
+        use std::rc::Rc;
+
+        struct TestPlatform(Rc<MinimalSoftwareWindow>);
+        impl Platform for TestPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(TestPlatform(window.clone()))).unwrap();
+        let panel = Pulldown::new().unwrap();
+        panel.show().unwrap();
+        window.set_size(slint::PhysicalSize::new(412, 320));
+        let mut fixture = document(42, 2);
+        for (index, system) in fixture.systems.iter_mut().enumerate() {
+            let payload = gregg_protocol::test_support::LinuxSnapshotV2Builder::default()
+                .usage_pct(if index == 0 { 32.0 } else { 68.0 })
+                .build_payload();
+            system.latest = Some(gregg::normalized::NormalizedSnapshot::from_v2_payload(
+                &payload,
+            ));
+            system.configured_name = Some(
+                if index == 0 {
+                    "Build host"
+                } else {
+                    "Storage host"
+                }
+                .into(),
+            );
+        }
+        let mut state = UiState {
+            connection: ConnectionState::Connected {
+                protocol_version: 1,
+                daemon_id: "fixture-a".into(),
+            },
+            snapshot: Some(Box::new(fixture)),
+            ..UiState::default()
+        };
+        state.selection.selected_id = Some(state.snapshot.as_ref().unwrap().systems[0].id.clone());
+
+        render_panel(&mut state, Some(&panel.as_weak()));
+        assert_eq!(panel.get_hosts().row_count(), 2);
+        assert_eq!(panel.get_connection_badge().as_str(), "Live");
+        let selection = state.selection.selected_id.clone();
+        // Force each palette only in the software test; the app follows the OS.
+        use slint::private_unstable_api::re_exports::ColorScheme;
+        let mut light = Vec::new();
+        for (scheme, capture) in [
+            (ColorScheme::Light, "GREGG_TEST_CAPTURE_PPM"),
+            (ColorScheme::Dark, "GREGG_TEST_CAPTURE_DARK_PPM"),
+        ] {
+            panel.global::<Palette>().set_color_scheme(scheme);
+            let mut pixels = vec![slint::Rgb8Pixel::default(); 412 * 320];
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 412);
+            }));
+            assert!(pixels.windows(2).any(|pair| pair[0] != pair[1]));
+            if scheme == ColorScheme::Light {
+                light = pixels.clone();
+            } else {
+                assert_ne!(
+                    pixels, light,
+                    "light and dark palettes must render differently"
+                );
+            }
+            if let Ok(path) = std::env::var(capture) {
+                use std::io::Write;
+                let mut f = std::fs::File::create(path).unwrap();
+                f.write_all(b"P6\n412 320\n255\n").unwrap();
+                for pixel in pixels {
+                    f.write_all(&[pixel.r, pixel.g, pixel.b]).unwrap();
+                }
+            }
+        }
+
+        state.connection = ConnectionState::Disconnected {
+            reason: "EOF".into(),
+        };
+        render_panel(&mut state, Some(&panel.as_weak()));
+        assert_eq!(panel.get_hosts().row_count(), 2);
+        assert_eq!(panel.get_fleet_summary().as_str(), "Last known fleet");
+        assert_eq!(panel.get_connection_badge().as_str(), "Offline");
+
+        state.connection = ConnectionState::Connected {
+            protocol_version: 1,
+            daemon_id: "fixture-b".into(),
+        };
+        state.snapshot = None;
+        render_panel(&mut state, Some(&panel.as_weak()));
+        assert_eq!(panel.get_hosts().row_count(), 0);
+        assert!(panel.get_selected_host_id().is_empty());
+        assert!(panel.get_fleet_summary().is_empty());
+        assert!(panel.get_detail_host().id.is_empty());
+        assert_eq!(panel.get_connection_badge().as_str(), "Waiting");
+        assert_eq!(state.selection.selected_id, selection);
+
+        let reloads = Rc::new(std::cell::Cell::new(0));
+        let observed = reloads.clone();
+        panel.on_refresh_requested(move || observed.set(observed.get() + 1));
+        panel.invoke_take_focus();
+        panel
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                text: slint::platform::Key::F5.into(),
+            });
+        assert_eq!(reloads.get(), 1);
+
+        let adds = Rc::new(std::cell::Cell::new(0));
+        let observed = adds.clone();
+        panel.on_add_host_requested(move || observed.set(observed.get() + 1));
+        let losses = Rc::new(std::cell::Cell::new(0));
+        let observed = losses.clone();
+        panel.on_focus_left(move || observed.set(observed.get() + 1));
+        for _ in 0..12 {
+            panel
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                    text: slint::platform::Key::Tab.into(),
+                });
+            assert!(
+                panel.get_holds_focus(),
+                "tab traversal must not dismiss the panel"
+            );
+            panel
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                    text: slint::platform::Key::Return.into(),
+                });
+            if adds.get() > 0 {
+                break;
+            }
+        }
+        assert!(
+            adds.get() > 0,
+            "the Add host action is reachable by keyboard"
+        );
+        assert_eq!(losses.get(), 0);
+    }
+
+    #[test]
+    fn live_badge_requires_both_attachment_and_current_snapshot() {
+        let connected = ConnectionState::Connected {
+            protocol_version: 3,
+            daemon_id: "test".to_owned(),
+        };
+        assert_eq!(
+            panel_connection_badge(&connected, false),
+            ("Waiting", false)
+        );
+        assert_eq!(panel_connection_badge(&connected, true), ("Live", true));
+        for (state, label) in [
+            (ConnectionState::Connecting, "Connecting"),
+            (
+                ConnectionState::Disconnected {
+                    reason: "lost".into(),
+                },
+                "Offline",
+            ),
+            (
+                ConnectionState::Incompatible {
+                    reason: "version".into(),
+                },
+                "Incompatible",
+            ),
+        ] {
+            assert_eq!(panel_connection_badge(&state, false), (label, false));
+            assert_eq!(panel_connection_badge(&state, true), (label, false));
+        }
     }
 
     #[test]

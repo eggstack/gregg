@@ -1482,4 +1482,6 @@ Plans 010-035 describing retired staged release/evidence work remain archived un
 
 [Plan 193: tray frontend forward-port](193-tray-frontend-forward-port.md) — in progress; original GUI branch evidence is historical, current main keeps Plans 187–191.
 
+[Plan 194: compact tray visual refinement](194-compact-tray-visual-refinement.md) — in progress, following the integrated tray frontend.
+
 [Plan 195: dedicated GUI bridge runtime](195-gui-bridge-runtime.md) — in progress; native qualification and resource measurements pending.
