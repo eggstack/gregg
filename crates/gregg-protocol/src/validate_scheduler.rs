@@ -86,6 +86,11 @@ pub enum ViolationKindScheduler {
     /// `running_since_unix_ms` was missing for a `running` row or present
     /// for a row that was not running.
     RunningTimestampMismatch,
+    /// `pending_since_unix_ms` contradicted the published state: an `idle`
+    /// row carried one, or a slot-waiting/load-deferred row omitted it. A
+    /// `running` row may carry either value depending on whether a later
+    /// occurrence is already pending.
+    PendingTimestampMismatch,
     /// `exit_code` or `signal` was present for an outcome that never ran a
     /// child.
     StatusWithoutChild {
@@ -151,6 +156,9 @@ impl fmt::Display for ViolationKindScheduler {
             Self::RunningTimestampMismatch => {
                 f.write_str("running_since_unix_ms must be present exactly when the job is running")
             }
+            Self::PendingTimestampMismatch => f.write_str(
+                "pending_since_unix_ms must be present while pending and absent when idle",
+            ),
             Self::StatusWithoutChild { outcome } => write!(
                 f,
                 "child exit status is not meaningful for outcome {outcome:?}"
@@ -432,6 +440,21 @@ fn check_job_state(
         violations.push(ValidationViolationScheduler::new(
             ViolationKindScheduler::RunningTimestampMismatch,
             format!("{field}.running_since_unix_ms"),
+        ));
+    }
+    let pending_required = matches!(
+        job.state,
+        SchedulerJobStateV2::WaitingForSlot
+            | SchedulerJobStateV2::LoadHigh
+            | SchedulerJobStateV2::LoadUnavailable
+    );
+    let pending_mismatch = (job.state == SchedulerJobStateV2::Idle
+        && job.pending_since_unix_ms.is_some())
+        || (pending_required && job.pending_since_unix_ms.is_none());
+    if pending_mismatch {
+        violations.push(ValidationViolationScheduler::new(
+            ViolationKindScheduler::PendingTimestampMismatch,
+            format!("{field}.pending_since_unix_ms"),
         ));
     }
     let deferred = matches!(
@@ -895,6 +918,7 @@ mod tests {
     fn load_unavailable_may_not_carry_an_observed_reading() {
         let mut entry = job("gated");
         entry.state = SchedulerJobStateV2::LoadUnavailable;
+        entry.pending_since_unix_ms = Some(START);
         entry.load = Some(SchedulerLoadGateV2 {
             window: "15m".to_owned(),
             threshold: 8.0,
@@ -935,6 +959,9 @@ mod tests {
         ] {
             let mut entry = job("gated");
             entry.state = state;
+            if state == SchedulerJobStateV2::WaitingForSlot {
+                entry.pending_since_unix_ms = Some(START);
+            }
             if state == SchedulerJobStateV2::Running {
                 entry.running_since_unix_ms = Some(START);
             }
@@ -954,6 +981,7 @@ mod tests {
     fn unknown_load_window_is_rejected() {
         let mut entry = job("gated");
         entry.state = SchedulerJobStateV2::LoadHigh;
+        entry.pending_since_unix_ms = Some(START);
         entry.load = Some(SchedulerLoadGateV2 {
             window: "30m".to_owned(),
             threshold: 8.0,
@@ -1257,5 +1285,61 @@ mod tests {
         running.state = SchedulerJobStateV2::Running;
         running.running_since_unix_ms = Some(START);
         assert!(summary(vec![running]).validate().is_ok());
+    }
+
+    #[test]
+    fn pending_timestamp_matches_the_published_state() {
+        let mut idle = job("idle");
+        idle.pending_since_unix_ms = Some(START);
+        let violations = summary(vec![idle])
+            .validate()
+            .expect_err("idle with pending timestamp rejected");
+        assert!(violations.iter().any(|v| {
+            matches!(v.kind, ViolationKindScheduler::PendingTimestampMismatch)
+                && v.field == "jobs.0.pending_since_unix_ms"
+        }));
+
+        for state in [
+            SchedulerJobStateV2::WaitingForSlot,
+            SchedulerJobStateV2::LoadHigh,
+            SchedulerJobStateV2::LoadUnavailable,
+        ] {
+            let mut pending = job("pending");
+            pending.state = state;
+            if state != SchedulerJobStateV2::WaitingForSlot {
+                pending.load = Some(SchedulerLoadGateV2 {
+                    window: "15m".to_owned(),
+                    threshold: 8.0,
+                    observed: (state == SchedulerJobStateV2::LoadHigh).then_some(9.0),
+                });
+                pending.next_retry_unix_ms = Some(START + 60_000);
+            }
+            let violations = summary(vec![pending.clone()])
+                .validate()
+                .expect_err("pending row without pending_since rejected");
+            assert!(
+                violations.iter().any(|v| {
+                    matches!(v.kind, ViolationKindScheduler::PendingTimestampMismatch)
+                        && v.field == "jobs.0.pending_since_unix_ms"
+                }),
+                "{state:?}: {violations:?}"
+            );
+            pending.pending_since_unix_ms = Some(START);
+            assert!(
+                summary(vec![pending]).validate().is_ok(),
+                "{state:?} with pending_since accepted"
+            );
+        }
+
+        for pending in [None, Some(START)] {
+            let mut running = job("running");
+            running.state = SchedulerJobStateV2::Running;
+            running.running_since_unix_ms = Some(START);
+            running.pending_since_unix_ms = pending;
+            assert!(
+                summary(vec![running]).validate().is_ok(),
+                "running accepts pending_since={pending:?}"
+            );
+        }
     }
 }

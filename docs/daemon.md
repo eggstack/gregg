@@ -170,7 +170,8 @@ standard directories gets writable paths for its config directory and `/tmp`
 control socket and config remain usable. A Linux systemd install ensures the
 `greggd` system group
 exists before creating the `greggd` user or writing the unit. Cron registration can run without root and preserves
-unrelated crontab entries; managed cron entries are matched across all managed
+unrelated crontab entries (a table that is not valid UTF-8 is reported
+instead of being rewritten); managed cron entries are matched across all managed
 blocks by exact marker and command with path equivalence, and paths containing
 spaces, single quotes, percent signs, dollar signs, or XML metacharacters
 round-trip safely through systemd, launchd, and cron ownership parsing; a cron

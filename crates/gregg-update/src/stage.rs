@@ -72,6 +72,29 @@ pub fn windows_shell_quote(path: &Path) -> String {
     out
 }
 
+/// Quote a path as a PowerShell single-quoted literal.
+///
+/// Inside single quotes PowerShell expands neither `$`, backticks nor `%`;
+/// an embedded `'` is represented by doubling it. This is for copy-paste
+/// PowerShell invocations, not for a command line parsed by
+/// `CommandLineToArgvW` (see [`windows_shell_quote`]).
+#[must_use]
+pub fn windows_powershell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+}
+
+/// Render a copy-paste PowerShell invocation for `exe` with `operation`.
+///
+/// PowerShell needs the call operator (`&`) before a quoted executable path;
+/// a leading quoted word is a string expression, not a command. The
+/// executable and any selected config are single-quoted literals.
+#[must_use]
+pub fn windows_powershell_command(exe: &Path, operation: &str, config: Option<&Path>) -> String {
+    let exe = windows_powershell_quote(exe);
+    let config = config.map(|path| format!(" --config {}", windows_powershell_quote(path)));
+    format!("& {exe}{} {operation}", config.unwrap_or_default())
+}
+
 /// Render the exact command an operator should rerun with the privilege level
 /// required by the host platform, naming the selected config when one differs
 /// from the default placement. The updater never performs elevation itself.
@@ -80,16 +103,15 @@ pub fn windows_shell_quote(path: &Path) -> String {
 /// controlled literal from this crate's own vocabulary (`update`, `uninstall`,
 /// `uninstall --purge`) — verbs and flags, never a path or other input — so it
 /// carries no metacharacter. The executable and config are real data and are
-/// quoted for the platform shell.
+/// quoted for the platform shell: POSIX single quotes on Unix, and a
+/// PowerShell `&` invocation with single-quoted literals on Windows.
 #[must_use]
 pub fn elevated_rerun_command(exe: &Path, operation: &str, config: Option<&Path>) -> String {
     #[cfg(windows)]
     {
-        let exe = windows_shell_quote(exe);
-        let config = config.map(|path| format!(" --config {}", windows_shell_quote(path)));
         format!(
-            "run from an Administrator terminal/PowerShell: {exe}{} {operation}",
-            config.unwrap_or_default()
+            "run from an Administrator terminal/PowerShell: {}",
+            windows_powershell_command(exe, operation, config)
         )
     }
     #[cfg(not(windows))]
@@ -488,7 +510,7 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(
             hint,
-            "run from an Administrator terminal/PowerShell: \"/opt/My Tools/greggd\" update"
+            "run from an Administrator terminal/PowerShell: & '/opt/My Tools/greggd' update"
         );
         // A hostile path cannot escape the literal.
         #[cfg_attr(windows, allow(unused_variables))]
@@ -513,7 +535,7 @@ mod tests {
         {
             assert!(hint.contains("Administrator"));
             assert!(!hint.contains("sudo"));
-            assert!(hint.contains("\"--config\"") || hint.contains("--config \""));
+            assert!(hint.contains("--config '/home/u/custom config/gregg.toml'"));
             assert!(hint.contains("uninstall --purge"));
         }
     }
@@ -528,6 +550,52 @@ mod tests {
         assert_eq!(
             windows_shell_quote(Path::new("C:\\say \"hi\".exe")),
             "\"C:\\say \\\"hi\\\".exe\""
+        );
+    }
+
+    #[test]
+    fn windows_powershell_quote_uses_single_quoted_literals() {
+        assert_eq!(
+            windows_powershell_quote(Path::new("C:\\Program Files\\gregg.exe")),
+            "'C:\\Program Files\\gregg.exe'"
+        );
+        assert_eq!(
+            windows_powershell_quote(Path::new("C:\\Users\\O'Brien\\gregg.exe")),
+            "'C:\\Users\\O''Brien\\gregg.exe'"
+        );
+        assert_eq!(
+            windows_powershell_quote(Path::new("C:\\$HOME %TEMP% `id`\\gregg.exe")),
+            "'C:\\$HOME %TEMP% `id`\\gregg.exe'",
+            "single quotes keep PowerShell expansions literal"
+        );
+    }
+
+    #[test]
+    fn windows_powershell_command_uses_the_call_operator() {
+        assert_eq!(
+            windows_powershell_command(Path::new("C:\\Program Files\\greggd.exe"), "update", None),
+            "& 'C:\\Program Files\\greggd.exe' update"
+        );
+        assert_eq!(
+            windows_powershell_command(
+                Path::new("C:\\Program Files\\it's greggd.exe"),
+                "uninstall --purge",
+                Some(Path::new("C:\\Program Data\\it's greggd.toml"))
+            ),
+            "& 'C:\\Program Files\\it''s greggd.exe' --config 'C:\\Program Data\\it''s greggd.toml' uninstall --purge"
+        );
+        assert_eq!(
+            elevated_rerun_command(Path::new("C:\\gregg.exe"), "update", None),
+            {
+                #[cfg(windows)]
+                {
+                    "run from an Administrator terminal/PowerShell: & 'C:\\gregg.exe' update"
+                }
+                #[cfg(not(windows))]
+                {
+                    "sudo 'C:\\gregg.exe' update"
+                }
+            }
         );
     }
 

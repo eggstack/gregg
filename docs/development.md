@@ -21,19 +21,26 @@ not touch the system service manager):
 greggd run --config /tmp/test-config.toml
 ```
 
-Fast routine check (format + workspace tests):
+Routine check (format, workspace tests, and both shell regression suites):
 
 ```bash
 ./scripts/check-local.sh          # Linux/macOS
 .\scripts\check-local.ps1         # Windows PowerShell
 ```
 
-The shell and Python surfaces have their own gates, both blocking in CI:
+The shell and Python surfaces have their own gates. Both bash regression
+suites run in the default local check and in CI; shellcheck and pytest are
+blocking CI gates:
 
 ```bash
 shellcheck -x scripts/*.sh packaging/*.sh scripts/tests/*.sh apps/gregg-gui/native/*.sh
+bash scripts/tests/test-install-rerun.sh
+bash scripts/test-verify-installed-daemon.sh
 python3 -m pytest scripts/tests -q
 ```
+
+The optional GUI workspace has its own `scripts/check-gui.sh`, which also
+runs `sni-host` format, Clippy, and test checks on Linux.
 
 `pytest` needs the Rust toolchain: one case drives the sustained-workload
 runner, which runs `cargo test --no-run` to locate its workload binary, so that

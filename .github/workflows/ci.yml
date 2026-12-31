@@ -51,7 +51,7 @@ jobs:
     # the Python harness that drives the TUI test drivers. Shellcheck previously
     # ran only in the release workflow, against one file, with its findings
     # discarded; these two steps make both script surfaces blocking.
-    name: Scripts (shellcheck + pytest)
+    name: Scripts (shellcheck + shell suites + pytest)
     runs-on: ubuntu-latest
     steps:
       - name: Check out sources
@@ -73,6 +73,16 @@ jobs:
 
       - name: Shellcheck
         run: shellcheck -x scripts/*.sh packaging/*.sh scripts/tests/*.sh apps/gregg-gui/native/*.sh
+
+      # Both bash suites are deterministic, network-free regression gates for
+      # the installers and the installed-daemon verifier. They used to exist
+      # only as local files; running them here and in scripts/check-local.sh
+      # keeps them from being orphaned.
+      - name: Installer rerun regression suite
+        run: bash scripts/tests/test-install-rerun.sh
+
+      - name: Installed daemon verifier suite
+        run: bash scripts/test-verify-installed-daemon.sh
 
       - name: Install pytest
         run: python3 -m pip install --upgrade pytest

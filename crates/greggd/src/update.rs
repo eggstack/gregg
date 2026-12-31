@@ -482,15 +482,12 @@ fn rerun_restart_command(exe: &Path, config_path: &Path, explicit: bool) -> Stri
     }
     #[cfg(windows)]
     {
-        let exe = gregg_update::windows_shell_quote(exe);
-        if explicit {
-            format!(
-                "run from an Administrator terminal/PowerShell: {exe} restart --config {}",
-                gregg_update::windows_shell_quote(config_path)
-            )
-        } else {
-            format!("run from an Administrator terminal/PowerShell: {exe} restart")
-        }
+        let invocation = gregg_update::windows_powershell_command(
+            exe,
+            "restart",
+            explicit.then_some(config_path),
+        );
+        format!("run from an Administrator terminal/PowerShell: {invocation}")
     }
 }
 
@@ -885,11 +882,11 @@ mod tests {
         let cfg = Path::new(r"C:\Program Data\greggd.toml");
         assert_eq!(
             rerun_restart_command(exe, cfg, false),
-            r#"run from an Administrator terminal/PowerShell: "C:\Program Files\greggd.exe" restart"#
+            r#"run from an Administrator terminal/PowerShell: & 'C:\Program Files\greggd.exe' restart"#
         );
         assert_eq!(
             rerun_restart_command(exe, cfg, true),
-            r#"run from an Administrator terminal/PowerShell: "C:\Program Files\greggd.exe" restart --config "C:\Program Data\greggd.toml""#
+            r#"run from an Administrator terminal/PowerShell: & 'C:\Program Files\greggd.exe' restart --config 'C:\Program Data\greggd.toml'"#
         );
     }
 
@@ -1554,9 +1551,12 @@ mod tests {
         let cfg = Path::new(r"C:\Program Data\greggd.toml");
         let hint = windows_update_hint(exe, Some(cfg));
         assert!(hint.contains("Administrator"), "{hint}");
-        assert!(hint.contains(r#""C:\Program Files\greggd.exe""#), "{hint}");
         assert!(
-            hint.contains(r#"--config "C:\Program Data\greggd.toml""#),
+            hint.contains(r#"& 'C:\Program Files\greggd.exe'"#),
+            "{hint}"
+        );
+        assert!(
+            hint.contains(r#"--config 'C:\Program Data\greggd.toml'"#),
             "{hint}"
         );
         assert!(hint.ends_with(" update"), "{hint}");
@@ -1566,7 +1566,7 @@ mod tests {
         );
         assert_eq!(
             windows_update_hint(exe, None),
-            r#"run from an Administrator terminal/PowerShell: "C:\Program Files\greggd.exe" update"#
+            r#"run from an Administrator terminal/PowerShell: & 'C:\Program Files\greggd.exe' update"#
         );
     }
 }

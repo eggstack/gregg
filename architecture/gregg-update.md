@@ -32,7 +32,7 @@ the wire protocol (`gregg-protocol` is deliberately not involved).
 | `target` | `src/target.rs` | `SUPPORTED_TARGETS`, host mapping, asset naming, GitHub URLs; drift test against `scripts/release-targets.txt` |
 | `exec` | `src/exec.rs` | `curl`/Cargo discovery, bounded child execution with kill/reap, crates.io `max_stable_version` lookup, downloads (404-only fallback signal) |
 | `verify` | `src/verify.rs` | SHA-256 checksum + staged candidate `version` identity verification (`"<program> X.Y.Z"`) |
-| `stage` | `src/stage.rs` | Owner-private `TempDir` staging, current-exe resolution, permission probe (`check_write_permission_for` names the caller operation), shared `elevated_rerun_command`/`windows_shell_quote` hint helpers (quote exe and selected `--config`, preserve operation flags such as `--purge`), `self-replace` replacement |
+| `stage` | `src/stage.rs` | Owner-private `TempDir` staging, current-exe resolution, permission probe (`check_write_permission_for` names the caller operation), shared `elevated_rerun_command` hint helpers using `windows_powershell_command`/`windows_powershell_quote` on Windows (PowerShell `& 'exe' [--config 'cfg']` with single-quoted literals; quote exe and selected `--config`, preserve operation flags such as `--purge`), and `windows_shell_quote` for `CommandLineToArgvW` command-line/Cargo-root/Startup/schtasks contexts, `self-replace` replacement |
 | `uninstall` | `src/uninstall.rs` | Generic executable-uninstall primitives: exact current-exe resolution, shared path equivalence, writable-parent preflight with config-aware `uninstall` elevation hints, `self-replace` self-deletion, Cargo-ownership detection via `cargo install --list` confirmation (never pathname guessing; the executable filename and `bin` parent compare case-sensitively on Unix and case-insensitively only on Windows), Cargo handoff/delegation with platform-quoted roots (`windows_shell_quote` on Windows) |
 
 ## Contract
@@ -55,7 +55,8 @@ Both binaries share the same binary-first policy (see also
    Checksum-URL 404, transport/5xx, and checksum/`version` mismatches are hard errors.
 4. Download to an exclusive owner-private temp dir, verify SHA-256 (via the
    `sha2` crate) before any `chmod +x` or execution, then require the staged
-   candidate's `version` output to equal `"<program> X.Y.Z"`.
+   candidate's `version` output to equal `"<program> X.Y.Z"` with only one
+   trailing LF or CRLF accepted (a bare trailing CR is rejected).
 5. Stage fully before touching the current exe (preflight resolves via
    `current_exe_path()`; replacement is `self_replace(candidate)` against the
    implicit current exe — Unix same-filesystem atomic rename where practical,
@@ -65,13 +66,16 @@ Both binaries share the same binary-first policy (see also
   permission failures return `PermissionDenied` with a platform-correct
   `elevated_rerun_command` hint that quotes the executable and any selected
   `--config` and preserves operation flags such as `--purge`: Unix emits
-  `sudo ... <operation>`, Windows emits Administrator terminal/PowerShell
-  guidance (never `sudo`). `greggd` maps it to exit `4`; `gregg` surfaces it as
-  operation failure exit `3` with the hint in the message — exit mapping is
-  caller-owned. The Unix hint quotes POSIX-style (single quotes, embedded `'`
-  as `'\''`); the Windows helper follows `CommandLineToArgvW` quoting,
-  including escaped quotes and doubled trailing backslashes, so a path
-  containing a space or quote re-parses as one argument.
+  `sudo ... <operation>`, Windows emits an Administrator terminal/PowerShell
+  `& 'exe' [--config 'cfg']` invocation (never `sudo`). `greggd` maps it to
+  exit `4`; `gregg` surfaces it as operation failure exit `3` with the hint in
+  the message — exit mapping is caller-owned. The Unix hint quotes
+  POSIX-style (single quotes, embedded `'` as `'\''`); Windows copy-paste
+  rerun hints use `windows_powershell_command`/`windows_powershell_quote`
+  (single-quoted literals with embedded `'` doubled and the `&` call
+  operator) so they parse in PowerShell, while `windows_shell_quote` keeps
+  `CommandLineToArgvW` quoting (including escaped quotes and doubled trailing
+  backslashes) for command-line/Cargo-root/Startup/schtasks contexts.
 
   Paths reach external commands as `OsStr`/`Path` arguments and are **never**
   lossily converted. `TempDir` is built from `env::temp_dir()`, so a `TMPDIR`
@@ -141,8 +145,10 @@ target in all consumers at once, never in one place alone.
   byte cap in `exec.rs::MAX_CARGO_LIST_BYTES`), `curl`/`cargo` discovery probes 5s (run through the
   same bounded child runner, so an earlier-`PATH` shim that never exits is
   killed and reaped instead of blocking `resolve_plan`), owner-private
-  `TempDir 0700`, partial-file removal, kill/reap (no orphaned compilers), no
-  predictable shared-temp pathnames.
+  `TempDir 0700`, partial-file removal, kill/reap (no orphaned compilers; a
+  `try_wait()` error during timeout cleanup still kills, waits, and settles
+  pipe readers before returning the original error), no predictable shared-temp
+  pathnames.
 - **The child's *lifetime* bound does not bound its pipe drains.** A descendant
   that inherited a write end keeps the pipe open after the direct child exits,
   so `JoinHandle::join()` on the reader thread — on the success path *and* on the

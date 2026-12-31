@@ -43,6 +43,55 @@ die() {
     exit 1
 }
 
+# --- Architecture pre-flight ---
+
+# Check the binary's architecture against the host without letting a no-match
+# grep pipeline abort the script under `set -euo pipefail`. A universal binary
+# naming both architectures passes on either host.
+arch_preflight() {
+    local binary="$1"
+    local host_arch="$2"
+    local expected file_out file_arch
+    case "$host_arch" in
+        x86_64) expected="x86_64" ;;
+        arm64)  expected="arm64" ;;
+        *)      expected="" ;;
+    esac
+    if command -v file >/dev/null 2>&1; then
+        file_out="$(file "$binary" 2>/dev/null || true)"
+        if [[ "$file_out" =~ x86_64 ]]; then
+            file_arch="x86_64"
+        elif [[ "$file_out" =~ arm64 ]]; then
+            file_arch="arm64"
+        else
+            file_arch=""
+        fi
+    else
+        file_out=""
+        file_arch=""
+        echo "warning: 'file' command not found; skipping binary architecture check" >&2
+    fi
+    if [[ -z "$expected" ]]; then
+        return 0
+    fi
+    if [[ -z "$file_arch" ]]; then
+        echo "warning: could not determine binary architecture; continuing" >&2
+    elif [[ "$file_arch" != "$expected" ]] && [[ "$file_out" != *"$expected"* ]]; then
+        die "binary architecture ($file_arch) does not match host ($host_arch)"
+    fi
+}
+
+# Test seam: with GREGG_INSTALL_MACOS_TEST_ARCH=1, run only the architecture
+# preflight against BINARY_PATH and exit before requiring root. The host
+# architecture may be overridden with GREGG_TEST_HOST_ARCH; no system
+# mutation happens in this mode.
+if [[ "${GREGG_INSTALL_MACOS_TEST_ARCH:-0}" == "1" ]]; then
+    [[ -n "$BINARY_PATH" ]] || die "test mode requires a BINARY_PATH argument"
+    arch_preflight "$BINARY_PATH" "${GREGG_TEST_HOST_ARCH:-$(uname -m)}"
+    echo "architecture check passed"
+    exit 0
+fi
+
 # --- Pre-flight checks ---
 
 [[ $EUID -eq 0 ]] || die "this script must be run as root (use sudo)"
@@ -56,36 +105,14 @@ fi
 [[ -x "$BINARY_PATH" ]] || die "binary is not executable: $BINARY_PATH"
 
 # Validate architecture matches host.
-HOST_ARCH="$(uname -m)"
-if command -v file >/dev/null 2>&1; then
-  FILE_OUT="$(file "$BINARY_PATH" 2>/dev/null || true)"
-  FILE_ARCH="$(echo "$FILE_OUT" | grep -oE 'x86_64|arm64' | head -1)"
-else
-  FILE_OUT=""
-  FILE_ARCH=""
-  echo "warning: 'file' command not found; skipping binary architecture check" >&2
-fi
-case "$HOST_ARCH" in
-    x86_64)  EXPECTED_ARCH="x86_64" ;;
-    arm64)   EXPECTED_ARCH="arm64" ;;
-    *)       EXPECTED_ARCH="" ;;
-esac
-if [[ -n "$EXPECTED_ARCH" ]]; then
-  if [[ -z "$FILE_ARCH" ]]; then
-    echo "warning: could not determine binary architecture; continuing" >&2
-  elif [[ "$FILE_ARCH" != "$EXPECTED_ARCH" ]]; then
-    if ! echo "$FILE_OUT" | grep -q "$EXPECTED_ARCH"; then
-      die "binary architecture ($FILE_ARCH) does not match host ($HOST_ARCH)"
-    fi
-  fi
-fi
+arch_preflight "$BINARY_PATH" "$(uname -m)"
 
 # --- Installation ---
 
 echo "Installing greggd..."
 
 # Stop existing service if running.
-if launchctl list | grep -q "$PLIST_NAME" 2>/dev/null; then
+if launchctl list 2>/dev/null | grep -F "$PLIST_NAME" >/dev/null; then
     echo "  Stopping existing service..."
     launchctl bootout "system/${PLIST_NAME}" 2>/dev/null || true
     sleep 1

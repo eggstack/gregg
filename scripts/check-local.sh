@@ -2,7 +2,7 @@
 # check-local.sh — local validation entry point for gregg.
 #
 # Modes:
-#   (default)   Fast developer check: fmt and workspace tests.
+#   (default)   Fast developer check: fmt, workspace tests, and shell regression suites.
 #   --release   Release preflight: adds lint/docs, clean-tree, package/install smoke, dry-run.
 #
 # Usage:
@@ -26,7 +26,7 @@ Options:
   --help       Show this help message and exit.
 
 Modes:
-  (default)    fmt and workspace tests.
+  (default)    fmt, workspace tests, and the installer/verifier shell suites.
   --release    Default checks plus clippy, docs, clean-tree, version/package checks,
                source installation, v2 loopback smoke, and protocol dry-run.
 
@@ -79,6 +79,12 @@ run_or_fail cargo fmt --all -- --check
 
 step "cargo test --workspace --all-targets --all-features"
 run_or_fail cargo test --workspace --all-targets --all-features
+
+step "bash scripts/tests/test-install-rerun.sh"
+run_or_fail bash scripts/tests/test-install-rerun.sh
+
+step "bash scripts/test-verify-installed-daemon.sh"
+run_or_fail bash scripts/test-verify-installed-daemon.sh
 
 # ── Release preflight ───────────────────────────────────────────────────────
 

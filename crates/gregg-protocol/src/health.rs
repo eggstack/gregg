@@ -292,15 +292,18 @@ impl HealthResponse {
 
     /// A `Failed` response with the given category and message.
     ///
-    /// The message is clamped into the wire bounds (NUL replaced, truncated
-    /// to [`crate::MAX_HEALTH_MESSAGE_BYTES`] bytes). Use
-    /// [`Self::try_failed`] to reject invalid messages instead.
+    /// `HealthCategory::Warming` is normalized to
+    /// `HealthCategory::CollectorFailure` because a `Failed` response carries a
+    /// terminal cause and a `failed`+`warming` pair is rejected by this crate's
+    /// own deserializer. Use [`Self::try_failed`] to reject that category
+    /// instead. The message is clamped into the wire bounds (NUL replaced,
+    /// truncated to [`crate::MAX_HEALTH_MESSAGE_BYTES`] bytes).
     #[must_use]
     pub fn failed(category: HealthCategory, message: impl Into<String>) -> Self {
-        debug_assert!(
-            category != HealthCategory::Warming,
-            "failed health responses require a terminal category"
-        );
+        let category = match category {
+            HealthCategory::Warming => HealthCategory::CollectorFailure,
+            terminal => terminal,
+        };
         let message: String = message.into();
         let sanitized = sanitize_health_message(&message);
         debug_assert!(
@@ -379,16 +382,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_constructor_rejects_warming_category() {
+    fn failed_constructor_normalizes_warming_category() {
         assert!(HealthResponse::try_failed(HealthCategory::Warming, "still warming").is_err());
-        // The panicking constructor only asserts in debug builds; in release it
-        // publishes the invalid pair as-is, so the panic is not part of the
-        // contract there and the test must not demand one.
-        #[cfg(debug_assertions)]
-        assert!(std::panic::catch_unwind(|| {
-            HealthResponse::failed(HealthCategory::Warming, "still warming")
-        })
-        .is_err());
+        let failed = HealthResponse::failed(HealthCategory::Warming, "still warming");
+        assert_eq!(failed.category, Some(HealthCategory::CollectorFailure));
+        let json = serde_json::to_string(&failed).expect("serialize");
+        let parsed: HealthResponse = serde_json::from_str(&json).expect("wire-valid failed pair");
+        assert_eq!(parsed, failed);
+        assert_eq!(
+            HealthResponse::failed(HealthCategory::NotServing, "stopping").category,
+            Some(HealthCategory::NotServing)
+        );
     }
 
     #[test]

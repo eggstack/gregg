@@ -14,8 +14,8 @@ pub mod version;
 pub use error::UpdateError;
 pub use exec::DownloadOutcome;
 pub use stage::{
-    check_directory_writable_for, elevated_rerun_command, elevated_rerun_hint, windows_shell_quote,
-    StagedCandidate,
+    check_directory_writable_for, elevated_rerun_command, elevated_rerun_hint,
+    windows_powershell_command, windows_powershell_quote, windows_shell_quote, StagedCandidate,
 };
 pub use target::{
     asset_name, detect_target, detect_target_for, github_urls, is_supported_binary_target,

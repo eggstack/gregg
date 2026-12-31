@@ -515,7 +515,7 @@ pub(crate) fn run_crontab_list() -> io::Result<String> {
     // forever, and the helper also caps output before it is buffered.
     let output = run_bounded_command("crontab", &["-l"], MANAGER_COMMAND_TIMEOUT)?;
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        decode_crontab_list(output.stdout)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
         if stderr.contains("no crontab") || stderr.contains("no crontab for") {
@@ -539,6 +539,23 @@ pub(crate) fn run_crontab_list() -> io::Result<String> {
         }
     }
 }
+/// Decode a `crontab -l` stdout table without losing bytes.
+///
+/// The table is written back with `crontab -`, so decoding it lossily would
+/// silently rewrite unrelated non-UTF-8 entries into replacement characters.
+/// Fail closed like the client's lossless crontab read instead: an unreadable
+/// table is reported rather than rewritten.
+fn decode_crontab_list(stdout: Vec<u8>) -> io::Result<String> {
+    String::from_utf8(stdout).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "crontab -l output is not valid UTF-8 ({error}), so the crontab will not be rewritten"
+            ),
+        )
+    })
+}
+
 pub(crate) fn run_crontab_install(content: &str) -> io::Result<()> {
     let output = run_bounded_command_with_stdin(
         "crontab",
@@ -1352,5 +1369,17 @@ mod tests {
             stripped.contains("--config '/etc/gregg/c.toml'"),
             "another executable's block survives: {stripped}"
         );
+    }
+
+    #[test]
+    fn crontab_list_output_must_be_lossless_utf8() {
+        assert_eq!(
+            decode_crontab_list(b"MAILTO=ops\n* * * * * true\n".to_vec()).unwrap(),
+            "MAILTO=ops\n* * * * * true\n"
+        );
+        let error =
+            decode_crontab_list(vec![b'\xff', b'\xfe']).expect_err("invalid UTF-8 rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("will not be rewritten"));
     }
 }

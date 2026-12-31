@@ -12,7 +12,7 @@ product code.
 
 | Path | What it is |
 | --- | --- |
-| `sni-host/` | A Rust helper crate that acts as a real **StatusNotifierItem host** on a D-Bus session bus, so the GUI's Linux system tray can be exercised for real. It is its own Cargo workspace (`[workspace]` in its `Cargo.toml`), so it never becomes a member of `apps/gregg-gui`. |
+| `sni-host/` | A Rust helper crate that acts as a real **StatusNotifierItem host** on a D-Bus session bus, so the GUI's Linux system tray can be exercised for real. It is its own Cargo workspace (`[workspace]` in its `Cargo.toml`), so it never becomes a member of `apps/gregg-gui`; `scripts/check-gui.sh` runs its format, Clippy and tests on Linux. |
 | `linux-tray.sh` | The Linux driver: starts the repository's fleet fixture, writes a Gregg configuration that points at it, and runs `sni-host` in three modes — `with-host` (a tray host is present), `no-host` (no host on the bus) and `watcher-lifecycle` (a watcher name with no registered host, then two host registration/disappearance cycles). |
 | `windows-tray.ps1` | The Windows driver: proves the **core** client-daemon launch path with the CLI, then starts the GUI, waits for its `tray=` startup line, proves a **native top-level window** was created for that process, and checks that the GUI and its client daemon are still running. |
 
@@ -44,8 +44,9 @@ With a tray host present (`--mode with-host`):
   `RegisteredStatusNotifierItems` property lists it;
 - the item's `ToolTip` carries the live fleet **counts** (not the placeholder)
   and must **not** name the configured host;
-- the native context menu is the context menu: a menu label mentions
-  `Quit Gregg` (the tray's click opens the pulldown, and the menu carries no
+- the native context menu is the context menu and carries exactly `Quit Gregg`
+  with no other entry (the exercise compares the whole label list for equality,
+  not a substring; the tray's click opens the pulldown, and the menu carries no
   launcher entries);
 - the item has an icon and a menu;
 - the GUI's `pulldown=placed` line puts the pulldown inside the work area it

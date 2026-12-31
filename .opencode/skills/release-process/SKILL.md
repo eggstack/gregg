@@ -184,9 +184,11 @@ prebuilt and staged-Cargo paths share this finalization, and activation failure
 after replacement is reported nonzero with an exact retry command. Update and
 uninstall permission diagnostics use shared platform-aware guidance: Unix keeps
 `sudo`, while Windows names an Administrator terminal/PowerShell and never
-prints `sudo`. Shared hints quote the executable and any selected `--config` and
-preserve `--purge`; `greggd update` revalidates Windows SCM ownership before
-mutation and after any stop, leaving a stopped service stopped.
+prints `sudo`; Windows copy-paste hints are PowerShell `& 'exe' [--config 'cfg']`
+invocations with single-quoted literals. Shared hints quote the executable and
+any selected `--config` and preserve `--purge`; `greggd update` revalidates
+Windows SCM ownership before mutation and after any stop, leaving a stopped
+service stopped.
 
 ## Publication order
 

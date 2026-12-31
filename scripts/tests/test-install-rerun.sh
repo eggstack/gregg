@@ -692,10 +692,20 @@ path_with_dest() {
 
 count_occurrences() {
   # count_occurrences <haystack> <needle> — prints integer count.
+  # Zero matches must return 0, not abort under `set -o pipefail`.
   local haystack="$1"
   local needle="$2"
-  printf '%s' "$haystack" | grep -o -F "$needle" | wc -l | tr -d ' '
+  { printf '%s' "$haystack" | grep -o -F "$needle" || true; } | wc -l | tr -d ' '
 }
+
+ZERO_COUNT="$(count_occurrences "alpha" "beta")"
+ONE_COUNT="$(count_occurrences "alpha beta" "beta")"
+TWO_COUNT="$(count_occurrences "beta beta" "beta")"
+if [[ "$ZERO_COUNT" == "0" && "$ONE_COUNT" == "1" && "$TWO_COUNT" == "2" ]]; then
+  ok "count_occurrences handles zero, one, and multiple matches under pipefail"
+else
+  fail "count_occurrences counts (zero=$ZERO_COUNT one=$ONE_COUNT two=$TWO_COUNT)"
+fi
 
 # Reset download fakes altered by section 7; PATH tests use prebuilt assets.
 FAKE_CURL_MODE="ok"
@@ -1326,6 +1336,58 @@ if [[ $ARCH_STATUS -eq 0 && "$ARCH_OUT" == *"'file' command not found"* ]]; then
   ok "missing file command warns and skips the architecture check"
 else
   fail "missing file command (status=$ARCH_STATUS, out=$ARCH_OUT)"
+fi
+
+# --- 11b. Plan 200 macOS installer architecture preflight --------------------------
+# packaging/install-macos.sh must tolerate unknown `file` output (including
+# under `set -euo pipefail`), accept universal binaries for either host arch,
+# and fail on a real mismatch — without root or installation.
+
+run_macos_arch_check() {
+  # run_macos_arch_check <host_arch> <file_output> — run only the preflight.
+  local host_arch="$1"
+  local file_out="$2"
+  set +e
+  MAC_ARCH_OUT="$(PATH="${ARCHBIN}:${PATH}" FAKE_FILE_OUT="$file_out" \
+    GREGG_INSTALL_MACOS_TEST_ARCH=1 GREGG_TEST_HOST_ARCH="$host_arch" \
+    bash "${REPO_ROOT}/packaging/install-macos.sh" "$ARCH_BINARY" 2>&1)"
+  MAC_ARCH_STATUS=$?
+  set -e
+}
+
+run_macos_arch_check x86_64 "Mach-O 64-bit executable x86_64"
+if [[ $MAC_ARCH_STATUS -eq 0 && "$MAC_ARCH_OUT" == *"architecture check passed"* ]]; then
+  ok "macOS x86_64 binary passes the host architecture preflight"
+else
+  fail "macOS x86_64 architecture preflight (status=$MAC_ARCH_STATUS, out=$MAC_ARCH_OUT)"
+fi
+
+run_macos_arch_check arm64 "Mach-O 64-bit executable arm64"
+if [[ $MAC_ARCH_STATUS -eq 0 ]]; then
+  ok "macOS arm64 binary passes the host architecture preflight"
+else
+  fail "macOS arm64 architecture preflight (status=$MAC_ARCH_STATUS, out=$MAC_ARCH_OUT)"
+fi
+
+run_macos_arch_check arm64 "Mach-O universal binary with 2 architectures: x86_64 arm64"
+if [[ $MAC_ARCH_STATUS -eq 0 ]]; then
+  ok "macOS universal binary passes on an arm64 host"
+else
+  fail "macOS universal binary on arm64 (status=$MAC_ARCH_STATUS, out=$MAC_ARCH_OUT)"
+fi
+
+run_macos_arch_check x86_64 "Mach-O 64-bit executable arm64"
+if [[ $MAC_ARCH_STATUS -ne 0 && "$MAC_ARCH_OUT" == *"does not match host (x86_64)"* ]]; then
+  ok "macOS arm64 binary on an x86_64 host fails the architecture preflight"
+else
+  fail "macOS architecture mismatch (status=$MAC_ARCH_STATUS, out=$MAC_ARCH_OUT)"
+fi
+
+run_macos_arch_check arm64 "ASCII text"
+if [[ $MAC_ARCH_STATUS -eq 0 && "$MAC_ARCH_OUT" == *"could not determine binary architecture"* ]]; then
+  ok "macOS unknown file output warns instead of aborting under set -e"
+else
+  fail "macOS unknown file output (status=$MAC_ARCH_STATUS, out=$MAC_ARCH_OUT)"
 fi
 
 # --- summary -----------------------------------------------------------------------

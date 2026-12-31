@@ -123,9 +123,16 @@ fi
 # Validate architecture matches host.
 arch_preflight "$BINARY_PATH" "$(uname -m)"
 
-# Create dedicated service user if it doesn't exist.
+# Ensure the dedicated group exists first: some hosts/configs do not create a
+# user-private group, and the chown below needs greggd:greggd either way.
+if ! getent group greggd >/dev/null 2>&1; then
+    groupadd --system greggd
+    echo "  Created system group: greggd"
+fi
+
+# Create dedicated service user if it doesn't exist, attached to that group.
 if ! id -u greggd >/dev/null 2>&1; then
-    useradd --system --no-create-home --shell /usr/sbin/nologin greggd
+    useradd --system --no-create-home --shell /usr/sbin/nologin --gid greggd greggd
     echo "  Created system user: greggd"
 fi
 

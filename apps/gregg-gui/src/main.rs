@@ -1527,6 +1527,42 @@ fn update_panel_pointer(state: &UiState, panel: &Pulldown, width: f32) {
     });
 }
 
+/// The machine-readable placement lines the native exercises assert on.
+///
+/// The source line is emitted for either placement source, and the
+/// `pulldown=placed` line follows whenever a resolved work area exists, so an
+/// activation-anchored placement reports the same position/area evidence as
+/// the monitor-corner fallback.
+fn placement_report_lines(
+    anchored: bool,
+    position: slint::LogicalPosition,
+    size: slint::LogicalSize,
+    area: Option<&placement::WorkArea>,
+) -> Vec<String> {
+    let Some(area) = area else {
+        return Vec::new();
+    };
+    let source = if anchored {
+        "macos-cursor-visible-frame"
+    } else {
+        "monitor-corner-approximation"
+    };
+    vec![
+        format!("gregg-gui: placement-source={source}"),
+        format!(
+            "gregg-gui: pulldown=placed x={} y={} width={} height={} area={},{},{}x{}",
+            position.x,
+            position.y,
+            size.width,
+            size.height,
+            area.left,
+            area.top,
+            area.width,
+            area.height
+        ),
+    ]
+}
+
 fn place_pulldown(panel: &Pulldown, host: &PulldownHost, attempts_left: u8) {
     let state = &host.context.state;
     let Ok(mut guard) = state.lock() else {
@@ -1549,21 +1585,13 @@ fn place_pulldown(panel: &Pulldown, host: &PulldownHost, attempts_left: u8) {
         guard.panel_position = Some((position.x, position.y));
         panel.window().set_position(position);
         update_panel_pointer(&guard, panel, size.width);
-        if guard.activation_anchor.is_some() {
-            println!("gregg-gui: placement-source=macos-cursor-visible-frame");
-        } else if let Some(area) = area.as_ref() {
-            println!("gregg-gui: placement-source=monitor-corner-approximation");
-            println!(
-                "gregg-gui: pulldown=placed x={} y={} width={} height={} area={},{},{}x{}",
-                position.x,
-                position.y,
-                size.width,
-                size.height,
-                area.left,
-                area.top,
-                area.width,
-                area.height
-            );
+        for line in placement_report_lines(
+            guard.activation_anchor.is_some(),
+            position,
+            size,
+            area.as_ref(),
+        ) {
+            println!("{line}");
         }
     }
     if !pulldown_is_ready(area.as_ref(), overlay_ready) && attempts_left > 0 {
@@ -3777,5 +3805,36 @@ mod tests {
             state.selection.cron_job.is_none(),
             "a successful direct removal releases the open cron job too"
         );
+    }
+
+    #[test]
+    fn placement_report_keeps_source_and_position_for_both_sources() {
+        let area = placement::WorkArea {
+            left: 8.0,
+            top: 36.0,
+            width: 3824.0,
+            height: 1036.0,
+        };
+        let position = slint::LogicalPosition::new(10.0, 20.0);
+        let size = slint::LogicalSize::new(300.0, 400.0);
+        let anchored = placement_report_lines(true, position, size, Some(&area));
+        assert_eq!(
+            anchored,
+            vec![
+                "gregg-gui: placement-source=macos-cursor-visible-frame".to_owned(),
+                "gregg-gui: pulldown=placed x=10 y=20 width=300 height=400 area=8,36,3824x1036"
+                    .to_owned(),
+            ]
+        );
+        let fallback = placement_report_lines(false, position, size, Some(&area));
+        assert_eq!(
+            fallback,
+            vec![
+                "gregg-gui: placement-source=monitor-corner-approximation".to_owned(),
+                "gregg-gui: pulldown=placed x=10 y=20 width=300 height=400 area=8,36,3824x1036"
+                    .to_owned(),
+            ]
+        );
+        assert!(placement_report_lines(true, position, size, None).is_empty());
     }
 }

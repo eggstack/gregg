@@ -175,7 +175,10 @@ average TTFT for `1h`, `24h`, `7d`, or `30d`. They require EggPool's dashboard
 routes. The health route remains authenticated even when the dashboard is
 public, so health may report authentication required while metrics remain
 available. Older EggPool versions without the health route still provide
-metrics when supported. `Ctrl-R` refreshes the active pane. The footer's
+metrics when supported. Opening the EggPool pane (including the first
+document of an EggPool-only configuration or a reload that switches into it)
+activates the shared polling worker; closing the pane or removing the
+EggPool entry deactivates it. `Ctrl-R` refreshes the active pane. The footer's
 `Updated for ...` age is computed from the success result's event instant and
 refreshes when the displayed age advances, even if no new result arrives.
 

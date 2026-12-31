@@ -326,8 +326,6 @@ fn dispatch_action(
     last_intent: &mut Option<EggpoolIntentRequest>,
     last_cron_intent: &mut Option<CronIntentRequest>,
 ) -> bool {
-    let before_pane = app_state.active_pane;
-    let before_period = app_state.eggpool.as_ref().map(|eggpool| eggpool.period);
     let is_refresh = matches!(action, action::Action::RefreshNow);
     let changed = app_state.apply_action_changed(action);
 
@@ -349,41 +347,7 @@ fn dispatch_action(
     // detail block lives inside a *system card* on the Systems pane.
     let changed =
         changed | forward_cron_intent(app_state, sink, request_generation, last_cron_intent);
-
-    if app_state.eggpool.is_none() {
-        return changed;
-    }
-
-    let active = app_state.active_pane == state::Pane::Eggpool;
-    let period = app_state
-        .eggpool_period_request
-        .or_else(|| app_state.eggpool.as_ref().map(|eggpool| eggpool.period))
-        .expect("eggpool presence was just checked");
-    let period_moved = before_period != Some(period);
-    let pane_moved = before_pane != app_state.active_pane;
-    let intent = EggpoolIntentRequest {
-        active,
-        period,
-        refresh: is_refresh,
-    };
-    // Re-sending an identical intent would mint no new worker generation, so
-    // it is skipped rather than queued. The manual refresh is the one case
-    // where an unchanged intent is still worth sending.
-    if !is_refresh && !pane_moved && !period_moved && *last_intent == Some(intent) {
-        return changed;
-    }
-
-    *request_generation = request_generation.saturating_add(1);
-    if sink
-        .request_eggpool_intent(&intent, *request_generation)
-        .is_ok()
-    {
-        *last_intent = Some(intent);
-    }
-    // A dropped intent must not be remembered as sent: the daemon never heard
-    // it, so recording it would suppress every retry until the pane moved
-    // again, and the pane would sit on a window the worker is not fetching.
-    // `retry_pending_eggpool_intent` re-offers it instead.
+    forward_eggpool_intent(app_state, sink, request_generation, last_intent, is_refresh);
     changed
 }
 
@@ -402,49 +366,66 @@ fn apply_document(
     last_cron_intent: &mut Option<CronIntentRequest>,
 ) -> bool {
     let dirty = app_state.adopt_snapshot(document);
-    retry_pending_eggpool_intent(app_state, sink, request_generation, last_intent);
+    // A document can change the pane on its own — an EggPool-only config opens
+    // the pane on the first document and a reload can switch into or out of
+    // it — so the intent is derived from the adopted state on every document,
+    // not only retried when a key press left a period request behind.
+    forward_eggpool_intent(app_state, sink, request_generation, last_intent, false);
     let _ = forward_cron_intent(app_state, sink, request_generation, last_cron_intent);
     dirty
 }
 
-/// Re-offer an `EggPool` period the daemon has not taken yet.
+/// The `EggPool` intent the current state implies for this frontend.
 ///
-/// `request_eggpool_intent` is a bounded `try_send`, so it refuses whenever the
-/// per-connection request channel is full — routine while the daemon is busy
-/// and the operator is holding `j`/`k` down. A refused request stays pending in
-/// `AppState::eggpool_period_request` until a document *confirms* the window,
-/// and this is the drain that actually retries it: an arriving document proves
-/// the daemon is responsive and has drained at least one request, so it is the
-/// natural moment to hand over the one that was dropped. Without it, a dropped
-/// period survived only until the next key press.
+/// With an `EggPool` entry this is the pane activation plus the requested or
+/// displayed window. Once a reload removes the entry the frontend renders no
+/// pane, but a previously active intent still has to be cleared or the daemon
+/// keeps this subscriber marked active.
+fn current_eggpool_intent(
+    app_state: &state::AppState,
+    last_intent: Option<EggpoolIntentRequest>,
+) -> Option<EggpoolIntentRequest> {
+    match app_state.eggpool.as_ref() {
+        Some(eggpool) => Some(EggpoolIntentRequest {
+            active: app_state.active_pane == state::Pane::Eggpool,
+            period: app_state.eggpool_period_request.unwrap_or(eggpool.period),
+            refresh: false,
+        }),
+        None => last_intent
+            .filter(|intent| intent.active)
+            .map(|intent| EggpoolIntentRequest {
+                active: false,
+                period: intent.period,
+                refresh: false,
+            }),
+    }
+}
+
+/// Publish this frontend's `EggPool` `(active, period)` intent when it changed.
 ///
-/// Cheap and self-limiting by construction: it sends nothing once the daemon
-/// has converged on the requested window (the request is cleared), and nothing
-/// while the daemon already holds this exact intent.
-fn retry_pending_eggpool_intent(
+/// The daemon seeds every subscriber with `(inactive, Hour)` on handshake, so
+/// a first document whose pane is closed already agrees and must not mint a
+/// needless worker generation. A refused `try_send` is not remembered, so the
+/// next action or arriving document re-offers the dropped intent.
+fn forward_eggpool_intent(
     app_state: &state::AppState,
     sink: &dyn ControlSink,
     request_generation: &mut u64,
     last_intent: &mut Option<EggpoolIntentRequest>,
+    refresh: bool,
 ) {
-    let Some(period) = app_state.eggpool_period_request else {
+    let Some(mut intent) = current_eggpool_intent(app_state, *last_intent) else {
         return;
     };
-    // No EggPool entry, or the daemon already converged on this exact window:
-    // there is nothing outstanding to re-offer.
-    if app_state
-        .eggpool
-        .as_ref()
-        .is_none_or(|eggpool| eggpool.period == period)
-    {
-        return;
-    }
-    let intent = EggpoolIntentRequest {
-        active: app_state.active_pane == state::Pane::Eggpool,
-        period,
-        refresh: false,
-    };
-    if *last_intent == Some(intent) {
+    intent.refresh = refresh;
+    let handshake_baseline = (*last_intent).is_none()
+        && !intent.active
+        && app_state.eggpool_period_request.is_none()
+        && !refresh;
+    // Re-sending an identical intent would mint no new worker generation, so
+    // it is skipped rather than queued. The manual refresh is the one case
+    // where an unchanged intent is still worth sending.
+    if handshake_baseline || (!refresh && *last_intent == Some(intent)) {
         return;
     }
     *request_generation = request_generation.saturating_add(1);
@@ -538,8 +519,8 @@ fn forward_cron_intent(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_document, dispatch_action, retry_pending_eggpool_intent, ControlSink,
-        CronIntentRequest, EggpoolIntentRequest,
+        apply_document, dispatch_action, forward_eggpool_intent, ControlSink, CronIntentRequest,
+        EggpoolIntentRequest,
     };
     use gregg::action;
     use gregg::clientd::frontend::FrontError;
@@ -598,6 +579,7 @@ mod tests {
     struct RefusingSink {
         accept: bool,
         eggpool_intents: RefCell<usize>,
+        eggpool_requests: RefCell<Vec<EggpoolIntentRequest>>,
         cron_intents: RefCell<usize>,
     }
 
@@ -606,6 +588,7 @@ mod tests {
             Self {
                 accept: true,
                 eggpool_intents: RefCell::new(0),
+                eggpool_requests: RefCell::new(Vec::new()),
                 cron_intents: RefCell::new(0),
             }
         }
@@ -614,8 +597,14 @@ mod tests {
             Self {
                 accept: false,
                 eggpool_intents: RefCell::new(0),
+                eggpool_requests: RefCell::new(Vec::new()),
                 cron_intents: RefCell::new(0),
             }
+        }
+
+        /// The newest `EggPool` intent this sink was asked to send.
+        fn last_eggpool_intent(&self) -> Option<EggpoolIntentRequest> {
+            self.eggpool_requests.borrow().last().copied()
         }
 
         fn outcome(&self) -> Result<(), FrontError> {
@@ -634,10 +623,11 @@ mod tests {
 
         fn request_eggpool_intent(
             &self,
-            _intent: &EggpoolIntentRequest,
+            intent: &EggpoolIntentRequest,
             _generation: u64,
         ) -> Result<(), FrontError> {
             *self.eggpool_intents.borrow_mut() += 1;
+            self.eggpool_requests.borrow_mut().push(*intent);
             self.outcome()
         }
 
@@ -653,11 +643,11 @@ mod tests {
         }
     }
 
-    fn snapshot_with_eggpool(period: EggpoolPeriod) -> FrontendSnapshot {
-        let mut snapshot = FrontendSnapshot::empty(vec![SystemSnapshotDto::placeholder(
-            0,
-            Reachability::Pending,
-        )]);
+    fn snapshot_with_eggpool_entry(
+        systems: Vec<SystemSnapshotDto>,
+        period: EggpoolPeriod,
+    ) -> FrontendSnapshot {
+        let mut snapshot = FrontendSnapshot::empty(systems);
         snapshot.eggpool = Some(EggpoolSnapshotDto {
             endpoint: EggpoolEntry {
                 id: "pool".to_owned(),
@@ -680,6 +670,13 @@ mod tests {
             last_health_error: None,
         });
         snapshot
+    }
+
+    fn snapshot_with_eggpool(period: EggpoolPeriod) -> FrontendSnapshot {
+        snapshot_with_eggpool_entry(
+            vec![SystemSnapshotDto::placeholder(0, Reachability::Pending)],
+            period,
+        )
     }
 
     fn app_with_eggpool() -> AppState {
@@ -990,7 +987,7 @@ mod tests {
         );
 
         // The arriving document is the retry: no key press in between.
-        retry_pending_eggpool_intent(&app_state, &sink, &mut generation, &mut last_intent);
+        forward_eggpool_intent(&app_state, &sink, &mut generation, &mut last_intent, false);
         assert_eq!(
             *sink.eggpool_intents.borrow(),
             3,
@@ -1002,7 +999,9 @@ mod tests {
     /// Once the daemon converges, the request is cleared and the retry stops.
     #[test]
     fn a_confirmed_period_stops_the_retry() {
-        let mut app_state = app_with_eggpool();
+        let mut initial = snapshot_with_eggpool(EggpoolPeriod::Day);
+        initial.generation = 1;
+        let mut app_state = AppState::from_snapshot(&initial);
         let sink = RefusingSink::accepting();
         let mut generation = 0_u64;
         let mut last_intent: Option<EggpoolIntentRequest> = None;
@@ -1030,6 +1029,7 @@ mod tests {
 
         // The daemon answers with the window it converged on.
         let mut snapshot = snapshot_with_eggpool(requested);
+        snapshot.generation = 2;
         snapshot
             .eggpool
             .as_mut()
@@ -1042,11 +1042,144 @@ mod tests {
         );
 
         let before = *sink.eggpool_intents.borrow();
-        retry_pending_eggpool_intent(&app_state, &sink, &mut generation, &mut last_intent);
+        forward_eggpool_intent(&app_state, &sink, &mut generation, &mut last_intent, false);
         assert_eq!(
             *sink.eggpool_intents.borrow(),
             before,
             "a converged window must not keep re-offering an intent"
         );
+    }
+
+    /// An EggPool-only configuration auto-opens the pane on its first
+    /// document; without sending that activation the daemon keeps the worker
+    /// inactive and the pane stays on its loading line forever.
+    #[test]
+    fn eggpool_only_first_document_sends_activation_intent() {
+        let mut app_state = AppState::blank();
+        let sink = RefusingSink::accepting();
+        let mut generation = 0_u64;
+        let mut last_intent: Option<EggpoolIntentRequest> = None;
+        let mut last_cron_intent: Option<CronIntentRequest> = Some(CronIntentRequest::closed());
+        let mut snapshot = snapshot_with_eggpool_entry(Vec::new(), EggpoolPeriod::Day);
+        snapshot.generation = 1;
+
+        let _ = apply_document(
+            &mut app_state,
+            &snapshot,
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+
+        assert_eq!(app_state.active_pane, gregg::state::Pane::Eggpool);
+        assert_eq!(
+            sink.last_eggpool_intent(),
+            Some(EggpoolIntentRequest {
+                active: true,
+                period: EggpoolPeriod::Day,
+                refresh: false,
+            })
+        );
+        assert_eq!(last_intent, sink.last_eggpool_intent());
+    }
+
+    /// A reload that empties Systems while `EggPool` remains auto-switches the
+    /// pane into `EggPool`, and that transition must publish activation intent.
+    #[test]
+    fn reload_auto_switch_to_eggpool_sends_activation_intent() {
+        let mut app_state = AppState::blank();
+        let sink = RefusingSink::accepting();
+        let mut generation = 0_u64;
+        let mut last_intent: Option<EggpoolIntentRequest> = None;
+        let mut last_cron_intent: Option<CronIntentRequest> = Some(CronIntentRequest::closed());
+        let mut first = snapshot_with_eggpool(EggpoolPeriod::Day);
+        first.generation = 1;
+
+        let _ = apply_document(
+            &mut app_state,
+            &first,
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+        assert_eq!(app_state.active_pane, gregg::state::Pane::Systems);
+        assert_eq!(
+            *sink.eggpool_intents.borrow(),
+            0,
+            "the handshake baseline already agrees while the pane is closed"
+        );
+
+        let mut switched = snapshot_with_eggpool_entry(Vec::new(), EggpoolPeriod::Day);
+        switched.generation = 2;
+        let _ = apply_document(
+            &mut app_state,
+            &switched,
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+
+        assert_eq!(app_state.active_pane, gregg::state::Pane::Eggpool);
+        assert_eq!(
+            sink.last_eggpool_intent(),
+            Some(EggpoolIntentRequest {
+                active: true,
+                period: EggpoolPeriod::Day,
+                refresh: false,
+            })
+        );
+    }
+
+    /// A reload that removes `EggPool` auto-closes the pane; the previous
+    /// activation must be cleared so the daemon does not keep this subscriber
+    /// marked active for a pane that no longer exists.
+    #[test]
+    fn reload_auto_close_deactivates_previous_intent() {
+        let mut app_state = AppState::blank();
+        let sink = RefusingSink::accepting();
+        let mut generation = 0_u64;
+        let mut last_intent: Option<EggpoolIntentRequest> = None;
+        let mut last_cron_intent: Option<CronIntentRequest> = Some(CronIntentRequest::closed());
+        let mut open = snapshot_with_eggpool_entry(Vec::new(), EggpoolPeriod::Day);
+        open.generation = 1;
+
+        let _ = apply_document(
+            &mut app_state,
+            &open,
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+        assert_eq!(app_state.active_pane, gregg::state::Pane::Eggpool);
+
+        let mut closed = FrontendSnapshot::empty(vec![SystemSnapshotDto::placeholder(
+            0,
+            Reachability::Pending,
+        )]);
+        closed.generation = 2;
+        let _ = apply_document(
+            &mut app_state,
+            &closed,
+            &sink,
+            &mut generation,
+            &mut last_intent,
+            &mut last_cron_intent,
+        );
+
+        assert!(app_state.eggpool.is_none());
+        assert_eq!(app_state.active_pane, gregg::state::Pane::Systems);
+        assert_eq!(
+            sink.last_eggpool_intent(),
+            Some(EggpoolIntentRequest {
+                active: false,
+                period: EggpoolPeriod::Day,
+                refresh: false,
+            })
+        );
+        assert_eq!(*sink.eggpool_intents.borrow(), 2);
     }
 }

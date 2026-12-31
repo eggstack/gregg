@@ -72,6 +72,13 @@ const QUIT_ENTRY: &str = "Quit Gregg";
 /// The line the GUI prints when it could not create a system tray.
 const TRAY_UNAVAILABLE: &str = "gregg-gui: tray=unavailable";
 
+/// Whether the native menu is the context menu: exactly one entry, and that
+/// entry is [`QUIT_ENTRY`]. Any extra launcher entry is a regression even
+/// though the labels still "contain" `Quit Gregg`.
+fn is_context_menu(labels: &[String]) -> bool {
+    labels.len() == 1 && labels[0].as_str() == QUIT_ENTRY
+}
+
 /// How many lines of GUI output are kept for failure messages.
 const TRANSCRIPT_LIMIT: usize = 400;
 
@@ -816,10 +823,7 @@ async fn run_with_host(args: &Args) -> Result<(), String> {
             // appear once the first fleet document has arrived: that is what
             // proves the tray carries the fleet and not a placeholder.
             let tooltip_carries = candidate.tooltip_title.contains(&args.expect_status);
-            let menu_carries = candidate
-                .labels
-                .iter()
-                .any(|label| label.contains(QUIT_ENTRY));
+            let menu_carries = is_context_menu(&candidate.labels);
             if tooltip_carries && menu_carries {
                 break candidate;
             }
@@ -827,7 +831,7 @@ async fn run_with_host(args: &Args) -> Result<(), String> {
                 return Err(format!(
                     "the tray never carried the live fleet state: the tooltip was {:?} \
                      (expected it to contain {:?}) and the menu labels were {:?} \
-                     (expected one to mention {:?}); GUI output:\n{}",
+                     (expected exactly [{:?}] and nothing else); GUI output:\n{}",
                     candidate.tooltip_title,
                     args.expect_status,
                     candidate.labels,
@@ -876,9 +880,15 @@ async fn run_with_host(args: &Args) -> Result<(), String> {
                 state.tooltip_title, args.host_name
             ),
         );
+        if !is_context_menu(&state.labels) {
+            return Err(format!(
+                "the tray menu labels are {:?}; expected exactly [{:?}] and nothing else",
+                state.labels, QUIT_ENTRY
+            ));
+        }
         pass(
             "tray-menu-is-the-context-menu",
-            format!("a menu label mentions {QUIT_ENTRY:?}"),
+            format!("the menu carries exactly {QUIT_ENTRY:?} and nothing else"),
         );
 
         // The pulldown's *placement*, asserted rather than assumed.
@@ -1143,5 +1153,22 @@ async fn main() {
             println!("sni-host: FAIL {err}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_context_menu, QUIT_ENTRY};
+
+    #[test]
+    fn context_menu_requires_exactly_the_quit_entry() {
+        assert!(is_context_menu(&[QUIT_ENTRY.to_owned()]));
+        assert!(!is_context_menu(&[]));
+        assert!(!is_context_menu(&[
+            QUIT_ENTRY.to_owned(),
+            "Open Gregg".to_owned()
+        ]));
+        assert!(!is_context_menu(&["Quit Gregg now".to_owned()]));
+        assert!(!is_context_menu(&["quit gregg".to_owned()]));
     }
 }

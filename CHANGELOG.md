@@ -13,6 +13,32 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-9 correctness fixes (Plan 200):** the `gregg`
+  frontend derives its EggPool `(active, period)` intent from the adopted state
+  and publishes it after every action and document (including a reload that
+  switches into the pane or removes the EggPool entry), skips the daemon's
+  `(inactive, Hour)` handshake baseline, and remembers intents only after a
+  successful send; CI and the default local check run both bash regression
+  suites and Linux runs the separate `sni-host` format/lint/test checks; the
+  optional GUI reports the placement source and resolved work-area position for
+  both anchored and fallback placement, and the tray exercise requires the
+  native menu to carry exactly `Quit Gregg`; the PowerShell installer reports
+  the original download failure and guards an empty or malformed checksum file;
+  the Linux legacy installer creates the `greggd` system group before the user
+  and the macOS legacy installer preflights binary architecture (accepting
+  universal binaries and warning on unknown output) without a pipefail grep and
+  probes the launchd service without a SIGPIPE false negative;
+  `count_occurrences` handles a zero match under `pipefail`; `greggd` refuses
+  to rewrite a non-UTF-8 crontab table (fail closed), the macOS IOKit iterator is
+  released on every early return, `HealthResponse::failed` and
+  `HealthResponseV2::failed` normalize a `Warming` category to
+  `CollectorFailure` so the wire pair round-trips, Windows permission rerun
+  hints use PowerShell single-quoted `& 'exe'` invocations, scheduler
+  validation rejects a `pending_since_unix_ms` that contradicts the published
+  state (`PendingTimestampMismatch`), child wait errors during timeout cleanup
+  settle pipes before returning the original error, and candidate-version
+  comparison accepts only LF/CRLF terminators (never a bare CR).
+
 - **Repository audit cycle-8 correctness fixes (Plan 199):** the optional Slint
   GUI commits an unselected selection to the first rendered host while keeping
   an existing stale host id, releases the selected cron display intent on every

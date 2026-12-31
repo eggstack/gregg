@@ -500,8 +500,11 @@ function Install-Program {
             }
         } catch {
             $downloadSucceeded = $false
+            # Capture the original download failure before the nested HEAD
+            # probe overwrites $_ in its own catch block.
+            $downloadError = $_
             # Try to extract HTTP status
-            $resp = $_.Exception.Response
+            $resp = $downloadError.Exception.Response
             if ($resp -and $resp.StatusCode) {
                 $httpCode = [int]$resp.StatusCode
             } else {
@@ -518,7 +521,7 @@ function Install-Program {
                 Invoke-CargoFallback -Program $Program -Scope $Scope -ExistingVersion $ExistingVersion
                 return
             } else {
-                throw "failed to download $Asset from $Url (HTTP $httpCode): $($_.Exception.Message)"
+                throw "failed to download $Asset from $Url (HTTP $httpCode): $($downloadError.Exception.Message)"
             }
         }
 
@@ -539,8 +542,15 @@ function Install-Program {
         }
 
         # Verify SHA-256 before execution (lowercase + 64 hex digits,
-        # matching the Rust updater contract).
-        $Expected = ((Get-Content -LiteralPath $ShaFile -Raw).Split()[0]).Trim().ToLower()
+        # matching the Rust updater contract). Guard null/whitespace content
+        # before indexing so an empty checksum file gets the clean diagnostic
+        # instead of a PowerShell indexing failure.
+        $ShaRaw = Get-Content -LiteralPath $ShaFile -Raw
+        $ShaParts = @()
+        if ($null -ne $ShaRaw) {
+            $ShaParts = @($ShaRaw -split '\s+' | Where-Object { $_ -ne '' })
+        }
+        $Expected = if ($ShaParts.Count -gt 0) { $ShaParts[0].Trim().ToLower() } else { "" }
         if (-not $Expected -or $Expected -notmatch '^[0-9a-f]{64}$') {
             throw "checksum file is empty or malformed: $ShaFile"
         }

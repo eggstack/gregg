@@ -8,9 +8,10 @@
 # OWN checks, and this script is them.
 #
 # The GUI's CI job runs this script for its Rust checks (fmt, clippy, tests
-# and the release build) and then runs the platform-native tray exercises
-# against the artifacts it built. So a green run here is the same Rust claim a
-# green CI run makes; the native tray exercises themselves are CI-only.
+# and the release build; on Linux also the separate sni-host workspace's
+# fmt/clippy/tests) and then runs the platform-native tray exercises against
+# the artifacts it built. So a green run here is the same Rust claim a green
+# CI run makes; the native tray exercises themselves are CI-only.
 #
 # Usage:
 #   ./scripts/check-gui.sh [--help]
@@ -26,8 +27,9 @@ usage() {
 Usage: scripts/check-gui.sh [--help]
 
 Runs the optional GUI workspace's own checks: fmt, clippy, tests and a
-release build. The GUI is a separate Cargo workspace, so these are not part
-of scripts/check-local.sh.
+release build, plus (on Linux) the separate sni-host workspace's fmt, clippy
+and tests. The GUI is a separate Cargo workspace, so these are not part of
+scripts/check-local.sh.
 
 Options:
   --help       Show this help message and exit.
@@ -89,6 +91,18 @@ run_or_fail cargo test --manifest-path apps/gregg-gui/Cargo.toml
 
 step "cargo build --manifest-path apps/gregg-gui/Cargo.toml --release"
 run_or_fail cargo build --manifest-path apps/gregg-gui/Cargo.toml --release
+
+# The CI-only Linux tray host is its own Cargo workspace, so the GUI workspace
+# checks above do not see it. Lint and test it on Linux, where it runs.
+if [[ "$(uname -s)" == "Linux" ]]; then
+    SNI_MANIFEST="${REPO_ROOT}/apps/gregg-gui/native/sni-host/Cargo.toml"
+    step "cargo fmt --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml -- --check"
+    run_or_fail cargo fmt --manifest-path "${SNI_MANIFEST}" -- --check
+    step "cargo clippy --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml --all-targets -- -D warnings"
+    run_or_fail cargo clippy --manifest-path "${SNI_MANIFEST}" --all-targets -- -D warnings
+    step "cargo test --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml"
+    run_or_fail cargo test --manifest-path "${SNI_MANIFEST}"
+fi
 
 BINARY="${REPO_ROOT}/apps/gregg-gui/target/release/gregg-gui"
 if [[ -f "${BINARY}" ]]; then

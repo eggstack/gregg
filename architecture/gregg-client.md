@@ -228,7 +228,14 @@ Frontend B ─┴─────────────────────
   like a window change), so an in-flight result from the previous generation is
   rejected as stale. Intents are keyed by the accept loop's
   stable subscriber id, so a frontend that refreshes often cannot leave a stale
-  active entry behind.
+  active entry behind. The frontend derives its whole `(active, period)` intent
+  from the adopted state after every action and incoming document — an
+  EggPool-only config opens the pane on the first document and a reload can
+  switch into or out of it — publishes it when it differs from the last
+  successfully sent intent (or on a manual refresh), sends deactivation when a
+  reload removes the EggPool entry, remembers an intent only after a successful
+  send, and skips the daemon's `(inactive, Hour)` handshake baseline on the
+  first document.
 - **No fallback.** A frontend that cannot reach a compatible daemon reports the
   reason and exits. A silent direct-polling fallback would double the request
   budget exactly when the daemon is unhealthy and would make the failure
@@ -1442,8 +1449,9 @@ and retires on disconnect.
 **The intent governs transmission and never fetching.** This is the load-bearing
 distinction: the daemon polls with no TUI attached, so opening the pane in ten
 windows costs the fleet exactly what zero windows cost. A cron intent the
-control channel refused is re-offered when a document arrives, matching the
-EggPool retry drain, so a transient refusal cannot strand the pane.
+control channel refused is re-offered when a document arrives — both EggPool
+and cron intents are derived from the adopted state on every document — so a
+transient refusal cannot strand the pane.
 
 ### Capability is not reachability
 

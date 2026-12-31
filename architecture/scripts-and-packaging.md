@@ -14,6 +14,7 @@ Primary local validation scripts. Two modes:
 **Default mode (short routine loop, both scripts default to `--all-targets --all-features`):**
 1. `cargo fmt --all -- --check`
 2. `cargo test --workspace --all-targets --all-features`
+3. `bash scripts/tests/test-install-rerun.sh` and `bash scripts/test-verify-installed-daemon.sh` (the installer/verifier bash regression suites; `check-local.ps1` runs the equivalent Rust checks without the Unix bash suites)
 
 **`--release` mode** (adds):
 1. Full workspace Clippy and documentation
@@ -47,6 +48,19 @@ Unit tests for the verifier script. Exercises against a fake daemon
 - Health timeout
 - Malformed status JSON
 - Nonzero shutdown
+
+Run by the default `scripts/check-local.sh` tier and the blocking CI scripts
+job.
+
+### test-install-rerun.sh
+
+Bash regression suite for the bootstrap and legacy installers against fake
+binaries and `PATH` shims: rerun classification (`absent`/`replace`/`foreign`),
+client-daemon and daemon transitions, checksum/version failure handling,
+macOS architecture preflight (match, mismatch, universal binary, unknown
+output), and the suite's own `count_occurrences` helper under `pipefail`.
+Run by the default `scripts/check-local.sh` tier and the blocking CI scripts
+job.
 
 ### smoke-windows.ps1
 
@@ -117,7 +131,7 @@ exits nonzero with a clear error when run under non-bash `sh`).
 - `-Component Gregg|Greggd|Both` plus optional `-Version X.Y.Z`;
 - detects `PROCESSOR_ARCHITECTURE`/`Is64BitOperatingSystem` (`AMD64` → `x86_64-pc-windows-msvc`; `ARM64`/unknown → source-only fallback);
 - constructs the same `latest/download` / `download/vX.Y.Z` URLs for `gregg-<target>.exe` / `greggd-<target>.exe` and `.sha256`;
-- `Invoke-WebRequest` to a private temp dir, `Get-FileHash -Algorithm SHA256` verification, candidate `version` check; `-Version` accepts strict `X.Y.Z` only (same early prerelease rejection as `install.sh`); the Cargo staging root is removed in a `finally` block;
+- `Invoke-WebRequest` to a private temp dir, `Get-FileHash -Algorithm SHA256` verification (a null, empty, or whitespace-only checksum file is rejected as malformed; a failed download reports the original download exception, not a nested probe error), candidate `version` check; `-Version` accepts strict `X.Y.Z` only (same early prerelease rejection as `install.sh`); the Cargo staging root is removed in a `finally` block;
 - installs `gregg` user-local where appropriate and `greggd` to `%ProgramFiles%\Gregg` when Administrator (preserving `%ProgramData%\gregg\greggd.toml`), with SCM registration (`LocalService`, `auto` start, failure restart) owned by the installer; `startup install` on Windows is state-reporting only (`startup instructions` prints SCM commands) and there is a single canonical SCM implementation;
 - **Plan 165: the `LocalService` SCM registration is `greggd`'s alone.** A non-Administrator `gregg` install registers the client daemon's current-user Startup-folder entry via `gregg daemon startup install`; an Administrator install registers nothing, because a client daemon must never run as a service account. A same-scope replacement transitions an identified client daemon before registering, so a Startup entry never points at a replaced image; `Install-VerifiedCandidate` probes `daemon status` before copying, stops an owned running user-local client daemon before overwriting `gregg.exe` (recording that it stopped it), restores the old daemon if the copy fails, and passes the stopped state to the post-copy transition so it restarts against the new binary without a duplicate stop. The pre-copy probe throws before `Copy-Item` and the post-copy transition throws after replacement with retry guidance on any exit other than 0 (running), 4, or legacy 3 (definite absence), so uncertainty never replaces a binary behind a possibly running daemon;
 - same destination classification (`absent`/`replace`/`foreign`) and install-vs-update reporting as Unix, with staging-only Cargo fallback (temp `--root`, verified staged binary, copy-then-cleanup). As on Unix, **the Cargo fallback performs the Plan 165 client-daemon transition, not just the Startup-folder registration** — the two were previously split, so a staged candidate registered an entry for a replacement whose running daemon was left un-transitioned. Both acquisition paths now call one `Transition-UserLocalClientd`.
@@ -141,7 +155,7 @@ Both binaries share the same binary-first contract:
 - Bounded `curl -fsSL --max-time 90` download to an exclusive owner-private `tempfile::TempDir`, SHA-256 via `sha2` crate (not platform tools) before any `chmod +x` or execution, then `candidate version` must equal `"<program> X.Y.Z"` with exit 0.
 - Staged before touching current exe; `current_exe()` derived destination (never assumed prefix); symlink policy: if `current_exe()` is a symlink, replace the resolved target and preserve the symlink; Unix same-filesystem atomic rename via `self-replace` 1.5.0 (Rust 1.63, small `tempfile`/`windows-sys` footprint, preserves `0600` -> `0755` etc.), Windows running-image via `self-replace`.
 - Cargo fallback owns its child process and kills/reaps it when the bounded build deadline expires. It does not leave a compiler running in the background or copy a verified candidate to a predictable shared-temp pathname.
-- Permission probe before any `greggd` shutdown; on `PermissionDenied` prints a shared platform-correct rerun hint from `elevated_rerun_command` (Unix `sudo` with quoted executable and any selected `--config`; Administrator terminal/PowerShell guidance with Windows-quoted paths on Windows) and returns 4 without stopping daemon; no internal elevation; uninstall hints preserve `--purge`.
+- Permission probe before any `greggd` shutdown; on `PermissionDenied` prints a shared platform-correct rerun hint from `elevated_rerun_command` (Unix `sudo` with quoted executable and any selected `--config`; on Windows an Administrator terminal/PowerShell `& 'exe' [--config 'cfg']` invocation with single-quoted PowerShell literals) and returns 4 without stopping daemon; no internal elevation; uninstall hints preserve `--purge`.
 - `greggd` fully prepares and verifies the candidate before stopping a running Windows SCM service; stop failure is a hard pre-replacement error. It preserves config/registration and restarts only when running/managed, but manager mutation requires the registration's exact executable target; foreign/unknown ownership fails closed and Windows has no direct fallback for missing SCM. Stopped services remain stopped; successful replacement + failed restart is `UpdatedButRestartFailed` with installed version and exact retry command and nonzero exit. Direct/cron restart proves endpoint absence before spawning and waits for valid Gregg health readiness before success.
 - Installer and updater share the `eggstack/gregg` prefix, target suffixes, tag `vX.Y.Z`, and `.sha256` contract; `gregg-protocol` remains free of updater concerns; no background checks, TUI notifications, or package-manager integration.
 
@@ -160,12 +174,13 @@ All install scripts (bootstrap and legacy):
 - Create platform-specific default config if absent
 
 **Linux** (`install-linux.sh`):
-- Creates `greggd` system user
+- Creates the `greggd` system group (ensuring `getent group greggd` or `groupadd --system greggd` before user creation) and `greggd` system user with `--gid greggd`
 - Installs binary to `/usr/local/bin`
 - Creates `/etc/gregg/greggd.toml` (default if absent)
 - Installs systemd unit file, reloads systemd
 
 **macOS** (`install-macos.sh`):
+- Preflights binary architecture with `file` (a universal binary naming both architectures passes on either host; unknown output warns and continues) without a pipefail-sensitive `grep` pipeline; `GREGG_INSTALL_MACOS_TEST_ARCH=1` with `GREGG_TEST_HOST_ARCH` runs only that check without root
 - Installs binary to `/usr/local/bin`
 - Creates `/Library/Application Support/gregg/greggd.toml`
 - Installs launchd plist
@@ -252,13 +267,15 @@ pull requests:
 - **Linux**: fmt, full-workspace Clippy (`--all-targets --all-features --
   -D warnings`), and full workspace tests
 - **Scripts** (`ubuntu-latest`): `shellcheck -x` over `scripts/*.sh`,
-  `packaging/*.sh`, `scripts/tests/*.sh`, and `apps/gregg-gui/native/*.sh`, plus
-  `python3 -m pytest scripts/tests`. Both are **blocking**: the Rust gates
-  cannot see the installer, the maintenance scripts, or the Python harness
-  that drives the TUI test drivers, so this job is the only thing standing
-  between a shell/Python regression and a release. It installs the Rust
-  toolchain because one pytest case shells out to the sustained runner, which
-  builds the gregg test binary first.
+  `packaging/*.sh`, `scripts/tests/*.sh`, and `apps/gregg-gui/native/*.sh`,
+  `bash scripts/tests/test-install-rerun.sh`, `bash
+  scripts/test-verify-installed-daemon.sh`, and `python3 -m pytest
+  scripts/tests`. All are **blocking**: the Rust gates cannot see the
+  installer, the maintenance scripts, the bash regression suites, or the
+  Python harness that drives the TUI test drivers, so this job is the only
+  thing standing between a shell/Python regression and a release. It installs
+  the Rust toolchain because one pytest case shells out to the sustained
+  runner, which builds the gregg test binary first.
 - **macOS**: native workspace check + native macOS collector smoke (arm64 + Intel matrix)
 - **Windows** (`windows-2022`): full-workspace Clippy (`--all-targets
   --all-features -- -D warnings`), all-target/all-feature workspace tests,
@@ -266,7 +283,8 @@ pull requests:
   and the bounded SCM lifecycle smoke
 - **GUI** (`ubuntu-latest`, `macos-15`, `windows-2022`): the separate
   `apps/gregg-gui` workspace's `scripts/check-gui.sh` (fmt, Clippy `-D
-  warnings`, tests, release build) plus native tray exercises — a Linux
+  warnings`, tests, release build; on Linux also the separate `sni-host`
+  workspace's fmt, Clippy, and tests) plus native tray exercises — a Linux
   StatusNotifierItem host under `xvfb-run` and a native Windows window/tray
   start — with Linux build/runtime dependencies (including pkg-config,
   fontconfig, and xkbcommon) installed first

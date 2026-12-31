@@ -156,7 +156,8 @@ output is available to any client that can reach the unauthenticated daemon
 listener, so keep that listener on a trusted network. See [Daemon](docs/daemon.md).
 
 The optional EggPool pane displays periodized usage metrics and separate
-service-health information. See [Client](docs/client.md#eggpool).
+service-health information; opening the pane activates its shared polling
+worker and closing it deactivates the worker. See [Client](docs/client.md#eggpool).
 
 ## Supported release targets
 

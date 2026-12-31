@@ -147,7 +147,10 @@ strictly above threshold; `load_unavailable` carries no observed; deferred rows
 cannot be running and only deferred rows carry `next_retry_unix_ms`; retained
 gates on idle/running/slot-waiting rows are valid), `ConflictingChildStatus`
 (no exit code and signal together), `RunningTimestampMismatch`
-(`running_since_unix_ms` exactly on a running row), `StatusWithoutChild`,
+(`running_since_unix_ms` exactly on a running row), `PendingTimestampMismatch`
+(`pending_since_unix_ms` absent on `idle` and present on
+`waiting_for_slot`/`load_high`/`load_unavailable`; `running` accepts either),
+`StatusWithoutChild`,
 `DurationWithoutChild`, `NonMonotonicSequence`, `DuplicateJobName`,
 `TimestampOutOfRange`, `UnknownLoadWindow`.
 
@@ -183,7 +186,9 @@ The state/category pairing is a total allowlist enforced on deserialize:
 rejected when it contains NUL. `ready()` debug-asserts the snapshot
 invariant; `try_ready()` validates first and returns the structured violation
 list, and the daemon serves a `failed` envelope rather than a `200` when a
-cached snapshot fails validation.
+cached snapshot fails validation. The infallible `failed()` constructors
+normalize a `Warming` category to `CollectorFailure` so the emitted pair is
+always wire-valid; `try_failed()` rejects `Warming` rather than normalizing.
 
 ## Test support
 

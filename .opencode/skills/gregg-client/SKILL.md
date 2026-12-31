@@ -260,7 +260,7 @@ keeps Ctrl-C only.
 
 The main event loop uses `tokio::select!` biased to process:
 1. **User input events** from crossterm → translate to actions → apply to presentation state, forward daemon-bound requests (input before frames so a flood of documents cannot starve `Quit`). Key `Release` events are ignored (only Press/Repeat actuate), and the event stream is created before entering raw terminal mode so an init failure cannot strand the terminal.
-2. **Daemon frames** → `Snapshot` is adopted (and retries a refused EggPool intent and re-offers a refused cron intent); `Hello`/`ControlAck` are not render-visible; `ShuttingDown`/`VersionMismatch`/`ProtocolError` exit with the daemon's reason
+2. **Daemon frames** → `Snapshot` is adopted (re-deriving the EggPool and cron intents from the adopted state, so an initial auto-open, a reload that switches into or out of EggPool, and refused intents are all published); `Hello`/`ControlAck` are not render-visible; `ShuttingDown`/`VersionMismatch`/`ProtocolError` exit with the daemon's reason
 3. **Highlight deadline** (`tokio::time::Sleep` arm; Plan 087) — when armed by a selection-changing Systems action, it dispatches `Action::ClearSelectionHighlight` roughly ten seconds later so the reverse-video styling disappears even when no other event fires.
 
 The loop draws the initial frame immediately and then gates complete-frame
@@ -690,7 +690,12 @@ that refreshes often cannot leave a stale active entry behind. `j`/`k` records a
 *request* in `AppState::eggpool_period_request`; the pane only ever shows a
 period the daemon actually fetched. `refresh: true` is the manual-refresh escape
 hatch, without which a re-sent identical intent could not mint a new worker
-generation.
+generation. The frontend derives the whole intent from adopted state after
+every action and incoming document (initial auto-open and a reload switching
+into or out of the pane included), sends it only when it differs from the last
+successfully sent intent or on refresh, records it only after a successful
+send, sends deactivation when the EggPool entry is removed, and skips the
+`(inactive, Hour)` handshake baseline on the first document.
 
 The worker's latest-desired-state convergence must stay live **while a completed
 result is backpressured**, not only while an HTTP request is in flight. The

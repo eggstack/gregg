@@ -1211,7 +1211,7 @@ mod tests {
             InstallError::Permission { message } => assert_eq!(
                 message,
                 if cfg!(windows) {
-                    r#"systemctl stop greggd was denied; rerun as root: run from an Administrator terminal/PowerShell: "/opt/My Tools/it's greggd" uninstall"#
+                    r"systemctl stop greggd was denied; rerun as root: run from an Administrator terminal/PowerShell: & '/opt/My Tools/it''s greggd' uninstall"
                 } else {
                     "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' uninstall"
                 }
@@ -1230,7 +1230,7 @@ mod tests {
             InstallError::Permission { message } => assert_eq!(
                 message,
                 if cfg!(windows) {
-                    r#"systemctl stop greggd was denied; rerun as root: run from an Administrator terminal/PowerShell: "/opt/My Tools/it's greggd" --config "/opt/My Tools/custom config.toml" uninstall --purge"#
+                    r"systemctl stop greggd was denied; rerun as root: run from an Administrator terminal/PowerShell: & '/opt/My Tools/it''s greggd' --config '/opt/My Tools/custom config.toml' uninstall --purge"
                 } else {
                     "systemctl stop greggd was denied; rerun as root: sudo '/opt/My Tools/it'\\''s greggd' --config '/opt/My Tools/custom config.toml' uninstall --purge"
                 }

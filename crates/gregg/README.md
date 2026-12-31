@@ -69,7 +69,10 @@ inspect every startup method available on the host. The installer verifies the
 artifact it wrote before reporting success, and removal attempts every
 remaining step before returning the first failure. Condensed offline rows keep
 distinct names and failure categories at narrow widths, and the EggPool footer
-age advances with the success event instant. In the Systems pane, `Ctrl-R`
+age advances with the success event instant. Opening the EggPool pane (including
+an EggPool-only configuration's first document or a reload that switches into
+the pane) activates the shared polling worker, and closing the pane or removing
+the EggPool entry deactivates it. In the Systems pane, `Ctrl-R`
 hot-applies changed polling, timeout, concurrency, and cron cache depth
 settings.
 See the [client guide](https://github.com/eggstack/gregg/blob/main/docs/client.md)

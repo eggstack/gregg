@@ -103,8 +103,10 @@ pub fn verify_checksum(file: &Path, sha_file: &Path) -> Result<(), UpdateError> 
 /// stripped; surrounding whitespace is significant so padded output fails.
 #[must_use]
 pub fn candidate_output_matches(program: &str, expected_version: &str, stdout: &str) -> bool {
-    let normalized = stdout.strip_suffix('\n').unwrap_or(stdout);
-    let normalized = normalized.strip_suffix('\r').unwrap_or(normalized);
+    let normalized = stdout
+        .strip_suffix("\r\n")
+        .or_else(|| stdout.strip_suffix('\n'))
+        .unwrap_or(stdout);
     normalized == format!("{program} {expected_version}")
 }
 
@@ -217,6 +219,15 @@ mod tests {
             "1.0.12",
             "gregg 1.0.12\n"
         ));
+        assert!(candidate_output_matches(
+            "gregg",
+            "1.0.12",
+            "gregg 1.0.12\r\n"
+        ));
+        assert!(
+            !candidate_output_matches("gregg", "1.0.12", "gregg 1.0.12\r"),
+            "a bare trailing CR is not a line ending"
+        );
         assert!(!candidate_output_matches("gregg", "1.0.12", "gregg 1.0.11"));
         assert!(!candidate_output_matches(
             "gregg",

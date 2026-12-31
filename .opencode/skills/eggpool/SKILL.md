@@ -141,7 +141,7 @@ extra JSON fields stay tolerated.
 - 60-second passive refresh when active
 - Generation-based staleness like greggd polling
 - Created only for configured EggPool state
-- Activated when pane is visible, deactivated when hidden
+- Activated when pane is visible, deactivated when hidden; the frontend derives the whole `(active, period)` intent from the adopted state after every action and incoming document (not only from a key press), publishes it when it differs from the last acknowledged intent or on manual refresh, sends deactivation when a reload removes the EggPool entry, records an intent only after a successful send, and skips the daemon's `(inactive, Hour)` handshake baseline on the first document
 - Cancelled during TUI shutdown; no queued shutdown command exists
 - Plan 151 contract: the reducer owns one latest desired state
   (`active`/`period`/`generation`) and publishes it synchronously through

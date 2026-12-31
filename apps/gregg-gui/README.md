@@ -265,10 +265,14 @@ gregg-gui: tray=available
 gregg-gui: tray=unavailable reason="no StatusNotifierItem host on this desktop"
 ```
 
-And when the pulldown has been placed, one line says where it went and where it
-was allowed to go:
+And when the pulldown has been placed, a source line names how it was placed
+and a position line says where it went and where it was allowed to go. Both
+placement sources emit both lines whenever a resolved work area exists, so an
+activation-anchored placement reports the same evidence as the fallback:
 
 ```text
+gregg-gui: placement-source=macos-cursor-visible-frame
+gregg-gui: placement-source=monitor-corner-approximation
 gregg-gui: pulldown=placed x=3420 y=36 width=412 height=446 area=8,36,3824x1036
 ```
 
@@ -1149,16 +1153,18 @@ has a job of its own. The `gui` job in `.github/workflows/ci.yml` runs on
 **macOS, Windows and Linux**, natively, and:
 
 - checks the format, the lints (`-D warnings`), the tests and a release build
-  of this workspace;
+  of this workspace, plus on **Linux** the separate `sni-host` helper crate's
+  format, lints and tests;
 - on **Linux**, runs a native tray exercise against a **real
   `StatusNotifierItem` host**: `apps/gregg-gui/native/linux-tray.sh` runs
   `sni-host` in three passes, each under its own `dbus-run-session`:
   `--mode with-host`, where `sni-host` owns `org.kde.StatusNotifierWatcher`,
   starts the GUI, and asserts that the GUI registered an item whose
   **counts-only tooltip** carries the live fleet status (and must **not** name
-  a host), whose native context menu carries `Quit Gregg` and nothing else,
-  and that the GUI's `pulldown=placed` line puts the pulldown **inside** the
-  work area it reported; `--mode no-host`, on a bus with **no** host, where it
+  a host), whose native context menu carries exactly `Quit Gregg` and nothing
+  else (the exercise compares the whole label list, not a substring), and that
+  the GUI's `pulldown=placed` line puts the pulldown **inside** the work area it
+  reported; `--mode no-host`, on a bus with **no** host, where it
   asserts that the GUI reports `tray=unavailable` and keeps running; and
   `--mode watcher-lifecycle`, which owns the watcher name without a registered
   host, runs two host registration/disappearance cycles, requires a **new live
@@ -1179,7 +1185,8 @@ pulldown's native window exists, and the native window is created on the event
 loop's own terms — so the line comes when it comes.
 
 `scripts/check-gui.sh` runs the same format, lint, test and build checks on a
-developer machine, and prints the release binary's size.
+developer machine (including the Linux-only `sni-host` checks), and prints the
+release binary's size.
 
 The Windows exercise does **not** claim that the notification-area icon was
 *rendered*: the CI runner is session 0 with no `explorer.exe`, so there is no

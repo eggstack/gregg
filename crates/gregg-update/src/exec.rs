@@ -454,9 +454,9 @@ pub fn run_child_with_timeout(mut cmd: Command, timeout: Duration) -> io::Result
     let stderr = pipe_reader(child.stderr.take());
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if std::time::Instant::now() >= deadline => {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = settle_pipe(stdout);
@@ -466,7 +466,16 @@ pub fn run_child_with_timeout(mut cmd: Command, timeout: Duration) -> io::Result
                     "child process timed out and was killed",
                 ));
             }
-            None => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                // The child is still live when its wait query fails, so reap
+                // it and settle its pipe readers before returning the error.
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = settle_pipe(stdout);
+                let _ = settle_pipe(stderr);
+                return Err(error);
+            }
         }
     };
     Ok(Output {
@@ -600,9 +609,9 @@ pub(crate) fn run_child_with_timeout_capped_both(
     let stderr = pipe_reader_limited(child.stderr.take(), max_stderr_bytes);
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if std::time::Instant::now() >= deadline => {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = settle_pipe(stdout);
@@ -612,7 +621,16 @@ pub(crate) fn run_child_with_timeout_capped_both(
                     "child process timed out and was killed",
                 ));
             }
-            None => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Err(error) => {
+                // The child is still live when its wait query fails, so reap
+                // it and settle its pipe readers before returning the error.
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = settle_pipe(stdout);
+                let _ = settle_pipe(stderr);
+                return Err(error);
+            }
         }
     };
     let stdout = settle_pipe(stdout)?;

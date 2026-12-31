@@ -126,7 +126,11 @@ The daemon exposes health endpoints that distinguish three states:
 Version-specific health responses (`HealthResponse` for v1,
 `HealthResponseV2` for v2) carry the corresponding schema version and
 snapshot type. A v2 health response cannot accidentally embed a v1
-snapshot.
+snapshot. The infallible `failed()` constructors (`HealthResponse::failed`,
+`HealthResponseV2::failed`) always emit a wire-valid pair: a `Warming`
+category is normalized to `CollectorFailure` because a `failed`+`warming` pair
+violates the deserializer allowlist. `try_failed` stays strict and rejects
+`Warming` instead of normalizing it.
 
 ## Validation
 
@@ -355,7 +359,10 @@ errors. Kinds: `UnsupportedSchemaVersion`, `TooManyJobs`, `TooManyRecords`,
 `NonFiniteLoad`, `InconsistentLoadDecision`, `ConflictingChildStatus` (a child
 outcome may not carry both `exit_code` and `signal`), `RunningTimestampMismatch`
 (`running_since_unix_ms` is present exactly on a `running` row),
-`StatusWithoutChild`, `DurationWithoutChild`, `NonMonotonicSequence`,
+`PendingTimestampMismatch` (`pending_since_unix_ms` is absent on `idle` and
+present on `waiting_for_slot`/`load_high`/`load_unavailable`; a `running` row
+may carry either value), `StatusWithoutChild`, `DurationWithoutChild`,
+`NonMonotonicSequence`,
 `DuplicateJobName`, `TimestampOutOfRange`, and `UnknownLoadWindow`.
 `InconsistentLoadDecision` covers a load-deferred row with no gate, a
 `load_high` row without a finite observed reading **strictly above** its

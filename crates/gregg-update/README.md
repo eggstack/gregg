@@ -12,4 +12,5 @@ after canonicalization where possible, with lexical absolute-path fallback.
 They do not infer ownership from a basename, marker, service name, or Cargo
 directory alone. Cargo install-root matching is case-sensitive on Unix and
 case-insensitive only on Windows, and generated Cargo uninstall commands quote
-roots with the platform shell-quoting helper.
+roots with the platform shell-quoting helper. Operator-facing Windows rerun
+hints use PowerShell single-quoted `& 'exe'` invocations instead.
