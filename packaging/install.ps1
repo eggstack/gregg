@@ -95,7 +95,10 @@ if ($Arch -eq "AMD64") {
     $SupportedBinary = $false
 }
 
-Write-Host "Detected: ARCH=$Arch TARGET=$($Target ? $Target : 'unknown') component=$ComponentNorm $($Tag ? $Tag : 'latest')"
+$TargetLabel = if ($Target) { $Target } else { 'unknown' }
+$TagLabel = if ($Tag) { $Tag } else { 'latest' }
+
+Write-Host "Detected: ARCH=$Arch TARGET=$TargetLabel component=$ComponentNorm $TagLabel"
 
 # ── Privilege / destination ────────────────────────────────────────────────
 
@@ -195,10 +198,13 @@ stale_after_ms = 10000
                 }
             }
         }
-        # A detached user-local client daemon maps this executable on Windows, so
-        # stop the positively identified daemon from the existing image before
-        # replacing the path, then relaunch it from the new image after the copy.
-        if ($Program -eq "gregg" -and -not $IsAdmin -and $Scope -eq "replace" -and (Test-Path -LiteralPath $DestPath -PathType Leaf)) {
+        # A detached client daemon maps this executable on Windows, so stop
+        # the positively identified daemon from the existing image before
+        # replacing the path, then relaunch it from the new image after the
+        # copy. This applies to Administrator same-scope replacements too: the
+        # running image still locks gregg.exe even though registration stays
+        # user-local.
+        if ($Program -eq "gregg" -and $Scope -eq "replace" -and (Test-Path -LiteralPath $DestPath -PathType Leaf)) {
             & $DestPath daemon status *> $null
             $clientDaemonStatus = $LASTEXITCODE
             if ($clientDaemonStatus -eq 0) {
@@ -309,7 +315,7 @@ function Invoke-CargoFallback {
 
     $cargo = Get-Command cargo -ErrorAction SilentlyContinue
     if (-not $cargo) {
-        Write-Error "No prebuilt $Program asset for $($Target ? $Target : 'unknown') ($Arch) and Cargo is not installed."
+        Write-Error "No prebuilt $Program asset for $TargetLabel ($Arch) and Cargo is not installed."
         Write-Error "Install Rust 1.89+ from https://rustup.rs, then rerun:"
         if ($StrippedVersion) {
             Write-Error "  cargo install $Program --version `"=$StrippedVersion`" --locked"
@@ -338,7 +344,7 @@ function Invoke-CargoFallback {
         # so a staging root containing spaces must carry its own quotes.
         $cargoArgs += @("--root", "`"$CargoRoot`"", $Program)
 
-        Write-Host "No prebuilt $Program asset for $($Target ? $Target : 'unknown'); building from source (staged): cargo $($cargoArgs -join ' ')"
+        Write-Host "No prebuilt $Program asset for $TargetLabel; building from source (staged): cargo $($cargoArgs -join ' ')"
         $proc = Start-Process -FilePath "cargo" -ArgumentList $cargoArgs -NoNewWindow -Wait -PassThru
         if ($proc.ExitCode -ne 0) { throw "Cargo fallback failed for $Program (exit $($proc.ExitCode))" }
 
@@ -364,7 +370,7 @@ function Invoke-CargoFallback {
             # Staged Cargo and prebuilt candidates share this finalization path;
             # without the transition a same-scope replacement registered a
             # startup entry for the new image while the old daemon kept running.
-            Transition-UserLocalClientd -DestPath $DestPath -Scope $Scope -IsAdmin $IsAdmin -StoppedBeforeCopy $clientDaemonWasStopped
+            Transition-UserLocalClientd -DestPath $DestPath -Scope $Scope -StoppedBeforeCopy $clientDaemonWasStopped
             Register-UserLocalClientdStartup -DestPath $DestPath -IsAdmin $IsAdmin
         }
     } finally {
@@ -411,9 +417,8 @@ function Register-UserLocalClientdStartup {
 }
 
 function Transition-UserLocalClientd {
-    param([string]$DestPath, [string]$Scope, [bool]$IsAdmin, [bool]$StoppedBeforeCopy)
+    param([string]$DestPath, [string]$Scope, [bool]$StoppedBeforeCopy)
 
-    if ($IsAdmin) { return }
     if ($Scope -ne "replace") { return }
     if (-not $DestPath) { return }
 
@@ -463,7 +468,7 @@ function Install-Program {
 
     # Source-only hosts go directly to Cargo fallback
     if (-not $Target -or -not $SupportedBinary) {
-        Write-Host "Host $Arch ($($Target ? $Target : 'unknown')) has no prebuilt $Program asset; trying Cargo fallback..."
+        Write-Host "Host $Arch ($TargetLabel) has no prebuilt $Program asset; trying Cargo fallback..."
         Invoke-CargoFallback -Program $Program -Scope $Scope -ExistingVersion $ExistingVersion
         return
     }
@@ -583,7 +588,7 @@ function Install-Program {
         # startup entry is registered that would otherwise still point at the
         # old image.
         if ($Program -eq "gregg") {
-            Transition-UserLocalClientd -DestPath $DestPath -Scope $Scope -IsAdmin $IsAdmin -StoppedBeforeCopy $clientDaemonWasStopped
+            Transition-UserLocalClientd -DestPath $DestPath -Scope $Scope -StoppedBeforeCopy $clientDaemonWasStopped
             Register-UserLocalClientdStartup -DestPath $DestPath -IsAdmin $IsAdmin
         }
     } finally {

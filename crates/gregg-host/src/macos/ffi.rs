@@ -1083,11 +1083,22 @@ fn disk_io() -> Result<Vec<RawDiskIo>, CollectError> {
                 "IOMedia enumeration failed",
             ));
         }
-        let statistics_key = cf_string("Statistics")?;
+        // Every early return after IOServiceGetMatchingServices succeeds must
+        // release the iterator as well as any CFStrings created so far.
+        let statistics_key = match cf_string("Statistics") {
+            Ok(key) => key,
+            Err(error) => {
+                unsafe { IOObjectRelease(iterator) };
+                return Err(error);
+            }
+        };
         let read_key = match cf_string("Bytes (Read)") {
             Ok(key) => key,
             Err(error) => {
-                unsafe { CFRelease(statistics_key.cast()) };
+                unsafe {
+                    CFRelease(statistics_key.cast());
+                    IOObjectRelease(iterator);
+                }
                 return Err(error);
             }
         };
@@ -1097,6 +1108,7 @@ fn disk_io() -> Result<Vec<RawDiskIo>, CollectError> {
                 unsafe {
                     CFRelease(statistics_key.cast());
                     CFRelease(read_key.cast());
+                    IOObjectRelease(iterator);
                 }
                 return Err(error);
             }

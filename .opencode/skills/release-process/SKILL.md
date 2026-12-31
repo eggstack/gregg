@@ -113,6 +113,12 @@ macOS Intel/ARM64, Windows x86_64), runs `version`/`--help` and a loopback
 `install.ps1`. The workflow creates a draft or `--clobber`-updates an existing
 draft and hard-fails if the release is already published; it never calls
 `cargo publish`, `git tag`, or pushes commits, and never auto-publishes.
+Each `.sha256` asset is exactly one ASCII LF-terminated `<hash>  <asset>`
+line (the workflow uses `[System.IO.File]::WriteAllText`, never
+`Set-Content`, whose CRLF fails `scripts/release-check-assets.sh`), and the
+Windows CI job also parses `packaging/install.ps1` in Windows PowerShell 5.1
+because the `pwsh` parse gate cannot catch PS7-only syntax such as the ternary
+operator.
 
 ### 9. Publish the GitHub Release (manual)
 
@@ -169,9 +175,10 @@ asset. A checksum/version mismatch is a hard error with no
 Cargo fallback; staged `greggd` acquisition converges with the prebuilt
 replacement and startup/config finalization path, including SCM-safe
 stop/replace/register/restart on Windows (the PowerShell installer stops an
-owned per-user client daemon before replacing `gregg.exe` and restores it if
-the copy fails); installers never silently invoke
-`sudo`. On Unix, a non-root install whose `$HOME/.local/bin` is absent from
+owned client daemon before replacing `gregg.exe` and restores it if the copy
+fails, for both Administrator and user-local same-scope replacements while an
+Administrator install still registers no per-user startup entry); installers
+never silently invoke `sudo`. On Unix, a non-root install whose `$HOME/.local/bin` is absent from
 `PATH` persists it to the user profile for future shells (idempotent,
 `--no-shell-profile` opts out, system installs never touch profiles);
 uninstall never removes that generic PATH entry.

@@ -72,7 +72,7 @@ non-default ports `11399`/`11398`):
 - config mutation and custom config-path persistence;
 - bind failure on an occupied ephemeral loopback port and recovery;
 - reinstall with `LocalService` and config preservation;
-- `install.ps1` destination-classification helpers (`absent`/`replace`/`foreign`) proven without network via AST-loaded function checks;
+- `install.ps1` destination-classification helpers (`absent`/`replace`/`foreign`) proven without network via AST-loaded function checks, plus structural assertions that a client-daemon stop precedes replacement at both Administrator and user-local scope and that Administrator startup registration is still skipped;
 - component-safe uninstall: install both exes, `greggd uninstall` removes the SCM registration and `greggd.exe` while `gregg.exe` stays runnable, then `gregg uninstall` removes the client binary (config preserved throughout);
 - configured `system.name` plus nonempty, NUL-free `system.hostname`;
 - service, binary, and temporary-config cleanup.
@@ -133,7 +133,7 @@ exits nonzero with a clear error when run under non-bash `sh`).
 - constructs the same `latest/download` / `download/vX.Y.Z` URLs for `gregg-<target>.exe` / `greggd-<target>.exe` and `.sha256`;
 - `Invoke-WebRequest` to a private temp dir, `Get-FileHash -Algorithm SHA256` verification (a null, empty, or whitespace-only checksum file is rejected as malformed; a failed download reports the original download exception, not a nested probe error), candidate `version` check; `-Version` accepts strict `X.Y.Z` only (same early prerelease rejection as `install.sh`); the Cargo staging root is removed in a `finally` block;
 - installs `gregg` user-local where appropriate and `greggd` to `%ProgramFiles%\Gregg` when Administrator (preserving `%ProgramData%\gregg\greggd.toml`), with SCM registration (`LocalService`, `auto` start, failure restart) owned by the installer; `startup install` on Windows is state-reporting only (`startup instructions` prints SCM commands) and there is a single canonical SCM implementation;
-- **Plan 165: the `LocalService` SCM registration is `greggd`'s alone.** A non-Administrator `gregg` install registers the client daemon's current-user Startup-folder entry via `gregg daemon startup install`; an Administrator install registers nothing, because a client daemon must never run as a service account. A same-scope replacement transitions an identified client daemon before registering, so a Startup entry never points at a replaced image; `Install-VerifiedCandidate` probes `daemon status` before copying, stops an owned running user-local client daemon before overwriting `gregg.exe` (recording that it stopped it), restores the old daemon if the copy fails, and passes the stopped state to the post-copy transition so it restarts against the new binary without a duplicate stop. The pre-copy probe throws before `Copy-Item` and the post-copy transition throws after replacement with retry guidance on any exit other than 0 (running), 4, or legacy 3 (definite absence), so uncertainty never replaces a binary behind a possibly running daemon;
+- **Plan 165: the `LocalService` SCM registration is `greggd`'s alone.** A non-Administrator `gregg` install registers the client daemon's current-user Startup-folder entry via `gregg daemon startup install`; an Administrator install registers nothing, because a client daemon must never run as a service account. A same-scope replacement transitions an identified client daemon before registering — for **both** Administrator and user-local replacements, because a running daemon maps the destination `gregg.exe` and would otherwise keep the old image locked — so a Startup entry never points at a replaced image; `Install-VerifiedCandidate` probes `daemon status` before copying, stops an owned running client daemon before overwriting `gregg.exe` (recording that it stopped it), restores the old daemon if the copy fails, and passes the stopped state to the post-copy transition so it restarts against the new binary without a duplicate stop. The pre-copy probe throws before `Copy-Item` and the post-copy transition throws after replacement with retry guidance on any exit other than 0 (running), 4, or legacy 3 (definite absence), so uncertainty never replaces a binary behind a possibly running daemon;
 - same destination classification (`absent`/`replace`/`foreign`) and install-vs-update reporting as Unix, with staging-only Cargo fallback (temp `--root`, verified staged binary, copy-then-cleanup). As on Unix, **the Cargo fallback performs the Plan 165 client-daemon transition, not just the Startup-folder registration** — the two were previously split, so a staged candidate registered an entry for a replacement whose running daemon was left un-transitioned. Both acquisition paths now call one `Transition-UserLocalClientd`.
 
 Raw executables are published, not per-target tarballs/zip files; Windows `.exe` is already directly executable.
@@ -167,7 +167,7 @@ Both binaries share the same binary-first contract:
 | `install-macos.sh` | macOS | root, launchd |
 | `install-windows.ps1` | Windows | Administrator, SCM |
 
-These helpers remain for operator-managed local builds and do not duplicate the bootstrap download/verify logic. The embedded systemd unit (`startup::systemd_unit_content`) and launchd plist (`startup::launchd_plist_content`) are the canonical templates for both helpers and the binary. Both render the resolved `--config` into `ExecStart`/`ProgramArguments`, so the default installation still produces the packaged file byte-for-byte while an explicit `--config /custom.toml` registers the file the daemon actually reads; the packaging assets are kept synchronized and are not a second independent copy.
+These helpers remain for operator-managed local builds and do not duplicate the bootstrap download/verify logic. The embedded systemd unit (`startup::systemd_unit_content`) and launchd plist (`startup::launchd_plist_content`) are the canonical templates for both helpers and the binary. Both render the resolved `--config` into `ExecStart`/`ProgramArguments`, so a normal default installation still produces the packaged file byte-for-byte while a config whose resolved directory differs from the standard one (including a symlinked default) registers the file the daemon actually reads and hardens its resolved paths; the packaging assets are kept synchronized and are not a second independent copy.
 
 All install scripts (bootstrap and legacy):
 - Are idempotent (preserve existing config)
@@ -277,7 +277,9 @@ pull requests:
   the Rust toolchain because one pytest case shells out to the sustained
   runner, which builds the gregg test binary first.
 - **macOS**: native workspace check + native macOS collector smoke (arm64 + Intel matrix)
-- **Windows** (`windows-2022`): full-workspace Clippy (`--all-targets
+- **Windows** (`windows-2022`): Windows PowerShell 5.1 parse gate for
+  `packaging/install.ps1` (the `pwsh` gate cannot catch PS7-only syntax such as
+  ternaries), full-workspace Clippy (`--all-targets
   --all-features -- -D warnings`), all-target/all-feature workspace tests,
   release `greggd` **and** `gregg` builds (component-safety uninstall proof),
   and the bounded SCM lifecycle smoke
@@ -309,7 +311,11 @@ Release-only workflow (`.github/workflows/release-binaries.yml`) runs only on
   also checks against the Rust updater constants), checks `install.sh`
   syntax, and creates/updates a **draft** GitHub Release via `gh`
   (`--clobber` on rerun, hard failure if already published), never calling
-  `cargo publish`, `git tag`, or auto-publishing.
+  `cargo publish`, `git tag`, or auto-publishing;
+- each `.sha256` asset is exactly one ASCII LF-terminated `<hash>  <asset>`
+  line; the Windows job writes it with `[System.IO.File]::WriteAllText`
+  because `Set-Content` would emit CRLF and fail
+  `scripts/release-check-assets.sh`.
 
 Local default verification is the short routine loop. Documentation builds are
 release-preflight work, not ordinary CI work; full workspace Clippy `-D

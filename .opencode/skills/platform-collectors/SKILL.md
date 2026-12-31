@@ -93,9 +93,12 @@ current fallback, weighted by affected CPU membership), top-level
 /sys/block/*/stat sector counters, and /proc/net/dev plus sysfs link metadata.
 CPUFreq membership parsing must accept the kernel's range, comma-separated, and
 space-separated CPU-list forms. The aggregate disk set is separate from
-mounted capacity rows. Network slaves are not added to their master, down
-links do not contribute capacity, and loopback remains detail-only for
-capacity. All cumulative counters use the shared monotonic baseline helper in
+mounted capacity rows. Network slaves are not added to their master, known tunnel/pseudo interface
+types read from `/sys/class/net/<if>/type` are excluded while an unrecognised or
+missing type stays a member, down links do not contribute capacity, and
+loopback remains detail-only for capacity. `/proc/net/dev` decodes each record
+from raw bytes so one invalid UTF-8 interface name drops only that record. All
+cumulative counters use the shared monotonic baseline helper in
 `gregg-host/src/rate.rs`.
 
 Two Linux edges are "unknown is not a value":
@@ -141,7 +144,8 @@ is owned by a scope guard installed immediately after the success check, so
 every exit path (including per-record skips) calls `freeifaddrs` exactly once.
 Tunnel/pseudo interfaces are excluded from the aggregate by `if_data.ifi_type`
 (PPP, tunnel/GIF/ENC, STF, PFLOG/PFSYNC, and `IFT_OTHER`, which is what `utun*`
-reports), matching what Linux does with a slave's `master` symlink. Optional drive/network/
+reports), matching what Linux does with its interface-type and slave
+exclusions. Optional drive/network/
 disk-I/O failures use bounded transition logging with family and error context.
 
 Capabilities: `cpu_iowait: false`, `load_average: true`, `swap: true`, `memory_commit: false`

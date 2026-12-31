@@ -13,6 +13,23 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-10 correctness fixes (Plan 201):** the Windows
+  release workflow writes each `.sha256` as a single LF-terminated ASCII line
+  (instead of `Set-Content` CRLF) and Windows CI parses `packaging/install.ps1`
+  under Windows PowerShell 5.1; the PowerShell installer uses PS5-compatible
+  labels and stops/restarts an owned client daemon around `gregg.exe`
+  replacement at Administrator scope too (still registering no per-user startup
+  entry); the GUI bridge tracks desired-state with monotonic revisions so
+  reconnects republish EggPool/cron intents, delivered reloads are not replayed,
+  and rejected writes retry; Linux network aggregation excludes known
+  tunnel/pseudo ARPHRD interface types and skips a non-UTF-8 `/proc/net/dev`
+  record without dropping the rest; the macOS IOKit iterator is released on
+  early CFString failures (completing Plan 200 item 12); `windows_shell_quote`
+  emits `2n+1` backslashes before an embedded quote; systemd hardening resolves
+  the config directory (including a symlinked default and missing file with
+  symlinked parent) while keeping a normal default unit byte-identical; and
+  `OutputTail` no longer marks an exactly full buffer truncated.
+
 - **Repository audit cycle-9 correctness fixes (Plan 200):** the `gregg`
   frontend derives its EggPool `(active, period)` intent from the adopted state
   and publishes it after every action and document (including a reload that

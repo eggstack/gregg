@@ -144,7 +144,7 @@ impl OutputTail {
     /// Fold one read chunk into the tail.
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.total_bytes = self.total_bytes.saturating_add(bytes.len() as u64);
-        if bytes.len() >= self.capacity {
+        if bytes.len() > self.capacity {
             // The chunk alone exceeds the tail: keep only its final bytes.
             self.buffer.clear();
             self.buffer
@@ -696,6 +696,30 @@ mod tests {
         let wire = tail.into_wire();
         assert_eq!(wire.text, "abcdefghij");
         assert!(!wire.truncated);
+    }
+
+    #[test]
+    fn output_tail_exact_capacity_is_not_truncated() {
+        let exact = vec![b'z'; MAX_SCHEDULER_OUTPUT_BYTES];
+        let mut one_shot = OutputTail::new();
+        one_shot.push(&exact);
+        assert_eq!(one_shot.buffer.len(), MAX_SCHEDULER_OUTPUT_BYTES);
+        assert_eq!(one_shot.total_bytes(), MAX_SCHEDULER_OUTPUT_BYTES as u64);
+        assert!(
+            !one_shot.truncated,
+            "exactly filling capacity drops no bytes"
+        );
+
+        let mut halves = OutputTail::new();
+        halves.push(&exact[..MAX_SCHEDULER_OUTPUT_BYTES / 2]);
+        halves.push(&exact[MAX_SCHEDULER_OUTPUT_BYTES / 2..]);
+        assert_eq!(halves.buffer.len(), MAX_SCHEDULER_OUTPUT_BYTES);
+        assert!(!halves.truncated, "two exact halves still drop no bytes");
+
+        halves.push(b"!");
+        assert_eq!(halves.total_bytes(), MAX_SCHEDULER_OUTPUT_BYTES as u64 + 1);
+        assert_eq!(halves.buffer.len(), MAX_SCHEDULER_OUTPUT_BYTES);
+        assert!(halves.truncated, "one extra byte drops the oldest byte");
     }
 
     #[test]

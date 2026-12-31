@@ -135,6 +135,17 @@ jobs:
       - name: Check out sources
         uses: actions/checkout@v4
 
+      - name: Parse Windows installer in Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'packaging\install.ps1'), [ref]$null, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host "install.ps1 parses in Windows PowerShell 5.1"
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:

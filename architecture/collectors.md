@@ -211,15 +211,18 @@ a combination the validator accepts. macOS (`macos/ffi.rs`) and Windows
 (`windows/mod.rs`) derive loopback from native flags and cannot fail open.
 
 **Tunnel and virtual adapters are excluded from the aggregate on every
-platform, not just Linux.** Linux drops a slave (an interface with a `master`
-symlink), which also removes VPN/VLAN members of a bond or bridge. The other
-three platforms decide by interface type instead: Windows `MIB_IF_ROW2.Type`
-(`IF_TYPE_PPP`, `IF_TYPE_SOFTWARE_LOOPBACK`, `IF_TYPE_TUNNEL`), Darwin and
-FreeBSD `if_data.ifi_type` (`IFT_PPP`, `IFT_TUNNEL`/`IFT_GIF`/`IFT_ENC`,
-`IFT_STF`, `IFT_PFLOG`/`IFT_PFSYNC`, WireGuard, and — on Darwin — `IFT_OTHER`,
-which is what `utun*` reports). Both membership decisions are exclusion-based on
-a closed set of known tunnel/pseudo types, so an unrecognised type stays a
-member. This matters for the denominator as well as the numerator: the
+platform.** Linux drops a slave (an interface with a `master`
+symlink), which also removes VPN/VLAN members of a bond or bridge, and reads
+`/sys/class/net/<if>/type` to exclude known tunnel/pseudo ARPHRD types
+(`PPP`, `TUNNEL`, `TUNNEL6`, `LOOPBACK`, `SIT`, `IPGRE`, `IP6GRE`, `NONE`,
+`VOID`). Windows `MIB_IF_ROW2.Type` (`IF_TYPE_PPP`,
+`IF_TYPE_SOFTWARE_LOOPBACK`, `IF_TYPE_TUNNEL`) and Darwin/FreeBSD
+`if_data.ifi_type` (`IFT_PPP`, `IFT_TUNNEL`/`IFT_GIF`/`IFT_ENC`, `IFT_STF`,
+`IFT_PFLOG`/`IFT_PFSYNC`, WireGuard, and — on Darwin — `IFT_OTHER`, which is
+what `utun*` reports) apply the same exclusion. Every membership decision is
+exclusion-based on a closed set of known tunnel/pseudo types, so an unrecognised
+type stays a member; a missing or unreadable Linux `type` file also leaves the
+interface a member. This matters for the denominator as well as the numerator: the
 directional capacities are summed from the same rows, so counting a tunnel's
 encapsulated frames next to its underlay inflated the capacity that the
 utilization is measured against.
@@ -228,8 +231,9 @@ utilization is measured against.
 point or filesystem type that is not valid UTF-8 drops that one macOS drive, not
 every drive; an interface name that is not valid UTF-8 drops that one interface,
 not the whole `getifaddrs` list; an invalid UTF-16 logical-drive record drops
-that one Windows drive rather than aborting the enumeration. Linux decodes mountinfo line-by-line
-from raw bytes and skips invalid-UTF-8 records while keeping the valid drives.
+that one Windows drive rather than aborting the enumeration. Linux decodes mountinfo and `/proc/net/dev` records line-by-line
+from raw bytes and skips invalid-UTF-8 records while keeping the valid drives or
+interfaces.
 A malformed FreeBSD mount record likewise drops only that record instead of
 failing the whole mount list. The `getifaddrs` list itself is owned by a scope guard
 installed immediately after the success check, so every exit path — including

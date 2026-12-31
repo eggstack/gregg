@@ -41,7 +41,11 @@ Invoke-WebRequest 'https://github.com/eggstack/gregg/releases/latest/download/in
 
 Use `-Component Gregg` for the client or `-Component Both` for both programs.
 A non-Administrator install uses `%LOCALAPPDATA%\Gregg` and does not register
-the daemon service.
+the daemon service. A same-scope `gregg` replacement transitions an owned
+client daemon (stops it before replacing `gregg.exe`, restarts it afterwards,
+and restores it on copy failure) at both Administrator and user-local scope; an
+Administrator install registers no per-user startup entry. Each published
+`.sha256` asset is a single LF-terminated `<hash>  <asset>` line.
 
 The installers download release binaries and matching SHA-256 files, verify
 the checksum and candidate version, then install the selected component. If no

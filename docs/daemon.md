@@ -163,10 +163,11 @@ uses launchd. Systemd and launchd registration require elevated privileges and
 the binary at `/usr/local/bin/greggd`; they do not fall back to cron on a
 permission error. The selected config path is validated before any unit or
 plist is written; systemd rejects a non-UTF-8 path and launchd rejects a path
-with XML-invalid control characters. The default `/etc/gregg/greggd.toml`
-renders the packaged hardened unit byte-for-byte; a custom config outside the
-standard directories gets writable paths for its config directory and `/tmp`
-(with `PrivateTmp=false`, and `ProtectHome=false` for home paths) so the
+with XML-invalid control characters. A normal `/etc/gregg/greggd.toml`
+renders the packaged hardened unit byte-for-byte; a config whose resolved
+directory differs from the standard config directory (including a symlinked
+default config) gets writable paths for its resolved config directory and
+`/tmp` (with `PrivateTmp=false`, and `ProtectHome=false` for home paths) so the
 control socket and config remain usable. A Linux systemd install ensures the
 `greggd` system group
 exists before creating the `greggd` user or writing the unit. Cron registration can run without root and preserves

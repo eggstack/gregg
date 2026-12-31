@@ -74,8 +74,9 @@ Both binaries share the same binary-first policy (see also
   rerun hints use `windows_powershell_command`/`windows_powershell_quote`
   (single-quoted literals with embedded `'` doubled and the `&` call
   operator) so they parse in PowerShell, while `windows_shell_quote` keeps
-  `CommandLineToArgvW` quoting (including escaped quotes and doubled trailing
-  backslashes) for command-line/Cargo-root/Startup/schtasks contexts.
+  `CommandLineToArgvW` quoting (including `2n+1` backslashes before an embedded
+  quote and doubled trailing backslashes) for
+  command-line/Cargo-root/Startup/schtasks contexts.
 
   Paths reach external commands as `OsStr`/`Path` arguments and are **never**
   lossily converted. `TempDir` is built from `env::temp_dir()`, so a `TMPDIR`

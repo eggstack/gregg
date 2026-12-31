@@ -112,7 +112,8 @@ gregg daemon startup remove
 The entry is per-user. Linux uses user systemd when available and otherwise a
 managed user crontab; macOS uses a LaunchAgent; Windows uses the current user's
 Startup folder. A root or Administrator install does not register startup for
-another user. Startup registration is optional because running `gregg` starts
+another user; on Windows an Administrator same-scope `gregg` replacement still
+stops and restarts a running client daemon around the binary replacement. Startup registration is optional because running `gregg` starts
 the daemon on demand. `gregg daemon startup install` exits nonzero and prints
 the manual instructions when registration fails, and `gregg daemon startup
 instructions` prints the complete unit or plist body to save with executable,

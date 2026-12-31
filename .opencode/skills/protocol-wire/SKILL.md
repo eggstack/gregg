@@ -167,7 +167,9 @@ gates on idle/running/slot-waiting rows are valid), `ConflictingChildStatus`
   `sequence` still advances but `history_revision` stays unchanged.
 - Published output is bounded in **JSON-escaped** bytes
   (`MAX_SCHEDULER_OUTPUT_TEXT_BYTES = 512`), not raw bytes, because
-  `serde_json` renders a C0 byte as six. That makes the maximum history body a
+  `serde_json` renders a C0 byte as six; `truncated` is true only when a stage
+  actually dropped bytes, so a tail filled to exactly 1024 raw bytes is not
+  truncated. That makes the maximum history body a
   closed calculation (832,022 bytes measured worst case vs a 1 MiB client cap).
 - No `argv`/`working_dir` is published, but the listener is unauthenticated:
   document that job output is readable by anything that can reach it.

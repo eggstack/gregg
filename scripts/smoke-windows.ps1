@@ -346,6 +346,28 @@ if ($stopIndex -lt 0 -or $copyIndex -lt 0 -or $stopIndex -gt $copyIndex) {
 if ($installerText -notmatch '-StoppedBeforeCopy') {
     throw "install.ps1 must pass the pre-copy stopped state into Transition-UserLocalClientd"
 }
+# The transition applies at both scopes: a running daemon maps gregg.exe for
+# an Administrator replacement too, even though registration stays skipped.
+if ($installerText -match '\$Program -eq "gregg" -and -not \$IsAdmin') {
+    throw "install.ps1 must stop an owned client daemon for Administrator same-scope replacements too"
+}
+$registerStart = $installerText.IndexOf('function Register-UserLocalClientdStartup')
+$transitionStart = $installerText.IndexOf('function Transition-UserLocalClientd')
+$installProgramStart = $installerText.IndexOf('function Install-Program', $transitionStart)
+if ($registerStart -lt 0 -or $transitionStart -le $registerStart -or $installProgramStart -le $transitionStart) {
+    throw "install.ps1 is missing the client-daemon helper functions"
+}
+$registerText = $installerText.Substring($registerStart, $transitionStart - $registerStart)
+if ($registerText -notmatch 'if \(\$IsAdmin\) \{ return \}') {
+    throw "install.ps1 must still skip Administrator startup registration"
+}
+$transitionText = $installerText.Substring($transitionStart, $installProgramStart - $transitionStart)
+if ($transitionText -match '\$IsAdmin') {
+    throw "Transition-UserLocalClientd must run for Administrator replacements too"
+}
+if ($transitionText -notmatch 'daemon restart') {
+    throw "Transition-UserLocalClientd must restart the daemon from the new binary"
+}
 # A previously running greggd SCM service is stopped before replacement, so a
 # copy or service-registration failure must restore it: record the running
 # state up front, then restart greggd from that flag on the failure path and

@@ -1632,9 +1632,11 @@ apps/gregg-gui/
   the frame stream, and publishes plain data. It never touches a Slint
   component, owns no HTTP client, no poll scheduler and no history store. The
   `EggPool` and cron intents are *desired state* carried on a `watch` channel:
-  the newest value wins, a rejected write stays dirty and is retried, and a
-  reconnect publishes the **new full** desired state rather than a stale
-  delta.
+  the newest value wins, each channel carries a monotonic revision, the worker
+  tracks the last delivered revision, a rejected write stays undelivered and is
+  retried, a reconnect publishes the **new full** EggPool/cron desired state
+  rather than a stale delta, and a delivered reload is not replayed across a
+  reconnect.
 - **`main.rs` owns the Slint components.** It maps bridge messages onto the
   connection state, projects the document into the view model, and pushes the
   result into the components — on the UI thread, and only when something

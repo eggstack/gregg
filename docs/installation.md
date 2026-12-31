@@ -78,8 +78,10 @@ macOS binaries are unsigned. See the supported-target table in the
 ## Updating and uninstalling
 
 Rerun the bootstrap installer at the same installation scope to replace its
-component. On Windows, the installer stops an owned per-user client daemon
-before replacing its binary and restores it if the copy fails. For an installed
+component. On Windows, a same-scope `gregg` replacement (Administrator or
+user-local) stops an owned client daemon before replacing `gregg.exe`, restarts
+it from the new binary after the copy, and restores the old daemon if the copy
+fails; an Administrator install still registers no per-user startup entry. For an installed
 binary, use `gregg update` or `greggd update` to
 update that exact executable.
 

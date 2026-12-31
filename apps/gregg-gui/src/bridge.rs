@@ -114,12 +114,32 @@ pub struct DesiredState {
     pub eggpool: Option<EggpoolDesired>,
     /// The cron intent, when there is one.
     pub cron: Option<CronDesired>,
-    /// Whether a configuration reload has been asked for.
-    pub reload: bool,
-    /// Whether the `EggPool` intent still has to reach the daemon.
-    pub(crate) eggpool_dirty: bool,
-    /// Whether the cron intent still has to reach the daemon.
-    pub(crate) cron_dirty: bool,
+    /// Monotonic revision of the reload request; zero means none requested.
+    pub(crate) reload_revision: u64,
+    /// Monotonic revision of the `EggPool` intent, bumped on every set.
+    pub(crate) eggpool_revision: u64,
+    /// Monotonic revision of the cron intent, bumped on every set.
+    pub(crate) cron_revision: u64,
+}
+
+/// Revisions already handed to the current attachment.
+///
+/// `EggPool` and cron are full desired state, so their markers reset on every
+/// new attachment and the new daemon receives both. Reload is an event, so its
+/// delivered revision persists across attachments: a reconnect must not replay
+/// a reload that an earlier daemon already accepted.
+#[derive(Debug, Default)]
+struct PublishedRevisions {
+    reload: u64,
+    eggpool: Option<u64>,
+    cron: Option<u64>,
+}
+
+impl PublishedRevisions {
+    fn for_new_attachment(&mut self) {
+        self.eggpool = None;
+        self.cron = None;
+    }
 }
 
 #[derive(Default)]
@@ -288,7 +308,7 @@ impl Bridge {
     pub fn request_reload(&self) {
         self.next_request_generation();
         self.publish_desired(|desired| {
-            desired.reload = true;
+            desired.reload_revision += 1;
         });
     }
 
@@ -299,7 +319,7 @@ impl Bridge {
     pub fn set_eggpool_intent(&self, intent: Option<EggpoolDesired>) {
         self.publish_desired(|desired| {
             desired.eggpool = intent;
-            desired.eggpool_dirty = true;
+            desired.eggpool_revision += 1;
         });
     }
 
@@ -311,7 +331,7 @@ impl Bridge {
     pub fn set_cron_intent(&self, intent: Option<CronDesired>) {
         self.publish_desired(|desired| {
             desired.cron = intent;
-            desired.cron_dirty = true;
+            desired.cron_revision += 1;
         });
     }
 
@@ -372,11 +392,13 @@ async fn pump(
 ) {
     let store = ConfigStore::new(config_path);
     let mut delay = std::time::Duration::from_millis(250);
+    let mut published = PublishedRevisions::default();
     loop {
         if desired_rx.has_changed().is_err() {
             return;
         }
-        let Some(connected) = pump_attachment(&store, &daemon, &publisher, &mut desired_rx).await
+        let Some(connected) =
+            pump_attachment(&store, &daemon, &publisher, &mut desired_rx, &mut published).await
         else {
             return;
         };
@@ -420,6 +442,7 @@ async fn pump_attachment(
     daemon: &DaemonExecutable,
     publisher: &Publisher,
     desired_rx: &mut tokio::sync::watch::Receiver<DesiredState>,
+    published: &mut PublishedRevisions,
 ) -> Option<bool> {
     // The GUI is not a Gregg client, so it names the executable it launches.
     // `DaemonExecutable::Path` refuses a path that resolves to this GUI, and
@@ -461,8 +484,7 @@ async fn pump_attachment(
     let mut desired = desired_rx.borrow_and_update().clone();
     let mut generation = 0_u64;
     let mut received_snapshot = false;
-    desired.eggpool_dirty = true;
-    desired.cron_dirty = true;
+    published.for_new_attachment();
 
     loop {
         tokio::select! {
@@ -506,7 +528,7 @@ async fn pump_attachment(
                 }
                 // A frame arrived, so the request channel is draining again.
                 // Anything that was rejected earlier can go out now.
-                if received_snapshot { publish_pending(&mut sender, &mut desired, &mut generation); }
+                if received_snapshot { publish_pending(&mut sender, &desired, &mut generation, published); }
             }
             changed = desired_rx.changed() => {
                 if changed.is_err() {
@@ -514,7 +536,7 @@ async fn pump_attachment(
                     return None;
                 }
                 desired = desired_rx.borrow_and_update().clone();
-                if received_snapshot { publish_pending(&mut sender, &mut desired, &mut generation); }
+                if received_snapshot { publish_pending(&mut sender, &desired, &mut generation, published); }
             }
         }
     }
@@ -522,30 +544,33 @@ async fn pump_attachment(
 
 /// Publish whatever desired state has not reached the daemon yet.
 ///
-/// A rejected write is **not** forgotten: the desired state stays dirty and
-/// is retried on the next received frame, when the request channel is
-/// draining again. Claiming an intent was accepted when it was not would make
-/// the GUI show a period the daemon never fetched.
+/// A rejected write is **not** forgotten: the delivered revision stays behind
+/// the desired revision and is retried on the next received frame, when the
+/// request channel is draining again. Claiming an intent was accepted when it
+/// was not would make the GUI show a period the daemon never fetched.
 ///
-/// The dirty flags live in the desired state itself rather than here, so a
-/// retry after a rejection is the same code path as the first attempt.
+/// Comparing revisions, rather than clearing mutable flags inside the shared
+/// watch value, keeps every retry race-safe: a setter bumping a revision is
+/// observed as pending even if it raced with an in-flight send, while a
+/// revision already delivered is never re-sent until the next setter call.
 fn publish_pending(
     sender: &mut Option<FrontendSender>,
-    desired: &mut DesiredState,
+    desired: &DesiredState,
     generation: &mut u64,
+    published: &mut PublishedRevisions,
 ) {
     let Some(frontend) = sender.as_ref() else {
         return;
     };
 
-    if desired.reload {
+    if desired.reload_revision != published.reload {
         *generation += 1;
         if frontend.request_reload(*generation).is_ok() {
-            desired.reload = false;
+            published.reload = desired.reload_revision;
         }
     }
 
-    if desired.eggpool_dirty {
+    if published.eggpool != Some(desired.eggpool_revision) {
         let intent = desired.eggpool.unwrap_or(EggpoolDesired {
             active: false,
             period: gregg::eggpool::EggpoolPeriod::Hour,
@@ -559,11 +584,11 @@ fn publish_pending(
             *generation,
         );
         if sent.is_ok() {
-            desired.eggpool_dirty = false;
+            published.eggpool = Some(desired.eggpool_revision);
         }
     }
 
-    if desired.cron_dirty {
+    if published.cron != Some(desired.cron_revision) {
         *generation += 1;
         let sent = match desired.cron.as_ref() {
             Some(intent) => frontend.request_cron_intent(
@@ -575,7 +600,7 @@ fn publish_pending(
             None => frontend.request_cron_intent(None, None, 0, *generation),
         };
         if sent.is_ok() {
-            desired.cron_dirty = false;
+            published.cron = Some(desired.cron_revision);
         }
     }
 }
@@ -923,17 +948,36 @@ mod tests {
     fn a_released_intent_is_still_a_write() {
         // Releasing the EggPool intent has to reach the daemon: the pane
         // nobody is looking at must stop being transmitted.
-        let mut desired = DesiredState {
-            eggpool: Some(EggpoolDesired {
-                active: true,
-                period: EggpoolPeriod::Hour,
-                refresh: false,
-            }),
-            eggpool_dirty: true,
-            ..DesiredState::default()
+        let (bridge, _messages, desired) = Bridge::with_publisher_and_desired();
+        bridge.set_eggpool_intent(Some(EggpoolDesired {
+            active: true,
+            period: EggpoolPeriod::Hour,
+            refresh: false,
+        }));
+        let before = desired.borrow().eggpool_revision;
+        bridge.set_eggpool_intent(None);
+        let intent = desired.borrow();
+        assert!(intent.eggpool.is_none());
+        assert!(
+            intent.eggpool_revision > before,
+            "a release must advance the desired revision"
+        );
+    }
+
+    #[test]
+    fn new_attachment_republishes_intents_but_keeps_delivered_reload() {
+        let mut published = PublishedRevisions {
+            reload: 3,
+            eggpool: Some(2),
+            cron: Some(4),
         };
-        desired.eggpool = None;
-        assert!(desired.eggpool_dirty, "a release must be published");
+        published.for_new_attachment();
+        assert_eq!(
+            published.reload, 3,
+            "a delivered reload must not be replayed by a reconnect"
+        );
+        assert_eq!(published.eggpool, None);
+        assert_eq!(published.cron, None);
     }
 
     /// The GUI crate's own dependency list.
@@ -1087,16 +1131,26 @@ mod tests {
         }));
         bridge.request_reload();
 
-        let mut desired = bridge.desired.borrow().clone();
+        let desired = bridge.desired.borrow().clone();
+        assert_eq!(desired.eggpool_revision, 1);
+        assert_eq!(desired.cron_revision, 1);
+        assert_eq!(desired.reload_revision, 1);
         let mut generation = 0_u64;
+        let mut published = PublishedRevisions::default();
         let mut sender = Some(sender);
 
         // The write is rejected, and nothing is forgotten: both intents and
-        // the reload stay pending.
-        publish_pending(&mut sender, &mut desired, &mut generation);
-        assert!(desired.eggpool_dirty, "a rejected intent must stay dirty");
-        assert!(desired.cron_dirty, "a rejected intent must stay dirty");
-        assert!(desired.reload, "a rejected reload must stay pending");
+        // the reload stay pending because their delivered revisions remain
+        // behind the desired revisions.
+        publish_pending(&mut sender, &desired, &mut generation, &mut published);
+        assert_eq!(
+            published.eggpool, None,
+            "a rejected intent must stay pending"
+        );
+        assert_eq!(published.cron, None, "a rejected intent must stay pending");
+        assert_eq!(published.reload, 0, "a rejected reload must stay pending");
+
+        drop(sender);
 
         // The reconnect publishes the whole state, not a delta: the daemon
         // that just answered has never seen any of it.
@@ -1105,15 +1159,15 @@ mod tests {
                 .expect("reconnects to the stand-in daemon")
                 .split();
         let mut sender = Some(sender);
-        publish_pending(&mut sender, &mut desired, &mut generation);
-        assert!(!desired.eggpool_dirty);
-        assert!(!desired.cron_dirty);
-        assert!(!desired.reload);
+        published.for_new_attachment();
+        publish_pending(&mut sender, &desired, &mut generation, &mut published);
+        assert_eq!(published.eggpool, Some(desired.eggpool_revision));
+        assert_eq!(published.cron, Some(desired.cron_revision));
+        assert_eq!(published.reload, desired.reload_revision);
 
         // The requests are queued on the channel; the reader is what writes
         // them to the socket.
         let _ = tokio::time::timeout(std::time::Duration::from_millis(100), reader.next()).await;
-
         assert!(matches!(
             daemon.next_request(),
             gregg::clientd::DaemonRequest::ReloadConfig { .. }
@@ -1134,6 +1188,45 @@ mod tests {
                 ..
             }
         ));
+
+        // Publishing the same revisions again on the same attachment sends
+        // nothing: consumed state must not be replayed on every wakeup.
+        publish_pending(&mut sender, &desired, &mut generation, &mut published);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), reader.next()).await;
+        assert!(
+            daemon.requests.try_recv().is_err(),
+            "unchanged revisions must not be re-sent"
+        );
+
+        drop(sender);
+
+        // A new attachment republishes the full EggPool/cron intents because
+        // the new daemon has never seen them, but it does not replay a reload
+        // that an earlier daemon already accepted.
+        let (sender, mut reader) =
+            gregg::clientd::FrontendLink::connect(std::slice::from_ref(&daemon.path))
+                .expect("reconnects again to the stand-in daemon")
+                .split();
+        let mut sender = Some(sender);
+        published.for_new_attachment();
+        publish_pending(&mut sender, &desired, &mut generation, &mut published);
+        assert_eq!(
+            published.reload, desired.reload_revision,
+            "the delivered reload revision survives a reconnect"
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), reader.next()).await;
+        assert!(matches!(
+            daemon.next_request(),
+            gregg::clientd::DaemonRequest::SetEggpoolIntent { .. }
+        ));
+        assert!(matches!(
+            daemon.next_request(),
+            gregg::clientd::DaemonRequest::SetCronIntent { .. }
+        ));
+        assert!(
+            daemon.requests.try_recv().is_err(),
+            "a reconnect must not replay the already-delivered reload"
+        );
     }
 }
 

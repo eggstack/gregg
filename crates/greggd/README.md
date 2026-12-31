@@ -54,8 +54,10 @@ a time. Load gates are supported on Unix; Windows supports time-based jobs
 only, and a pending load gate is refreshed every tick so deferred state and
 retry countdowns reflect the current reading. A running row keeps the admission
 gate that launched it, and an expired occurrence publishes the reading that
-decided expiry. On systemd, a custom `--config` outside the standard
-directories renders a unit with writable config and `/tmp` paths.
+decided expiry. On systemd, a config whose resolved directory differs from the standard
+config directory (including a symlinked default config) renders a unit with
+writable resolved config and `/tmp` paths; a normal default config stays the
+packaged unit byte-for-byte.
 
 Scheduler history is kept in memory and may include bounded command output. The
 HTTP listener is unauthenticated, so any host that can reach it can read that

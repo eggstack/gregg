@@ -6,8 +6,8 @@ use super::install::{
     repair_system_config_permissions, write_atomic_text, InstallError, ParsedConfigArg,
 };
 use super::method::{
-    is_systemd_environment, standard_systemd_binary, standard_systemd_config,
-    standard_systemd_config_dir, standard_systemd_unit_path, StartupMethodArg,
+    is_systemd_environment, standard_systemd_binary, standard_systemd_config_dir,
+    standard_systemd_unit_path, StartupMethodArg,
 };
 use super::process::{run_bounded_command, MANAGER_COMMAND_TIMEOUT};
 use super::ArtifactOwnership;
@@ -27,16 +27,28 @@ use std::path::{Path, PathBuf};
 /// default installation passes the standard `/etc/gregg/greggd.toml` and
 /// produces the packaged unit byte-for-byte.
 ///
-/// A custom config path also derives the sandbox hardening so the selected
-/// config stays readable and its control-socket directories writable:
-/// `ReadWritePaths` names the config's parent directory (the primary control
-/// socket lives beside the config) and `/tmp` (the fallback control socket
-/// lives in the host temp dir), `PrivateTmp` is disabled because the
-/// fallback control socket lives in the host temp dir (and a config under
-/// `/tmp` would otherwise be hidden), and `ProtectHome` is disabled when the
-/// config lives under `/home`, `/root`, or `/run/user`. The standard config
-/// keeps the packaged unit byte-for-byte.
+/// A config whose resolved directory differs from the standard config
+/// directory (including a symlinked default config) also derives the sandbox
+/// hardening so the selected config stays readable and its control-socket
+/// directories writable: `ReadWritePaths` names the resolved config directory
+/// (the primary control socket lives beside the config) and `/tmp` (the
+/// fallback control socket lives in the host temp dir), `PrivateTmp` is
+/// disabled because the fallback control socket lives in the host temp dir
+/// (and a config under `/tmp` would otherwise be hidden), and `ProtectHome`
+/// is disabled when the resolved config lives under `/home`, `/root`, or
+/// `/run/user`. A normal non-symlink standard config keeps the packaged unit
+/// byte-for-byte.
 pub fn systemd_unit_content(config_path: &Path) -> Result<String, InstallError> {
+    let standard_dir = standard_systemd_config_dir();
+    systemd_unit_content_for_standard_dir(config_path, &standard_dir)
+}
+
+/// Render the unit while injecting the comparison directory so tests can
+/// exercise a symlinked standard config without writing to `/etc`.
+fn systemd_unit_content_for_standard_dir(
+    config_path: &Path,
+    standard_config_dir: &Path,
+) -> Result<String, InstallError> {
     let config_str = config_path_utf8(config_path, "systemd unit")?;
     let mut template = SYSTEMD_UNIT_TEMPLATE.replace(
         "ExecStart=/usr/local/bin/greggd run --config /etc/gregg/greggd.toml",
@@ -45,38 +57,36 @@ pub fn systemd_unit_content(config_path: &Path) -> Result<String, InstallError> 
             systemd_quote_path(config_str),
         ),
     );
-    if config_path != standard_systemd_config().as_path() {
-        if let Some(config_dir) = systemd_config_write_dir(config_path)? {
-            if config_dir != standard_systemd_config_dir() {
-                // The daemon's runtime environment is a clean systemd service
-                // environment (no TMPDIR), so its fallback control socket is
-                // under /tmp. With ProtectSystem=strict and PrivateTmp=false,
-                // /tmp must be explicitly writable or that fallback bind fails.
-                let mut write_dirs = vec![config_dir.clone()];
-                let fallback_dir = PathBuf::from("/tmp");
-                if config_dir != fallback_dir {
-                    write_dirs.push(fallback_dir);
-                }
-                let rendered_paths = write_dirs
-                    .iter()
-                    .map(|dir| {
-                        dir.to_str()
-                            .map(systemd_quote_path)
-                            .ok_or_else(|| InstallError::InvalidConfigPath {
-                                path: dir.clone(),
-                                message: "config directory is not valid UTF-8 and cannot be rendered into the systemd unit".to_string(),
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join(" ");
-                template = template.replace(
-                    "ReadWritePaths=/etc/gregg",
-                    &format!("ReadWritePaths={rendered_paths}"),
-                );
-                template = template.replace("PrivateTmp=true", "PrivateTmp=false");
-                if systemd_path_is_home_managed(&config_dir) {
-                    template = template.replace("ProtectHome=true", "ProtectHome=false");
-                }
+    if let Some(config_dir) = systemd_config_write_dir(config_path)? {
+        if config_dir != standard_config_dir {
+            // The daemon's runtime environment is a clean systemd service
+            // environment (no TMPDIR), so its fallback control socket is
+            // under /tmp. With ProtectSystem=strict and PrivateTmp=false,
+            // /tmp must be explicitly writable or that fallback bind fails.
+            let mut write_dirs = vec![config_dir.clone()];
+            let fallback_dir = PathBuf::from("/tmp");
+            if config_dir != fallback_dir {
+                write_dirs.push(fallback_dir);
+            }
+            let rendered_paths = write_dirs
+                .iter()
+                .map(|dir| {
+                    dir.to_str()
+                        .map(systemd_quote_path)
+                        .ok_or_else(|| InstallError::InvalidConfigPath {
+                            path: dir.clone(),
+                            message: "config directory is not valid UTF-8 and cannot be rendered into the systemd unit".to_string(),
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .join(" ");
+            template = template.replace(
+                "ReadWritePaths=/etc/gregg",
+                &format!("ReadWritePaths={rendered_paths}"),
+            );
+            template = template.replace("PrivateTmp=true", "PrivateTmp=false");
+            if systemd_path_is_home_managed(&config_dir) {
+                template = template.replace("ProtectHome=true", "ProtectHome=false");
             }
         }
     }
@@ -85,16 +95,30 @@ pub fn systemd_unit_content(config_path: &Path) -> Result<String, InstallError> 
 
 /// Directory the unit must be able to write for the primary control socket.
 /// Existing configs resolve through `canonicalize` so a symlinked config's
-/// real parent is exposed; absolute-spelling paths are preserved verbatim
-/// (including on non-Unix hosts where systemd units are only rendered/tested).
+/// real parent is exposed. When the config file is not present yet, an
+/// existing parent directory is still canonicalized so a symlinked directory
+/// resolves to the real location; otherwise absolute-spelling paths are
+/// preserved verbatim (including on non-Unix hosts where systemd units are only
+/// rendered/tested).
 fn systemd_config_write_dir(config_path: &Path) -> Result<Option<PathBuf>, InstallError> {
     let resolved = if let Ok(canonical) = fs::canonicalize(config_path) {
         canonical
-    } else if config_path.is_absolute() || config_path.has_root() {
-        config_path.to_path_buf()
     } else {
-        std::env::current_dir()
-            .map_or_else(|_| config_path.to_path_buf(), |cwd| cwd.join(config_path))
+        let absolute = if config_path.is_absolute() || config_path.has_root() {
+            config_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_or_else(|_| config_path.to_path_buf(), |cwd| cwd.join(config_path))
+        };
+        match (
+            absolute
+                .parent()
+                .and_then(|parent| fs::canonicalize(parent).ok()),
+            absolute.file_name(),
+        ) {
+            (Some(parent), Some(file_name)) => parent.join(file_name),
+            _ => absolute,
+        }
     };
     let Some(parent) = resolved.parent() else {
         return Ok(None);
@@ -1062,6 +1086,7 @@ fn systemd_manager_error_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::startup::method::standard_systemd_config;
 
     #[test]
     fn systemd_unit_content_contains_hardening() {
@@ -1143,6 +1168,68 @@ mod tests {
             standard_dir_custom.contains("PrivateTmp=true"),
             "{standard_dir_custom}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_unit_hardens_resolved_directory_when_default_config_is_symlinked() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "greggd-systemd-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        let etc = root.join("etc");
+        let real_dir = root.join("srv").join("gregg");
+        fs::create_dir_all(&etc).expect("create etc");
+        fs::create_dir_all(&real_dir).expect("create real dir");
+        let target = real_dir.join("greggd.toml");
+        fs::write(&target, "name = \"greggd\"\n").expect("write target config");
+        let standard_config = etc.join("greggd.toml");
+        symlink(&target, &standard_config).expect("symlink default config");
+
+        let canonical_real = fs::canonicalize(&real_dir).expect("canonicalize real dir");
+        let rendered_dir = systemd_quote_path(canonical_real.to_str().expect("UTF-8 temp path"));
+        let content =
+            systemd_unit_content_for_standard_dir(&standard_config, &etc).expect("renders unit");
+        assert!(
+            content.contains(&format!("ReadWritePaths={rendered_dir} /tmp")),
+            "symlinked default config must expose the real socket directory: {content}"
+        );
+        assert!(content.contains("PrivateTmp=false"), "{content}");
+        assert!(content.contains("ProtectHome=true"), "{content}");
+        assert!(
+            content.contains(&format!(
+                "ExecStart=/usr/local/bin/greggd run --config {}",
+                systemd_quote_path(standard_config.to_str().expect("UTF-8 temp path"))
+            )),
+            "ExecStart keeps the selected config path: {content}"
+        );
+
+        // A missing file under a symlinked directory still resolves its parent.
+        let link_dir = root.join("etc-link");
+        symlink(&real_dir, &link_dir).expect("symlink config directory");
+        let missing = link_dir.join("future.toml");
+        let content = systemd_unit_content_for_standard_dir(&missing, &etc).expect("renders unit");
+        assert!(
+            content.contains(&format!("ReadWritePaths={rendered_dir} /tmp")),
+            "missing config under a symlinked directory must resolve the real parent: {content}"
+        );
+        assert!(content.contains("PrivateTmp=false"), "{content}");
+
+        // A normal config directly in the standard directory stays packaged.
+        let normal = etc.join("normal.toml");
+        fs::write(&normal, "name = \"greggd\"\n").expect("write normal config");
+        let content = systemd_unit_content_for_standard_dir(&normal, &etc).expect("renders unit");
+        assert!(content.contains("ReadWritePaths=/etc/gregg"), "{content}");
+        assert!(content.contains("PrivateTmp=true"), "{content}");
+        assert!(content.contains("ProtectHome=true"), "{content}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -37,7 +37,9 @@ Invoke-WebRequest 'https://github.com/eggstack/gregg/releases/latest/download/in
 ```
 
 A non-Administrator Windows install is user-local and does not register a
-system service. Check the daemon from its host:
+system service. Rerunning the installer at the same scope (Administrator or
+user-local) replaces that component in place; a `gregg` replacement stops and
+restarts an owned client daemon around the copy. Check the daemon from its host:
 
 ```bash
 curl -fsS http://127.0.0.1:11310/v2/healthz

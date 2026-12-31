@@ -493,9 +493,14 @@ impl ProcSource {
 
     /// Read byte counters and link metadata from procfs/sysfs.
     pub fn network_interfaces(&self) -> Result<Vec<RawNetworkInterface>, CollectError> {
-        let raw = self.inner.read_to_string(Path::new("/proc/net/dev"))?;
+        let raw = self.inner.read_bytes(Path::new("/proc/net/dev"))?;
         let mut records = Vec::new();
-        for line in raw.lines().skip(2) {
+        // Decode each record independently so one non-UTF-8 interface name
+        // skips that record rather than failing the whole family.
+        for bytes in raw.split(|byte| *byte == b'\n').skip(2) {
+            let Ok(line) = std::str::from_utf8(bytes) else {
+                continue;
+            };
             let Some((name, values)) = line.split_once(':') else {
                 continue;
             };
@@ -542,6 +547,18 @@ impl ProcSource {
                 .read_to_string(&path.join("operstate"))
                 .is_ok_and(|state| state.trim() == "up");
             let slave = self.inner.path_exists(&path.join("master"));
+            // Known tunnel/pseudo types are detail-only, matching the
+            // closed-set exclusion the other platforms apply. A missing or
+            // unrecognised type remains an aggregate member.
+            let interface_type = self
+                .inner
+                .read_to_string(&path.join("type"))
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok());
+            let aggregate_type = match interface_type {
+                Some(kind) => is_aggregate_member_type(kind),
+                None => true,
+            };
             records.push(RawNetworkInterface {
                 id: name.to_owned(),
                 name: name.to_owned(),
@@ -551,7 +568,7 @@ impl ProcSource {
                 tx_capacity_bps,
                 is_loopback,
                 operational,
-                aggregate_member: flags.is_some() && !is_loopback && !slave,
+                aggregate_member: flags.is_some() && !is_loopback && !slave && aggregate_type,
             });
         }
         records.sort_by(|left, right| left.id.cmp(&right.id));
@@ -1029,6 +1046,36 @@ pub struct RawNetworkInterface {
     pub aggregate_member: bool,
 }
 
+// Linux ARPHRD_* interface types from <linux/if_arp.h>. Linux exposes the type
+// in sysfs; this closed set mirrors the other platforms' exclusion of tunnel
+// and pseudo adapters from the aggregate.
+const ARPHRD_PPP: u32 = 512;
+const ARPHRD_TUNNEL: u32 = 768;
+const ARPHRD_TUNNEL6: u32 = 769;
+const ARPHRD_LOOPBACK: u32 = 772;
+const ARPHRD_SIT: u32 = 776;
+const ARPHRD_IPGRE: u32 = 778;
+const ARPHRD_IP6GRE: u32 = 823;
+const ARPHRD_NONE: u32 = 0xFFFE;
+const ARPHRD_VOID: u32 = 0xFFFF;
+
+/// Closed-set exclusion of known tunnel/pseudo types from the aggregate; an
+/// unrecognised type stays a member.
+const fn is_aggregate_member_type(interface_type: u32) -> bool {
+    !matches!(
+        interface_type,
+        ARPHRD_PPP
+            | ARPHRD_TUNNEL
+            | ARPHRD_TUNNEL6
+            | ARPHRD_LOOPBACK
+            | ARPHRD_SIT
+            | ARPHRD_IPGRE
+            | ARPHRD_IP6GRE
+            | ARPHRD_VOID
+            | ARPHRD_NONE
+    )
+}
+
 fn parse_positive_u64(raw: &str) -> Option<u64> {
     let value = raw.trim().parse::<u64>().ok()?;
     (value > 0).then_some(value)
@@ -1266,6 +1313,80 @@ mod tests {
                 .rx_capacity_bps,
             Some(1_000_000_000)
         );
+    }
+
+    #[test]
+    fn linux_tunnel_and_pseudo_interface_types_are_not_aggregate_members() {
+        for interface_type in [512, 768, 769, 772, 776, 778, 823, 0xFFFE, 0xFFFF] {
+            assert!(
+                !is_aggregate_member_type(interface_type),
+                "type {interface_type} must stay detail-only"
+            );
+        }
+        assert!(is_aggregate_member_type(1));
+        assert!(is_aggregate_member_type(999));
+    }
+
+    #[test]
+    fn network_interfaces_exclude_known_tunnel_types_but_keep_unknown_members() {
+        let source = source_with(&[
+            (
+                "/proc/net/dev",
+                "Inter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast |bytes packets errs drop fifo colls carrier compressed\nwg0: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0\neth0: 300 0 0 0 0 0 0 0 400 0 0 0 0 0 0 0\nodd0: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0\n",
+            ),
+            ("/sys/class/net/wg0/flags", "0x1\n"),
+            ("/sys/class/net/wg0/type", "65534\n"),
+            ("/sys/class/net/eth0/flags", "0x1\n"),
+            ("/sys/class/net/eth0/type", "1\n"),
+            ("/sys/class/net/odd0/flags", "0x1\n"),
+            ("/sys/class/net/odd0/type", "999\n"),
+        ]);
+        let interfaces = source.network_interfaces().expect("network fixtures");
+        assert_eq!(interfaces.len(), 3, "the tunnel stays detail-only");
+        assert!(
+            !interfaces
+                .iter()
+                .find(|i| i.id == "wg0")
+                .unwrap()
+                .aggregate_member
+        );
+        assert!(
+            interfaces
+                .iter()
+                .find(|i| i.id == "eth0")
+                .unwrap()
+                .aggregate_member
+        );
+        assert!(
+            interfaces
+                .iter()
+                .find(|i| i.id == "odd0")
+                .unwrap()
+                .aggregate_member,
+            "an unrecognised type stays an aggregate member"
+        );
+    }
+
+    #[test]
+    fn network_skips_non_utf8_interface_records_and_keeps_valid_ones() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"Inter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast |bytes packets errs drop fifo colls carrier compressed\n",
+        );
+        raw.extend_from_slice(b"eth0: 100 0 0 0 0 0 0 0 200 0 0 0 0 0 0 0\n");
+        raw.extend_from_slice(b"eth\xff: 300 0 0 0 0 0 0 0 400 0 0 0 0 0 0 0\n");
+        raw.extend_from_slice(b"eth1: 500 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0\n");
+        let mut memory = MemorySource::new().with_bytes("/proc/net/dev", raw);
+        memory.add_file("/sys/class/net/eth0/flags", "0x1\n");
+        memory.add_file("/sys/class/net/eth0/type", "1\n");
+        memory.add_file("/sys/class/net/eth1/flags", "0x1\n");
+        memory.add_file("/sys/class/net/eth1/type", "1\n");
+        let source = ProcSource::for_memory(memory);
+        let interfaces = source
+            .network_interfaces()
+            .expect("valid records survive one invalid record");
+        let ids: Vec<&str> = interfaces.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["eth0", "eth1"]);
     }
 
     /// Unreadable flags leave loopback status unknown; unknown interfaces must not join aggregate capacity.

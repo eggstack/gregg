@@ -3371,10 +3371,14 @@ mod tests {
             period: gregg::eggpool::EggpoolPeriod::Hour,
             refresh: false,
         }));
+        let (before_cron, before_eggpool) = {
+            let intent = desired.borrow();
+            (intent.cron_revision, intent.eggpool_revision)
+        };
         release_panel_intents(&bridge);
         let intent = desired.borrow();
-        assert!(intent.cron.is_none() && intent.cron_dirty);
-        assert!(intent.eggpool.is_none() && intent.eggpool_dirty);
+        assert!(intent.cron.is_none() && intent.cron_revision > before_cron);
+        assert!(intent.eggpool.is_none() && intent.eggpool_revision > before_eggpool);
     }
 
     #[test]
@@ -3385,12 +3389,13 @@ mod tests {
             job: "job".into(),
             display_history: 5,
         }));
+        let before_cron = desired.borrow().cron_revision;
         let mut state = UiState::default();
         state.selection.cron_job = Some(("host".into(), "job".into()));
         release_cron_intent(&mut state, &bridge);
         assert!(state.selection.cron_job.is_none());
         let intent = desired.borrow();
-        assert!(intent.cron.is_none() && intent.cron_dirty);
+        assert!(intent.cron.is_none() && intent.cron_revision > before_cron);
     }
 
     /// A desktop with a tray hides the pulldown; one without ends the GUI.
@@ -3706,6 +3711,7 @@ mod tests {
         let mut state = editing_state("10.0.0.5:11310", "Deadpool");
         state.form.name = "Deadpool Prime".to_owned();
         let panel: slint::Weak<Pulldown> = slint::Weak::default();
+        let reload_before = desired.borrow().reload_revision;
 
         apply_mutation(
             &mut state,
@@ -3725,8 +3731,9 @@ mod tests {
             ViewMode::EditHost,
             "the operator stays in the form so the mistake can be corrected"
         );
-        assert!(
-            !desired.borrow().reload,
+        assert_eq!(
+            desired.borrow().reload_revision,
+            reload_before,
             "a refused mutation must not ask the daemon to reload"
         );
     }
@@ -3749,6 +3756,10 @@ mod tests {
             job: "backup".into(),
             display_history: CRON_DISPLAY_HISTORY,
         }));
+        let (reload_before, cron_before) = {
+            let intent = desired.borrow();
+            (intent.reload_revision, intent.cron_revision)
+        };
         let panel: slint::Weak<Pulldown> = slint::Weak::default();
 
         apply_mutation(
@@ -3771,11 +3782,11 @@ mod tests {
         );
         let intent = desired.borrow();
         assert!(
-            intent.reload,
+            intent.reload_revision > reload_before,
             "the daemon has to re-read the configuration at its own reload boundary"
         );
         assert!(
-            intent.cron.is_none() && intent.cron_dirty,
+            intent.cron.is_none() && intent.cron_revision > cron_before,
             "the daemon is told to stop transmitting the closed job's records"
         );
     }

@@ -36,8 +36,9 @@ pub fn unix_shell_quote(path: &Path) -> String {
 }
 
 /// Quote a path for a Windows command line using the `CommandLineToArgvW`
-/// rules: surround in double quotes and escape backslashes that precede a
-/// quote and trailing backslashes before the closing quote.
+/// rules: surround in double quotes, double each backslash that precedes a
+/// quote plus one literal-quote backslash, and double trailing backslashes
+/// before the closing quote.
 #[must_use]
 pub fn windows_shell_quote(path: &Path) -> String {
     let text = path.to_string_lossy();
@@ -47,7 +48,7 @@ pub fn windows_shell_quote(path: &Path) -> String {
         match ch {
             '\\' => backslashes += 1,
             '"' => {
-                for _ in 0..=backslashes {
+                for _ in 0..backslashes.saturating_mul(2).saturating_add(1) {
                     out.push('\\');
                 }
                 out.push('"');
@@ -550,6 +551,12 @@ mod tests {
         assert_eq!(
             windows_shell_quote(Path::new("C:\\say \"hi\".exe")),
             "\"C:\\say \\\"hi\\\".exe\""
+        );
+        // Backslashes immediately before an embedded quote double plus one
+        // so the quote stays literal instead of closing the argument.
+        assert_eq!(
+            windows_shell_quote(Path::new("C:\\a\\\"b")),
+            r#""C:\a\\\"b""#
         );
     }
 
