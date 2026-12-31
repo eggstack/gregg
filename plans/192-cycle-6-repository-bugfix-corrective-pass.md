@@ -1,6 +1,6 @@
 # Plan 192: cycle 6 repository bug audit corrective pass
 
-Status: in progress; implementation and closure pending.
+Status: complete at implementation `f6e96a7`; see the closure record at the end.
 
 Depends on: baseline `0f5f015`; independent of Plan 091 and the completed
 155-191 line. This is the sixth cycle of the operator-requested repeated
@@ -284,4 +284,109 @@ not widen scope into unrelated refactors.
 
 ## Closure record
 
-Pending implementation and verification.
+Implemented in `f6e96a7bf709b871b22759410af799856ee2ef71`; the cycle-6
+`bugs.md` was reviewed into this plan and deleted before implementation. All 42
+findings were fixed with focused host-testable regressions where the platform
+permits, and the behavior-affected documentation was updated in the same pass.
+
+- greggd scheduler, protocol, config, and service (`greggd`, `gregg-protocol`,
+  `gregg`): F1 running rows publish their separate admission gate while other
+  rows publish `last gate`; F2 `take_expired` stores the blocking reading that
+  decided expiry and publishes it; F3 protocol validation measures job-name and
+  schedule bounds in JSON-escaped bytes (config checks both raw and escaped),
+  with a maximal-summary serialization test under the 64 KiB body cap; F4
+  `write_atomic` normalizes an empty parent to `.` so a bare relative filename
+  writes; F5 Windows SCM open/query/start/stop/delete failures decode through
+  native error helpers and classify access-denied as
+  `ServiceError::AccessDenied` (exit 4); F6 `wait_for_state_with` keeps
+  timeout/poll injectable with production defaults unchanged.
+- gregg client core and TUI (`gregg`): F7 `elapsed_to_unix_ms` subtracts elapsed
+  (saturating), EggPool publishes the event instant and adoption reconstructs
+  it, and repaint compares rendered age labels; F8 cached `ResolutionFailed`
+  targets retry from retained host/zone inside `spawn_blocking` while static
+  `InvalidHost` stays cached; F9 the per-system cron job ceiling runs before the
+  summary-absent early return; F35 `render_drive_detail_header` follows the
+  active Throughput/Compact/Minimal mode and row widths; F36 status rows reserve
+  `MIN_STATUS_NAME_CELLS` before truncating the offline suffix.
+- greggd startup, update, uninstall, and gregg-update (`greggd`,
+  `gregg-update`): F10 managed cron scanning stops at the first line outside
+  the strict writer grammar and legacy removal shares that scanner; F11 direct
+  restart validates the config and resolves the croncheck target before STOP;
+  F12 custom systemd config paths render writable config parent and `/tmp`
+  paths with `PrivateTmp`/`ProtectHome` adjustments while the default unit
+  stays byte-identical; F13 cron install preserves/creates the config before
+  writing; F14 elevated restart hints use the shared quoted command in both
+  permission branches; F15 permission repair ORs only missing `0o005`/`0o004`
+  bits and preserves setuid/setgid/sticky; F16 `ManagedRunning` re-observes
+  systemd/launchd ownership and activity instead of using the endpoint
+  downgrade, which is reserved for `DirectRunning`; F17 Cargo ownership matching
+  is case-sensitive on Unix and case-insensitive only on Windows; F18 launchctl
+  label matching is exact-token; F19 dangling/empty/repeated manager `--config`
+  values classify Unknown; F20 launchd rejects XML-1.0-invalid controls; F21
+  Windows Cargo hint roots are quoted with `windows_shell_quote`; F22
+  non-UTF-8 config paths are rejected by cron/systemd/launchd renderers before
+  mutation.
+- gregg client daemon and IPC (`gregg`): F23 startup removal captures
+  `disable --now`/`daemon-reload`/`bootout`/`unload -w` results, attempts the
+  remaining steps, and returns the first error; F24 `ManagerOutput` separates
+  stdout content from stderr diagnostics across runner/crontab callers; F25
+  cron install parses its rendered block back and fails loudly for newline
+  paths before writing; F26 it re-reads the written table and verifies the owned
+  managed block; F27 systemd/launchd/Windows ownership requires the exact
+  rendered `daemon run` argument shape; F28 Windows first pipe instance uses
+  `FILE_FLAG_FIRST_PIPE_INSTANCE` and maps occupied names to
+  `AddrInUse`/`AlreadyExists`; F29 `ERROR_OPERATION_ABORTED`/`ERROR_NO_DATA`/
+  `ERROR_PIPE_NOT_CONNECTED` map to transient `Disconnected`; F30 busy-pipe
+  connects retry `WaitNamedPipeW`/`CreateFileW` under a bounded 5 s timeout
+  whose exhaustion is a `TimedOut` transport error classified as `Transport`
+  (never absence/foreign); F31 Unix stale cleanup unlinks only on
+  `NotFound`/`ConnectionRefused`; F32 chmod `0600` failure refuses the candidate
+  and removes the socket; F33 hub shutdown sends queued control acks then
+  `FrontendFrame::ShuttingDown` to handshaken frontends; F34 partial frames
+  sleep `FRAME_IDLE_WAIT` instead of busy-spinning on `yield_now`.
+- gregg-host, packaging, and documentation: F37 FreeBSD tests access `.records`
+  and keep monotonic/write-advance assertions; F38 macOS `host_page_size` uses
+  a `usize` out-parameter with an ABI-size test; F39 `install.ps1` stops an
+  owned user-local client daemon before replacing `gregg.exe`, restores it on
+  copy failure, and passes the stopped state to the post-copy transition; F40
+  Linux `iowait` uses a saturating delta while other CPU fields stay strict;
+  F41 all four collectors clamp drive/interface names and display names on a
+  UTF-8 boundary to `CollectionLimits`; F42 host identity trims before clipping
+  and falls back to hostname when blank. Behavior-affected documentation and
+  skills were updated in the same pass: `AGENTS.md`, `README.md`, crate
+  READMEs (`gregg`, `greggd`, `gregg-host`, `gregg-protocol`, `gregg-update`),
+  `docs/{client,daemon,display,installation}.md`,
+  `architecture/{collectors,gregg-client,gregg-update,greggd-daemon,protocol,scripts-and-packaging}.md`,
+  `.opencode/skills/{eggpool,gregg-client,greggd-daemon,platform-collectors,protocol-wire,release-process}/SKILL.md`,
+  and `CHANGELOG.md`. `bugs.md` was deleted after this plan was registered.
+
+Verification recorded on `f6e96a7`:
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1083 passed / 2 ignored, gregg main 8, gregg lock_helper 0, gregg-host 62,
+  gregg-protocol 131 + 62 integration, gregg-update 58, greggd lib 605, greggd
+  main 3, installer rerun / linux collector / schedule validation 1 each,
+  windows_smoke 0; 0 failed).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=121 fail=0`.
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 50 tests
+  passed.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`; the Windows, macOS, and FreeBSD cfg-gated paths
+(including Windows named pipes/SCM and Startup ownership, macOS page-size FFI,
+and FreeBSD test compilation) were source-verified but not compiled or run
+natively here — native CI remains authority. The host lacks `shellcheck`,
+`pytest`, and `pwsh`, and there is no systemd bus, so shellcheck, pytest,
+PowerShell checks (including the new static `install.ps1`/`smoke-windows.ps1`
+assertion), and a live systemd round-trip were not run locally; the shell tests
+ran through `bash` and the Python tests through `python3 -m unittest`.
+
