@@ -1,0 +1,21 @@
+name: Frozen frontend partial-frame witness
+on:
+  push:
+    branches: [work/frontend-partial-frame-witness]
+    paths: [.github/workflows/frontend-partial-frame-witness.yml]
+permissions:
+  contents: read
+jobs:
+  witness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 92004f5f4e9d0723dbc4830f74020a914417be31
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89.0"
+      - name: Count real local partial-frame reads with frozen simulated time
+        run: cargo test -p gregg --lib --locked witness_partial_frame_stall_repeats_reads_without_time_progress -- --nocapture
