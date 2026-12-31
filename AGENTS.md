@@ -159,3 +159,5 @@ Work is plan-driven under `plans/`. Register new plans in `plans/README.md`, clo
 ## OpenCode config
 
 No `opencode.json`/`.cursorrules`. Skills live in `.opencode/skills/` (there is no top-level `.skills/` or `skills/` directory), load via skill tool as needed: `rust-workspace`, `architecture-docs`, `plans-workflow`, `protocol-wire`, `platform-collectors`, `greggd-daemon`, `gregg-client`, `release-process`, `eggpool`.
+
+The optional GUI is excluded from the root workspace, uses Rust >=1.92 and separate native CI. Do not increase the core MSRV or use a separate remote poller. Historical GUI PR #4 evidence is not qualification of a current-main forward-port.

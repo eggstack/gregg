@@ -7,6 +7,9 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Optional source-build desktop tray preview, using the shared local daemon and reporting disconnected/stale state explicitly.
+
+
 ### Added
 
 - **Repository audit cycle-5 correctness fixes (Plan 191):** scheduler cron

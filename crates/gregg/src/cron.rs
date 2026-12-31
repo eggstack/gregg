@@ -3,8 +3,12 @@
 //! cache limits and rendering contracts are in `architecture/gregg-client.md`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 
-use gregg_protocol::{SchedulerEpochV2, SchedulerHistoryV2, SchedulerJobV2, SchedulerSummaryV2};
+use gregg_protocol::{
+    SchedulerEpochV2, SchedulerHistoryV2, SchedulerJobStateV2, SchedulerJobV2, SchedulerLoadGateV2,
+    SchedulerOutcomeV2, SchedulerSummaryV2,
+};
 use serde::{Deserialize, Serialize};
 
 /// Number of terminal records the cron view shows for the selected job when
@@ -639,6 +643,156 @@ struct OldestRecord {
     finished_unix_ms: u64,
     system: String,
     job: String,
+}
+
+/// Shared display vocabulary for both frontends.
+#[must_use]
+pub fn state_label(state: SchedulerJobStateV2) -> String {
+    match state {
+        SchedulerJobStateV2::Idle => "idle".to_owned(),
+        SchedulerJobStateV2::WaitingForSlot => "waiting for slot".to_owned(),
+        // Distinct words, not a colour: a delayed job and a running job must
+        // never read the same at a glance.
+        SchedulerJobStateV2::LoadHigh => "load delayed".to_owned(),
+        SchedulerJobStateV2::LoadUnavailable => "load unavailable".to_owned(),
+        SchedulerJobStateV2::Running => "running".to_owned(),
+    }
+}
+
+/// Shared display vocabulary for both frontends.
+#[must_use]
+pub fn outcome_label(outcome: SchedulerOutcomeV2) -> String {
+    match outcome {
+        SchedulerOutcomeV2::Success => "ok".to_owned(),
+        SchedulerOutcomeV2::Failed => "failed".to_owned(),
+        SchedulerOutcomeV2::SpawnFailed => "spawn failed".to_owned(),
+        SchedulerOutcomeV2::WaitFailed => "wait failed".to_owned(),
+        // A load-expired occurrence is a real terminal record even though no
+        // child ever ran, so it is named rather than omitted.
+        SchedulerOutcomeV2::LoadExpired => "load expired".to_owned(),
+        SchedulerOutcomeV2::Cancelled => "cancelled".to_owned(),
+    }
+}
+
+/// Shared display vocabulary for both frontends.
+#[must_use]
+pub fn duration_label(millis: u64) -> String {
+    const SECOND: u64 = 1_000;
+    const MINUTE: u64 = 60 * SECOND;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    if millis < SECOND {
+        format!("{millis}ms")
+    } else if millis < MINUTE {
+        // Integer arithmetic rather than a float cast: a `u64` millisecond
+        // count does not fit an `f64` mantissa exactly, and pedantic rightly
+        // objects. The tenths are derived by division instead.
+        let tenths = millis.saturating_mul(10) / SECOND;
+        format!("{}.{}s", tenths / 10, tenths % 10)
+    } else if millis < HOUR {
+        format!("{}m{:02}s", millis / MINUTE, (millis % MINUTE) / SECOND)
+    } else if millis < DAY {
+        format!("{}h{:02}m", millis / HOUR, (millis % HOUR) / MINUTE)
+    } else {
+        format!("{}d{:02}h", millis / DAY, (millis % DAY) / HOUR)
+    }
+}
+
+/// Shared display vocabulary for both frontends.
+#[must_use]
+pub fn elapsed_since(unix_ms: u64, now: u64) -> String {
+    duration_label(now.saturating_sub(unix_ms))
+}
+
+/// Shared display vocabulary for both frontends.
+#[must_use]
+pub fn countdown_to(unix_ms: u64, now: u64) -> String {
+    if unix_ms <= now {
+        return "due".to_owned();
+    }
+    duration_label(unix_ms - now)
+}
+
+/// Shared display vocabulary for both frontends.
+#[must_use]
+pub fn load_gate_label(job: &SchedulerJobV2, now: u64) -> Option<String> {
+    let gate: &SchedulerLoadGateV2 = job.load.as_ref()?;
+    let window = crate::sanitize::sanitize(&gate.window, usize::MAX).text;
+    let max = format!("max {:.2}", gate.threshold);
+    let unavailable = || format!("load{window} unavailable ({max})");
+    let relation = |observed: f32| {
+        if observed > gate.threshold {
+            ">"
+        } else {
+            "<="
+        }
+    };
+    let mut text = match (job.state, gate.observed) {
+        (SchedulerJobStateV2::LoadHigh, Some(observed)) => {
+            format!(
+                "load{window} {observed:.2} {} {:.2}",
+                relation(observed),
+                gate.threshold
+            )
+        }
+        // Admitted under the gate it was started with.
+        (SchedulerJobStateV2::Running, Some(observed)) => {
+            format!(
+                "start load{window} {observed:.2} {} {:.2}",
+                relation(observed),
+                gate.threshold
+            )
+        }
+        // Idle and slot-waiting rows carry the *previous* gate's observation.
+        // "last gate" says so, rather than presenting an old reading as the
+        // machine's current load.
+        (SchedulerJobStateV2::Idle | SchedulerJobStateV2::WaitingForSlot, Some(observed)) => {
+            format!(
+                "last gate load{window} {observed:.2} {} {:.2}",
+                relation(observed),
+                gate.threshold
+            )
+        }
+        (SchedulerJobStateV2::Running, None) => {
+            format!("start load{window} unavailable ({max})")
+        }
+        (SchedulerJobStateV2::Idle | SchedulerJobStateV2::WaitingForSlot, None) => {
+            format!("last gate load{window} unavailable ({max})")
+        }
+        // No reading in any state, including the one that gates on load: there
+        // is no comparison to make, and `— > 8.00` is not one.
+        (SchedulerJobStateV2::LoadHigh | SchedulerJobStateV2::LoadUnavailable, _) => unavailable(),
+    };
+    // The retry context belongs to the *job*, not the gate, and is only
+    // meaningful while a load delay is actually in force. It is appended last
+    // so it is the first thing dropped on a narrow terminal.
+    if matches!(
+        job.state,
+        SchedulerJobStateV2::LoadHigh | SchedulerJobStateV2::LoadUnavailable
+    ) {
+        match job.next_retry_unix_ms {
+            Some(retry) => {
+                let _ = write!(text, " retry {}", countdown_to(retry, now));
+            }
+            None => text.push_str(" retry pending"),
+        }
+    }
+    Some(text)
+}
+
+/// Shared scheduler state predicate.
+#[must_use]
+pub fn job_is_running(job: &SchedulerJobV2) -> bool {
+    matches!(job.state, SchedulerJobStateV2::Running)
+}
+
+/// Shared scheduler state predicate.
+#[must_use]
+pub fn job_is_load_deferred(job: &SchedulerJobV2) -> bool {
+    matches!(
+        job.state,
+        SchedulerJobStateV2::LoadHigh | SchedulerJobStateV2::LoadUnavailable
+    )
 }
 
 #[cfg(test)]
