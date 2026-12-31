@@ -26,7 +26,9 @@ stale_after_ms = 10000
 ```
 
 Override the file path with `greggd run --config PATH`; a relative path,
-including a bare filename, is resolved from the current directory. The default
+including a bare filename, is resolved from the current directory when the
+process starts and then made absolute so the daemon, config mutations, and
+startup artifacts keep one spelling. The default
 bind address accepts connections from reachable network interfaces. Use
 `greggd host 127.0.0.1` to restrict the listener to this machine, for example
 when access is through an SSH tunnel. Config changes apply after the daemon is

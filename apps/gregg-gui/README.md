@@ -575,19 +575,24 @@ saying *this window is no longer the active one*, which is what a click away
 does. There is no portable way to watch another application's mouse on those
 desktops, so the focus is the signal there.
 
-The focus can be in either of two places, and the pulldown watches both:
+The focus can be in any focusable control, and the pulldown watches all of
+them:
 
 - the **scope that handles the keys** — the one `Esc` reaches — which holds the
   focus whenever the operator has not clicked into a field;
-- a **field of the form**, which takes the focus for itself when it is clicked.
+- a **field or button of the form** (including Cancel and Apply), which takes
+  the focus for itself when it is clicked or reached by Tab;
+- an **action link**, which takes focus by click or keyboard navigation.
 
-So a click away dismisses the pulldown with a form open, not only with the
-fleet on screen. The form's fields are named for this, which is why the form's
-pane is always in the tree and only its visibility changes: a field inside a
-conditional block cannot be named from the top of the component. When the view
-changes, the pulldown **takes the focus back**, because a form that goes away
-takes the focus with it, and the pulldown must not mistake that for a click
-away.
+The form's fields and buttons are named for this, which is why the form's pane
+is always in the tree and only its visibility changes: a control inside a
+conditional block cannot be named from the top of the component. A link's own
+focus scope stays enabled even while the link is hidden or disabled so Slint
+still delivers `FocusOut` and `has-focus` cannot stick; tab navigation, click
+focusing, and Space/Return activation are gated by the link's enabled/visible
+state instead. When the view changes, the pulldown **takes the focus back**,
+because a section that goes away takes the focus with it, and the pulldown must
+not mistake that for a click away.
 
 ### Why macOS does not use the focus
 

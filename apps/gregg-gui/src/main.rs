@@ -994,8 +994,7 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
         // Changing host closes the open cron job: the retained records belong
         // to a job of the *previous* host, and the intent for it must be
         // released so the daemon stops transmitting them.
-        state.selection.cron_job = None;
-        callback_bridge.set_cron_intent(None);
+        release_cron_intent(&mut state, &callback_bridge);
         // The selection is local state: the fleet highlight and the detail
         // block change now, not when the next daemon document arrives.
         render_panel(&mut state, Some(&callback_panel));
@@ -1013,8 +1012,7 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
         };
         state.view_mode = state.view_mode.toggled();
         if state.view_mode == ViewMode::Fleet {
-            state.selection.cron_job = None;
-            callback_bridge.set_cron_intent(None);
+            release_cron_intent(&mut state, &callback_bridge);
         }
         push_view(&mut state, &callback_panel);
     });
@@ -1081,10 +1079,12 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
     // ------------------------------------------------------- host management
     let callback_state = Arc::clone(&state);
     let callback_panel = panel.as_weak();
+    let callback_bridge = Arc::clone(&bridge);
     panel.on_add_host_requested(move || {
         let Ok(mut state) = callback_state.lock() else {
             return;
         };
+        release_cron_intent(&mut state, &callback_bridge);
         state.view_mode = ViewMode::AddHost;
         state.form = HostForm::adding();
         state.panel_message.clear();
@@ -1094,6 +1094,7 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
 
     let callback_state = Arc::clone(&state);
     let callback_panel = panel.as_weak();
+    let callback_bridge = Arc::clone(&bridge);
     panel.on_edit_host_requested(move |id| {
         let Ok(mut state) = callback_state.lock() else {
             return;
@@ -1104,6 +1105,7 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
             push_view(&mut state, &callback_panel);
             return;
         };
+        release_cron_intent(&mut state, &callback_bridge);
         state.view_mode = ViewMode::EditHost;
         state.form = HostForm::editing(target);
         state.panel_message.clear();
@@ -1158,10 +1160,12 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
 
     let callback_state = Arc::clone(&state);
     let callback_panel = panel.as_weak();
+    let callback_bridge = Arc::clone(&bridge);
     panel.on_form_cancelled(move || {
         let Ok(mut state) = callback_state.lock() else {
             return;
         };
+        release_cron_intent(&mut state, &callback_bridge);
         state.view_mode = ViewMode::Fleet;
         state.form = HostForm::default();
         state.panel_message.clear();
@@ -1400,6 +1404,16 @@ fn automatic_dismiss_allowed(state: &UiState) -> bool {
 fn release_panel_intents(bridge: &Bridge) {
     bridge.set_cron_intent(None);
     bridge.set_eggpool_intent(None);
+}
+
+/// Release the open scheduler job and its daemon display intent.
+///
+/// Every exit from a selected-job view goes through this: changing hosts,
+/// leaving the detail view, opening or abandoning a form, or a successful
+/// mutation (including a direct removal) that returns to the fleet.
+fn release_cron_intent(state: &mut UiState, bridge: &Bridge) {
+    state.selection.cron_job = None;
+    bridge.set_cron_intent(None);
 }
 
 /// Bring the pulldown up, and place it on the display.
@@ -1731,6 +1745,7 @@ fn apply_mutation(
             state.panel_message_is_error = false;
             state.view_mode = ViewMode::Fleet;
             state.form = HostForm::default();
+            release_cron_intent(state, bridge.as_ref());
             // The daemon re-reads the configuration at its own reload
             // boundary and republishes. The GUI never asks it to apply a
             // mutation: it has no such message, and it does not need one.
@@ -1773,7 +1788,8 @@ fn form_view(state: &UiState) -> FormView {
         ViewMode::AddHost => FormView {
             title: "Add a host".to_owned(),
             note: "The endpoint is added to the configuration exactly as `gregg add` would add \
-                   it: an explicit port, no HTTPS, and the whole configuration is validated                    before it is written."
+                   it: an explicit port, no HTTPS, and the whole configuration is validated \
+                   before it is written."
                 .to_owned(),
             apply_text: "Add".to_owned(),
             can_apply: !state.form.endpoint.trim().is_empty(),
@@ -1959,6 +1975,18 @@ fn render(
     }
 }
 
+/// Adopt the projected first-host selection only when none has been chosen.
+///
+/// The projection falls back to the first host when the state has no
+/// selection; committing that answer keeps the host selected across
+/// reorders. An existing id is left untouched even while temporarily absent,
+/// so a host that returns regains its selection.
+fn commit_initial_selection(state: &mut UiState, selected_id: Option<&str>) {
+    if state.selection.selected_id.is_none() {
+        state.selection.selected_id = selected_id.map(str::to_owned);
+    }
+}
+
 /// Push the current model into the panel.
 fn render_panel(state: &mut UiState, panel: Option<&slint::Weak<Pulldown>>) {
     let Some(panel) = panel.and_then(|panel| panel.upgrade()) else {
@@ -1996,6 +2024,8 @@ fn render_panel(state: &mut UiState, panel: Option<&slint::Weak<Pulldown>>) {
         resize_panel(state, &panel, &content);
         return;
     };
+
+    commit_initial_selection(state, model.selected_id.as_deref());
 
     // The fleet's blocks: one per host, each a header line and the five used
     // shares under it, one bar each. The block is the model's own, so the
@@ -2516,6 +2546,7 @@ mod tests {
                 .into(),
             );
         }
+        let first_id = fixture.systems[0].id.clone();
         let mut state = UiState {
             connection: ConnectionState::Connected {
                 protocol_version: 1,
@@ -2524,11 +2555,16 @@ mod tests {
             snapshot: Some(Box::new(fixture)),
             ..UiState::default()
         };
-        state.selection.selected_id = Some(state.snapshot.as_ref().unwrap().systems[0].id.clone());
 
         render_panel(&mut state, Some(&panel.as_weak()));
         assert_eq!(panel.get_hosts().row_count(), 2);
         assert_eq!(panel.get_connection_badge().as_str(), "Live");
+        assert_eq!(
+            state.selection.selected_id.as_deref(),
+            Some(first_id.as_str()),
+            "the first host is adopted when no selection exists"
+        );
+        assert_eq!(panel.get_selected_host_id().as_str(), first_id.as_str());
         let selection = state.selection.selected_id.clone();
         // Force each palette only in the software test; the app follows the OS.
         use slint::private_unstable_api::re_exports::ColorScheme;
@@ -2599,6 +2635,36 @@ mod tests {
         let losses = Rc::new(std::cell::Cell::new(0));
         let observed = losses.clone();
         panel.on_focus_left(move || observed.set(observed.get() + 1));
+
+        // The form's fields and buttons are focusable too. Tab through them
+        // before any action link takes focus, so a stale link cannot mask a
+        // missing holds-focus term for Cancel or Apply.
+        window.set_size(slint::PhysicalSize::new(412, 700));
+        panel.set_form_can_apply(true);
+        panel.set_mode(PanelMode::AddHost);
+        panel.invoke_take_focus();
+        let losses_before_form_tabs = losses.get();
+        for _ in 0..24 {
+            panel
+                .window()
+                .dispatch_event(slint::platform::WindowEvent::KeyPressed {
+                    text: slint::platform::Key::Tab.into(),
+                });
+            assert!(
+                panel.get_holds_focus(),
+                "tabbing through form fields and buttons must keep holds-focus"
+            );
+            assert_eq!(
+                losses.get(),
+                losses_before_form_tabs,
+                "tabbing through the form must not report a focus loss"
+            );
+        }
+        // Leave the form with the key scope focused so hiding the form cannot
+        // hide a focused control mid-test.
+        panel.invoke_take_focus();
+        panel.set_mode(PanelMode::Fleet);
+
         for _ in 0..12 {
             panel
                 .window()
@@ -2623,6 +2689,27 @@ mod tests {
             "the Add host action is reachable by keyboard"
         );
         assert_eq!(losses.get(), 0);
+
+        // The focused Add host link is hidden when the form opens. Its focus
+        // scope stays enabled so the focus change clears has-focus; otherwise
+        // the stale link keeps holds-focus true after the window deactivates.
+        let losses_before_hidden_link = losses.get();
+        panel.set_mode(PanelMode::AddHost);
+        panel.invoke_take_focus();
+        panel
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(false));
+        // The event loop runs change handlers before its next iteration; this
+        // flushes the `changed holds-focus` tracker the way the real loop does.
+        slint::platform::update_timers_and_animations();
+        assert!(
+            !panel.get_holds_focus(),
+            "a hidden action link must not keep stale focus after the window loses activation"
+        );
+        assert!(
+            losses.get() > losses_before_hidden_link,
+            "losing activation after a hidden link was focused is reported as a focus loss"
+        );
     }
 
     #[test]
@@ -3027,10 +3114,10 @@ mod tests {
     /// whatever held it, and nothing in the pulldown holds it afterwards.
     ///
     /// The `.slint` file is what says so, and it says it about **every**
-    /// thing that can hold the focus: the scope that handles the keys, and
-    /// the four fields of the two forms. A field takes the focus away from
-    /// the scope, and a click away with a field focused has to dismiss the
-    /// pulldown too.
+    /// thing that can hold the focus: the scope that handles the keys, the
+    /// four fields and four buttons of the two forms, and every action link.
+    /// A field or button takes the focus away from the scope, and a click
+    /// away with one focused has to dismiss the pulldown too.
     #[test]
     fn the_pulldown_is_dismissed_when_it_loses_the_keyboard_focus() {
         assert!(
@@ -3041,17 +3128,26 @@ mod tests {
             SLINT.contains("key-handler.has-focus"),
             "the scope that handles the keys holds the focus"
         );
-        for field in [
+        for control in [
             "add-endpoint-field",
             "add-name-field",
+            "add-cancel-button",
+            "add-apply-button",
             "edit-endpoint-field",
             "edit-name-field",
+            "edit-cancel-button",
+            "edit-apply-button",
         ] {
             assert!(
-                SLINT.contains(&format!("{field}.has-focus")),
-                "the field `{field}` holds the focus too"
+                SLINT.contains(&format!("{control}.has-focus")),
+                "the control `{control}` holds the focus too"
             );
         }
+        assert!(
+            SLINT.contains("focus-on-tab-navigation: root.enabled && root.visible;")
+                && SLINT.contains("focus-on-click: root.enabled && root.visible;"),
+            "a hidden or disabled link leaves tab/click navigation without disabling its focus scope"
+        );
         assert!(
             SLINT.contains("changed holds-focus => {"),
             "the pulldown notices that it lost the focus"
@@ -3251,6 +3347,22 @@ mod tests {
         let intent = desired.borrow();
         assert!(intent.cron.is_none() && intent.cron_dirty);
         assert!(intent.eggpool.is_none() && intent.eggpool_dirty);
+    }
+
+    #[test]
+    fn releasing_the_cron_intent_clears_the_job_and_the_desired_state() {
+        let (bridge, _, desired) = Bridge::with_publisher_and_desired();
+        bridge.set_cron_intent(Some(CronDesired {
+            system_id: "host".into(),
+            job: "job".into(),
+            display_history: 5,
+        }));
+        let mut state = UiState::default();
+        state.selection.cron_job = Some(("host".into(), "job".into()));
+        release_cron_intent(&mut state, &bridge);
+        assert!(state.selection.cron_job.is_none());
+        let intent = desired.borrow();
+        assert!(intent.cron.is_none() && intent.cron_dirty);
     }
 
     /// A desktop with a tray hides the pulldown; one without ends the GUI.
@@ -3504,6 +3616,48 @@ mod tests {
     }
 
     #[test]
+    fn initial_selection_commits_once_and_preserves_a_stale_id() {
+        let mut state = UiState::default();
+        commit_initial_selection(&mut state, Some("first"));
+        assert_eq!(state.selection.selected_id.as_deref(), Some("first"));
+        commit_initial_selection(&mut state, Some("second"));
+        assert_eq!(
+            state.selection.selected_id.as_deref(),
+            Some("first"),
+            "a later projection must not replace the committed selection"
+        );
+
+        let mut stale = UiState::default();
+        stale.selection.selected_id = Some("gone".into());
+        commit_initial_selection(&mut stale, None);
+        assert_eq!(
+            stale.selection.selected_id.as_deref(),
+            Some("gone"),
+            "a temporarily absent host keeps its selection for when it returns"
+        );
+    }
+
+    #[test]
+    fn the_add_form_note_is_single_spaced_and_clear() {
+        let state = UiState {
+            view_mode: ViewMode::AddHost,
+            form: HostForm::adding(),
+            ..UiState::default()
+        };
+        let view = form_view(&state);
+        assert!(
+            view.note.contains("validated before it is written"),
+            "the note explains validation before writing: {}",
+            view.note
+        );
+        assert!(
+            !view.note.contains("  "),
+            "the note must not contain a run of spaces: {}",
+            view.note
+        );
+    }
+
+    #[test]
     fn the_add_form_needs_an_endpoint_before_it_offers_anything() {
         let mut state = UiState {
             view_mode: ViewMode::AddHost,
@@ -3561,6 +3715,12 @@ mod tests {
             ..UiState::default()
         };
         state.form.endpoint = "10.0.0.6:11310".to_owned();
+        state.selection.cron_job = Some(("10.0.0.5:11310".into(), "backup".into()));
+        bridge.set_cron_intent(Some(CronDesired {
+            system_id: "10.0.0.5:11310".into(),
+            job: "backup".into(),
+            display_history: CRON_DISPLAY_HISTORY,
+        }));
         let panel: slint::Weak<Pulldown> = slint::Weak::default();
 
         apply_mutation(
@@ -3578,8 +3738,17 @@ mod tests {
         assert!(!state.panel_message_is_error);
         assert_eq!(state.view_mode, ViewMode::Fleet);
         assert!(
-            desired.borrow().reload,
+            state.selection.cron_job.is_none(),
+            "a successful mutation releases the open cron job"
+        );
+        let intent = desired.borrow();
+        assert!(
+            intent.reload,
             "the daemon has to re-read the configuration at its own reload boundary"
+        );
+        assert!(
+            intent.cron.is_none() && intent.cron_dirty,
+            "the daemon is told to stop transmitting the closed job's records"
         );
     }
 
@@ -3590,6 +3759,7 @@ mod tests {
         let manager: Arc<dyn HostMutations + Send + Sync> =
             Arc::new(RecordingMutations::new(Ok("")));
         let mut state = UiState::default();
+        state.selection.cron_job = Some(("10.0.0.5:11310".into(), "backup".into()));
         let panel: slint::Weak<Pulldown> = slint::Weak::default();
 
         apply_mutation(
@@ -3603,5 +3773,9 @@ mod tests {
         );
 
         assert_eq!(state.panel_message, "remove 10.0.0.5:11310");
+        assert!(
+            state.selection.cron_job.is_none(),
+            "a successful direct removal releases the open cron job too"
+        );
     }
 }

@@ -91,7 +91,7 @@ done
 for dep in gregg-protocol gregg-update; do
   for crate in crates/greggd crates/gregg; do
     manifest="$crate/Cargo.toml"
-    dep_version="$(grep -E "^[[:space:]]*${dep}[[:space:]]*=" "$manifest" | head -1 | sed -E 's/.*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
+    dep_version="$(grep -E "^[[:space:]]*${dep}[[:space:]]*=" "$manifest" | head -1 | sed -E 's/.*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/' || true)"
     if [[ -z "$dep_version" ]]; then
       echo "error: $manifest has no $dep version" >&2
       exit 1
@@ -104,7 +104,7 @@ for dep in gregg-protocol gregg-update; do
   done
 done
 manifest="crates/greggd/Cargo.toml"
-dep_version="$(grep -E "^[[:space:]]*gregg-host[[:space:]]*=" "$manifest" | head -1 | sed -E 's/.*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
+dep_version="$(grep -E "^[[:space:]]*gregg-host[[:space:]]*=" "$manifest" | head -1 | sed -E 's/.*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/' || true)"
 if [[ -z "$dep_version" ]]; then
   echo "error: $manifest has no gregg-host version" >&2
   exit 1

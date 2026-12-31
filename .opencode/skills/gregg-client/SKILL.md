@@ -95,8 +95,11 @@ reads no config file and opens no network connection.
   reconnects at the daemon's protocol version and re-verifies `Hello.daemon_id`
   before sending shutdown. `daemon status` reports compatible and owned
   mismatched daemons as running, definite absence as not running, and every
-  uncertain or foreign outcome as an error; the CLI exits zero only when
-  running.
+  uncertain or foreign outcome as an error; the CLI exits 0 when running, 4
+  (`ExitCode::NotFound`) for definite absence via `DaemonAbsent`, and 6
+  (`ExitCode::DaemonStatusUncertain`) for an uncertain probe or status-runtime
+  failure via `DaemonStatusUncertain`; the bootstrap installers fail closed on
+  an uncertain probe before replacing a binary.
 - **Fan-out:** `watch` slot, serialized **once** per publication. A slow
   frontend skips to the newest generation (documents are complete). Control
   acks ride a small per-connection channel. A frontend serializes its own
@@ -112,9 +115,14 @@ reads no config file and opens no network connection.
 - **Shutdown frame:** when the hub's shutdown token fires (stop request, outer
   cancellation, or fatal task failure ending the engine), an attached handshaken
   Unix frontend receives any queued control acks first and then
-  `FrontendFrame::ShuttingDown` before the connection closes, queued as one
-  ordered buffer behind any in-flight frame tail and flushed through a bounded
-  non-blocking retry loop so a stalled peer cannot delay the stop. Windows
+  `FrontendFrame::ShuttingDown` before the connection closes. The connection
+  keeps an ordered pending queue behind any in-flight frame tail: control
+  frames are preserved in order, a newer state snapshot coalesces only the
+  newest queued state frame at the back, and shutdown drops queued state
+  frames, keeps control frames, then appends the passed acks and
+  `ShuttingDown`; it is flushed one frame at a time through a bounded
+  non-blocking retry loop so a stalled peer cannot delay the stop and a queued
+  ack is never superseded. Windows
   closes a verified session cleanly without writing a frame (a synchronous
   pipe write cannot be bounded); a connection that has not completed its
   handshake gets a clean close on both platforms.

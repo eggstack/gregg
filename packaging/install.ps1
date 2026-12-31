@@ -200,12 +200,15 @@ stale_after_ms = 10000
         # replacing the path, then relaunch it from the new image after the copy.
         if ($Program -eq "gregg" -and -not $IsAdmin -and $Scope -eq "replace" -and (Test-Path -LiteralPath $DestPath -PathType Leaf)) {
             & $DestPath daemon status *> $null
-            if ($LASTEXITCODE -eq 0) {
+            $clientDaemonStatus = $LASTEXITCODE
+            if ($clientDaemonStatus -eq 0) {
                 & $DestPath daemon stop
                 if ($LASTEXITCODE -ne 0) {
                     throw "client-daemon stop was not confirmed; binary not replaced. Retry: `"$DestPath`" daemon stop"
                 }
                 $clientDaemonWasStopped = $true
+            } elseif ($clientDaemonStatus -ne 4 -and $clientDaemonStatus -ne 3) {
+                throw "could not determine whether the client daemon is running (daemon status exited $clientDaemonStatus); binary not replaced. Retry: `"$DestPath`" daemon status"
             }
         }
 
@@ -423,7 +426,11 @@ function Transition-UserLocalClientd {
     }
 
     & $DestPath daemon status *> $null
-    if ($LASTEXITCODE -ne 0) { return }
+    $clientDaemonStatus = $LASTEXITCODE
+    if ($clientDaemonStatus -eq 4 -or $clientDaemonStatus -eq 3) { return }
+    if ($clientDaemonStatus -ne 0) {
+        throw "binary updated; client-daemon transition failed: could not determine whether the client daemon is running (daemon status exited $clientDaemonStatus). Retry: `"$DestPath`" daemon status"
+    }
     & $DestPath daemon stop
     if ($LASTEXITCODE -ne 0) {
         throw "binary updated; client-daemon transition failed: stop was not confirmed. Retry: `"$DestPath`" daemon stop && `"$DestPath`" daemon restart"

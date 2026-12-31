@@ -252,8 +252,17 @@ impl From<&crate::update::UpdateError> for ExitCode {
 }
 
 /// Resolve the config path: explicit `--config` or platform default.
+///
+/// A relative explicit path is made absolute so the daemon, config
+/// mutations, and generated startup artifacts agree on one spelling even if
+/// a process changes its working directory later.
 pub fn resolve_config_path(explicit: Option<&PathBuf>) -> PathBuf {
-    explicit.cloned().unwrap_or_else(Config::default_path)
+    let path = explicit.cloned().unwrap_or_else(Config::default_path);
+    if path.is_absolute() {
+        path
+    } else {
+        std::path::absolute(&path).unwrap_or(path)
+    }
 }
 
 /// Load or create the configuration.
@@ -1203,6 +1212,22 @@ mod native_tests {
             || None,
         );
         assert_eq!(resolved.to_string(), "127.0.0.1:11310");
+    }
+
+    #[test]
+    fn resolve_config_path_absolutizes_relative_explicit_paths() {
+        let relative = PathBuf::from("relative/greggd.toml");
+        let resolved = resolve_config_path(Some(&relative));
+        assert!(resolved.is_absolute(), "resolved path must be absolute");
+        assert!(
+            resolved.ends_with("relative/greggd.toml"),
+            "resolved path must keep the explicit suffix: {}",
+            resolved.display()
+        );
+
+        let absolute = std::env::temp_dir().join("greggd-absolute.toml");
+        assert_eq!(resolve_config_path(Some(&absolute)), absolute);
+        assert_eq!(resolve_config_path(None), Config::default_path());
     }
 
     #[test]

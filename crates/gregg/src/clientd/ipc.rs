@@ -2,6 +2,7 @@
 //! protocol. Unix endpoints are owner-only; each connection is isolated from
 //! the polling loop. See `architecture/gregg-client.md` for platform rules.
 
+use std::collections::VecDeque;
 use std::io::{self, Write as _};
 // Only the Unix arm of `Stream` reads through the `Read` trait; the Windows arm
 // goes through `PeekNamedPipe`/`ReadFile`, and an unused import here would be a
@@ -111,6 +112,24 @@ impl From<DecodeError> for TransportError {
     }
 }
 
+/// One outbound frame waiting behind the frame currently in flight.
+#[derive(Debug)]
+enum PendingFrame {
+    /// A complete state document; the newest queued state may be coalesced.
+    State(Vec<u8>),
+    /// A control frame (handshake reply, acknowledgement, request, or
+    /// shutdown) whose exact position relative to other frames is preserved.
+    Control(Vec<u8>),
+}
+
+impl PendingFrame {
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::State(bytes) | Self::Control(bytes) => bytes,
+        }
+    }
+}
+
 /// One established connection, with its read and write buffers.
 #[derive(Debug)]
 pub struct Connection {
@@ -137,16 +156,14 @@ pub struct Connection {
     /// peer's parser for good, so the unsent tail has to stay here until it
     /// drains rather than being dropped with the rest of the document.
     inflight: Vec<u8>,
-    /// The newest document waiting for `inflight` to drain.
+    /// Ordered outbound frames waiting for `inflight` to drain.
     ///
-    /// At most one, and a newer document replaces it: the publication channel
-    /// is a watch slot whose value is a complete state document, so a frontend
-    /// that cannot keep up skips to the newest one instead of queueing a
-    /// backlog it will never need. That replacement can also supersede a queued
-    /// control acknowledgement, which is why it is safe: a frontend treats an
-    /// ack's outcome as visible only in the next document, and the next
-    /// document is exactly what replaces it.
-    queued: Option<Vec<u8>>,
+    /// State documents are complete snapshots, so a newer queued state
+    /// replaces the newest queued state at the back instead of building a
+    /// backlog. A control frame in between is a barrier: replacement never
+    /// moves a state document ahead of an acknowledgement, handshake reply, or
+    /// shutdown, and control frames themselves are never coalesced.
+    pending: VecDeque<PendingFrame>,
 }
 
 impl Connection {
@@ -158,7 +175,7 @@ impl Connection {
             handshaken: false,
             claimed_daemon_id: None,
             inflight: Vec::new(),
-            queued: None,
+            pending: VecDeque::new(),
         }
     }
 
@@ -307,11 +324,10 @@ impl Connection {
     ///
     /// Callers that must not overwrite a queued request only enqueue another
     /// request once this is true: a frame in flight cannot carry a second frame
-    /// appended behind it, and the single queued slot is latest-state storage
-    /// for documents rather than an ordered request queue.
+    /// appended behind it, and the pending queue must be empty too.
     #[must_use]
     pub fn outbound_clear(&self) -> bool {
-        self.inflight.is_empty() && self.queued.is_none()
+        self.inflight.is_empty() && self.pending.is_empty()
     }
 
     /// Take the read buffer, leaving it empty.
@@ -320,10 +336,14 @@ impl Connection {
         std::mem::take(&mut self.buffer)
     }
 
-    /// Write one frame.
+    /// Write one control frame in exact queue order.
+    ///
+    /// Control frames are never coalesced: an acknowledgement, request, or
+    /// handshake reply keeps its position behind any frame in flight and
+    /// ahead of later frames.
     ///
     /// A full peer buffer is not a failure: the frame is kept in the outbound
-    /// buffer and pushed on the caller's next [`Self::flush_outbound`], which
+    /// queue and pushed on the caller's next [`Self::flush_outbound`], which
     /// both serve loops call on every tick. Only a genuine transport failure
     /// returns an error, and that one does make the connection unusable.
     ///
@@ -334,28 +354,33 @@ impl Connection {
     pub fn write_frame<T: serde::Serialize>(&mut self, value: &T) -> Result<(), TransportError> {
         let encoded = crate::clientd::protocol::encode_frame(value)
             .map_err(|error| TransportError::Protocol(error.to_string()))?;
-        self.write_encoded(&encoded)
+        self.pending.push_back(PendingFrame::Control(encoded));
+        self.flush_outbound()?;
+        Ok(())
     }
 
-    /// Write an already-encoded frame.
+    /// Write an already-encoded state document.
     ///
     /// The daemon encodes each state document once and hands the same bytes to
     /// every attached frontend, so publication cost does not scale with the
     /// number of open TUI windows. The bytes must be exactly what
     /// [`crate::clientd::protocol::encode_frame`] would have produced.
     ///
+    /// Documents coalesce to the newest queued state without overtaking a
+    /// control frame: a state at the back of the pending queue is replaced,
+    /// while a control at the back is a barrier and the new state is appended
+    /// behind it.
+    ///
     /// # Errors
     ///
     /// Returns a [`TransportError`] when the peer is gone.
     pub fn write_encoded(&mut self, encoded: &[u8]) -> Result<(), TransportError> {
-        if self.inflight.is_empty() {
-            self.inflight.clear();
-            self.inflight.extend_from_slice(encoded);
+        if let Some(PendingFrame::State(queued)) = self.pending.back_mut() {
+            queued.clear();
+            queued.extend_from_slice(encoded);
         } else {
-            // A frame is still in flight, so these bytes cannot be written
-            // yet: they would be read as the tail of that frame. Hold the
-            // newest document and drop the older one.
-            self.queued = Some(encoded.to_vec());
+            self.pending
+                .push_back(PendingFrame::State(encoded.to_vec()));
         }
         self.flush_outbound()?;
         Ok(())
@@ -363,27 +388,29 @@ impl Connection {
 
     /// Queue an ordered shutdown sequence behind any frame already in flight.
     ///
-    /// Every queued acknowledgement is concatenated first and
-    /// [`FrontendFrame::ShuttingDown`] is appended last, all as one ordered
-    /// outbound byte buffer. An unsent queued snapshot is replaced — shutdown
-    /// supersedes latest-state storage — but a frame already in flight is never
-    /// overwritten: its remaining tail stays first and the shutdown sequence
-    /// follows it. The caller flushes the result with
-    /// [`Self::flush_outbound`]; ordering is preserved even if the peer applies
-    /// backpressure partway through the sequence.
+    /// Every queued state document is removed — shutdown supersedes latest-state
+    /// storage — while queued control frames stay in order. The supplied
+    /// acknowledgements are then appended in order, followed by
+    /// [`FrontendFrame::ShuttingDown`]. A frame already in flight is never
+    /// overwritten, so its remaining tail stays first and the shutdown sequence
+    /// follows it. The caller flushes the result with [`Self::flush_outbound`];
+    /// ordering is preserved even if the peer applies backpressure partway
+    /// through the sequence.
     ///
     /// # Errors
     ///
     /// Returns a [`TransportError`] when a frame cannot be encoded.
     pub fn queue_shutdown(&mut self, acks: &[FrontendFrame]) -> Result<(), TransportError> {
         let shutdown = FrontendFrame::ShuttingDown;
-        let mut ordered = Vec::new();
+        let mut frames = Vec::with_capacity(acks.len() + 1);
         for frame in acks.iter().chain(std::iter::once(&shutdown)) {
             let encoded = crate::clientd::protocol::encode_frame(frame)
                 .map_err(|error| TransportError::Protocol(error.to_string()))?;
-            ordered.extend_from_slice(&encoded);
+            frames.push(PendingFrame::Control(encoded));
         }
-        self.queued = Some(ordered);
+        self.pending
+            .retain(|frame| matches!(frame, PendingFrame::Control(_)));
+        self.pending.extend(frames);
         Ok(())
     }
 
@@ -410,10 +437,10 @@ impl Connection {
     pub fn flush_outbound(&mut self) -> Result<bool, TransportError> {
         loop {
             if self.inflight.is_empty() {
-                let Some(queued) = self.queued.take() else {
+                let Some(frame) = self.pending.pop_front() else {
                     return Ok(true);
                 };
-                self.inflight = queued;
+                self.inflight = frame.into_bytes();
             }
             match self.stream.write(&self.inflight) {
                 Ok(0) => {
@@ -1621,6 +1648,39 @@ mod tests {
         }
     }
 
+    fn drain_frontend_frames(
+        writer: &mut Connection,
+        reader: &mut Connection,
+    ) -> Vec<FrontendFrame> {
+        let mut read_buffer = vec![0_u8; 64 * 1024];
+        let mut received = Vec::new();
+        let mut iterations = 0_usize;
+        loop {
+            iterations += 1;
+            assert!(iterations < 10_000, "queued frames never drained");
+            let flushed = writer.flush_outbound().expect("write stays healthy");
+            while let Some(frame) = reader
+                .try_read_frame::<FrontendFrame>()
+                .expect("framing survived backpressure")
+            {
+                received.push(frame);
+            }
+            match reader.read_available(&mut read_buffer) {
+                Ok(count) => reader
+                    .push_bytes(&read_buffer[..count])
+                    .expect("buffered bytes fit"),
+                Err(TransportError::WouldBlock) => {
+                    if flushed && reader.buffered() == 0 {
+                        break;
+                    }
+                }
+                Err(TransportError::Disconnected) => break,
+                Err(error) => panic!("unexpected read failure: {error}"),
+            }
+        }
+        received
+    }
+
     /// A peer that pipelines faster than the serve loop drains is cut off.
     ///
     /// `MAX_FRAME_BYTES` bounds one announced frame, so an unbounded buffer
@@ -1890,6 +1950,98 @@ mod tests {
                 FrontendFrame::ShuttingDown,
             ],
             "the in-flight frame drains, then acknowledgements, then shutdown; the queued snapshot is superseded"
+        );
+    }
+
+    /// A queued acknowledgement keeps its place when a state document
+    /// arrives behind it under backpressure; the state coalesces, never the ack.
+    #[test]
+    fn a_queued_ack_is_not_superseded_by_a_later_snapshot() {
+        let (writer_raw, reader_raw) = RawUnixStream::pair().expect("socket pair");
+        let mut writer = Connection::new(Stream::Unix(writer_raw));
+        let mut reader = Connection::new(Stream::Unix(reader_raw));
+
+        let in_flight = FrontendFrame::ProtocolError {
+            message: "x".repeat(1024 * 1024),
+        };
+        let queued_ack = FrontendFrame::ControlAck {
+            generation: 7,
+            accepted: true,
+            detail: None,
+        };
+        let snapshot = FrontendFrame::Snapshot(Box::new(
+            crate::clientd::snapshot::FrontendSnapshot::empty(Vec::new()),
+        ));
+        let snapshot_frame = crate::clientd::protocol::encode_frame(&snapshot).expect("encodes");
+
+        writer
+            .write_frame(&in_flight)
+            .expect("writes the in-flight frame");
+        assert!(!writer.outbound_clear());
+        writer
+            .write_frame(&queued_ack)
+            .expect("queues the ack behind backpressure");
+        writer
+            .write_encoded(&snapshot_frame)
+            .expect("queues the snapshot after the ack");
+
+        let received = drain_frontend_frames(&mut writer, &mut reader);
+        assert_eq!(
+            received,
+            vec![in_flight, queued_ack, snapshot],
+            "a later snapshot must not supersede a queued acknowledgement"
+        );
+    }
+
+    /// Shutdown removes only queued state: an earlier acknowledgement survives
+    /// ahead of the shutdown acknowledgements and the terminal frame.
+    #[test]
+    fn a_queued_ack_survives_shutdown_ahead_of_shutdown_acks() {
+        let (writer_raw, reader_raw) = RawUnixStream::pair().expect("socket pair");
+        let mut writer = Connection::new(Stream::Unix(writer_raw));
+        let mut reader = Connection::new(Stream::Unix(reader_raw));
+
+        let in_flight = FrontendFrame::ProtocolError {
+            message: "x".repeat(1024 * 1024),
+        };
+        let earlier_ack = FrontendFrame::ControlAck {
+            generation: 1,
+            accepted: true,
+            detail: None,
+        };
+        let passed_ack = FrontendFrame::ControlAck {
+            generation: 2,
+            accepted: false,
+            detail: Some("refused".to_owned()),
+        };
+        let snapshot = FrontendFrame::Snapshot(Box::new(
+            crate::clientd::snapshot::FrontendSnapshot::empty(Vec::new()),
+        ));
+        let snapshot_frame = crate::clientd::protocol::encode_frame(&snapshot).expect("encodes");
+
+        writer
+            .write_frame(&in_flight)
+            .expect("writes the in-flight frame");
+        writer
+            .write_frame(&earlier_ack)
+            .expect("queues an earlier ack");
+        writer
+            .write_encoded(&snapshot_frame)
+            .expect("queues a snapshot behind the earlier ack");
+        writer
+            .queue_shutdown(std::slice::from_ref(&passed_ack))
+            .expect("queues ordered shutdown");
+
+        let received = drain_frontend_frames(&mut writer, &mut reader);
+        assert_eq!(
+            received,
+            vec![
+                in_flight,
+                earlier_ack,
+                passed_ack,
+                FrontendFrame::ShuttingDown,
+            ],
+            "earlier queued control frames stay ahead of shutdown acknowledgements"
         );
     }
 

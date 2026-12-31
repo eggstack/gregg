@@ -194,7 +194,7 @@ The `test_support` feature flag exposes builder fixtures:
 | `LinuxSnapshotBuilder` | V1 Linux snapshot with iowait |
 | `MacosSnapshotBuilder` | V1 macOS snapshot without iowait |
 | `LinuxSnapshotV2Builder` | V2 Linux snapshot with optional drives/live telemetry |
-| `MacosSnapshotV2Builder` | V2 macOS snapshot (load average, no iowait, no swap) with optional drives/live telemetry |
+| `MacosSnapshotV2Builder` | V2 macOS snapshot test fixture (load average, no iowait; test-only swap-absent edge — native macOS and `macos-v2.json` report `swap: true` from `vm.swapusage`) with optional drives/live telemetry |
 | `WindowsSnapshotV2Builder` | V2 Windows snapshot with commit/live telemetry |
 
 ## Fixture files

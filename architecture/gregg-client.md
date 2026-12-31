@@ -192,11 +192,15 @@ Frontend B ─┴─────────────────────
   task failure ending the engine), an attached handshaken Unix frontend
   receives any queued control acknowledgements first and then
   `FrontendFrame::ShuttingDown` before the connection closes, so a deliberate
-  stop is distinguishable from a transport failure. The sequence is queued as
-  one ordered outbound buffer behind any in-flight frame tail (replacing an
-  unsent snapshot and never overwriting either an in-flight frame or an earlier
-  acknowledgement) and flushed through a bounded non-blocking retry loop, so a
-  stalled peer cannot hold up a stopped daemon. **Windows closes a verified
+  stop is distinguishable from a transport failure. The connection keeps an
+  ordered pending queue behind any in-flight frame tail: control frames
+  (handshake and control acknowledgements) are appended and preserved in order,
+  a newer state snapshot replaces only the newest queued state frame at the
+  back, and shutdown drops queued state frames, preserves queued control
+  frames, then appends the passed acknowledgements and `ShuttingDown`. The
+  queue is flushed one frame at a time through a bounded non-blocking retry
+  loop, so a stalled peer cannot hold up a stopped daemon and a queued
+  acknowledgement is never superseded by a later snapshot. **Windows closes a verified
   session cleanly without writing a shutdown frame:** a synchronous byte-mode
   pipe write cannot be bounded, and a stalled frontend must not hang the daemon
   while it is stopping; the frontend observes a clean disconnect instead. A
@@ -265,9 +269,10 @@ places that would block are handled differently:
 - *Write.* A full peer buffer is backpressure, never a disconnect. The unsent
   tail of the frame in flight stays in the connection's outbound buffer and is
   pushed on the next tick, because a length-prefixed frame with a hole in it
-  desynchronises the peer's parser permanently. At most one document is queued
-  behind it and a newer document replaces it, since the publication cell is a
-  watch slot and a slow frontend skips to the newest state.
+  desynchronises the peer's parser permanently. Only the newest queued state
+  document is coalesced behind it (control frames keep their order), since the
+  publication cell is a watch slot and a slow frontend skips to the newest
+  state.
 
   This is the one place the "nothing may block the runtime" rule is **not** yet
   upheld on Windows, and the claim must not be restated as if it were. A
@@ -407,11 +412,17 @@ gregg
   outcome — foreign peer, handshake timeout, disconnect, permission-denied
   connect, malformed frame — as `Err`. Only `NotFound` and
   `ConnectionRefused` count as absence; `AttachError::is_absent` is the single
-  predicate shared with launch classification. `gregg daemon status` exits
-  zero only for a running identified daemon and returns an operational error
-  otherwise, so installers and operators can rely on the exit code. Rotation
-  and lifecycle callers consume that same fallible status, so a foreign
-  endpoint fails uninstall planning instead of being mistaken for empty.
+  predicate shared with launch classification. `gregg daemon status` exits 0
+  for a running identified daemon, 4 (`ExitCode::NotFound`) for definite
+  `running: false` absence, and 6 (`ExitCode::DaemonStatusUncertain`) when the
+  probe returns `Err` or the status runtime cannot be built. The typed
+  `DaemonAbsent` and `DaemonStatusUncertain` errors go through one shared
+  `cli::exit_code_for_error` mapping used by the binary boundary, so installers
+  can distinguish definite absence from an ambiguous probe; both bootstrap
+  installers treat any other nonzero exit as uncertain and fail closed before
+  replacing a user-local `gregg` binary. Rotation and lifecycle callers consume
+  that same fallible status, so a foreign endpoint fails uninstall planning
+  instead of being mistaken for empty.
 - **Rotation is directional.** A daemon *older* than this frontend is stopped and
   relaunched on the current binary. A daemon *newer* than this frontend is
   reported with upgrade guidance and left running — it may be serving a newer

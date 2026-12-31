@@ -130,8 +130,10 @@ client daemon under the launch lock, stops it if running, replaces the binary,
 and relaunches that exact path only if the daemon was running. `uninstall --dry-run` previews the executable, daemon, and startup entry that
 would be removed, and preflights the executable, `--purge` configuration, and
 owned startup-entry directories before stopping anything. `gregg daemon status`
-exits zero only when this config's client daemon is running; a foreign or
-unreadable endpoint is reported as an error rather than as stopped.
+exits zero only when this config's client daemon is running, `4` for definite
+absence, and `6` when a foreign or unreadable endpoint makes the state
+uncertain; the installers fail closed on an uncertain probe instead of
+treating it as stopped.
 
 The client daemon starts automatically when you run `gregg`. To keep it running
 when no TUI is open, use `gregg daemon startup install` (a failed registration

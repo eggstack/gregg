@@ -380,10 +380,55 @@ pub enum ExitCode {
     EndpointError = 2,
     /// The requested operation could not be completed.
     OperationError = 3,
-    /// The config file was not found.
+    /// The config file or requested client daemon was not found.
     NotFound = 4,
     /// Editor could not be launched.
     EditorError = 5,
+    /// The client-daemon status probe could not determine whether a daemon is running.
+    DaemonStatusUncertain = 6,
+}
+
+/// Definite absence: no client daemon is running for this configuration.
+///
+/// Only a status probe that completed and proved plain absence produces this;
+/// an ambiguous probe produces [`DaemonStatusUncertain`] and therefore a
+/// different exit code.
+#[derive(Debug, thiserror::Error)]
+#[error("gregg daemon status: no client daemon is running for this config at {endpoint}")]
+pub struct DaemonAbsent {
+    /// The endpoint that was checked.
+    pub endpoint: PathBuf,
+}
+
+/// The client-daemon status probe could not determine whether a daemon is running.
+#[derive(Debug, thiserror::Error)]
+#[error("gregg daemon status: could not determine whether a client daemon is running: {detail}")]
+pub struct DaemonStatusUncertain {
+    /// The underlying diagnostic.
+    pub detail: String,
+}
+
+/// Classify an error returned by [`dispatch`] into the process exit code.
+///
+/// Keeping the mapping here makes the exit-code contract testable without
+/// spawning the binary.
+#[must_use]
+pub fn exit_code_for_error(error: &(dyn std::error::Error + 'static)) -> ExitCode {
+    if let Some(ce) = error.downcast_ref::<ConfigError>() {
+        ExitCode::from(ce)
+    } else if let Some(ee) = error.downcast_ref::<EndpointError>() {
+        ExitCode::from(ee)
+    } else if let Some(ee) = error.downcast_ref::<EggpoolEndpointError>() {
+        ExitCode::from(ee)
+    } else if error.downcast_ref::<DaemonAbsent>().is_some() {
+        ExitCode::NotFound
+    } else if error.downcast_ref::<DaemonStatusUncertain>().is_some() {
+        ExitCode::DaemonStatusUncertain
+    } else {
+        // Uninstall permission failures surface as operational errors with the
+        // exact elevated rerun already in the message.
+        ExitCode::OperationError
+    }
 }
 
 impl From<&ConfigError> for ExitCode {
@@ -513,6 +558,30 @@ fn notify_running_daemon(store: &ConfigStore) {
     let _ = link.send(&crate::clientd::protocol::DaemonRequest::ReloadConfig { generation: 0 });
 }
 
+/// Map one client-daemon status probe result to the command's outcome.
+///
+/// Plain absence is [`DaemonAbsent`] (exit 4), an ambiguous probe is
+/// [`DaemonStatusUncertain`] (exit 6), and a running daemon is success.
+fn map_daemon_status(
+    result: Result<crate::clientd::DaemonStatus, crate::clientd::AttachError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match result {
+        Ok(status) => {
+            println!("{}", status.render());
+            if status.running {
+                Ok(())
+            } else {
+                Err(Box::new(DaemonAbsent {
+                    endpoint: status.endpoint,
+                }))
+            }
+        }
+        Err(error) => Err(Box::new(DaemonStatusUncertain {
+            detail: error.to_string(),
+        })),
+    }
+}
+
 /// The client daemon subcommands all need a runtime: they speak local IPC, and
 /// [`ipc`] is synchronous socket code that must run outside the async poll
 /// paths the daemon itself drives.
@@ -521,12 +590,19 @@ fn dispatch_daemon(
     store: &ConfigStore,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let identity = crate::clientd::ClientDaemonIdentity::for_path(store.path());
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| -> Box<dyn std::error::Error> {
-            format!("error: failed to start runtime: {error}").into()
-        })?;
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let detail = format!("failed to start runtime: {error}");
+            if matches!(command, DaemonCommand::Status) {
+                return Err(Box::new(DaemonStatusUncertain { detail }));
+            }
+            return Err(format!("error: {detail}").into());
+        }
+    };
     match command {
         DaemonCommand::Run => {
             // A stop request and a supervisor signal are the same thing to this
@@ -557,17 +633,7 @@ fn dispatch_daemon(
                 .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
         }
         DaemonCommand::Status => {
-            let status = runtime.block_on(crate::clientd::daemon::status(&identity))?;
-            println!("{}", status.render());
-            if status.running {
-                Ok(())
-            } else {
-                Err(std::io::Error::other(format!(
-                    "gregg daemon status: no client daemon is running for this config at {}",
-                    status.endpoint.display()
-                ))
-                .into())
-            }
+            map_daemon_status(runtime.block_on(crate::clientd::daemon::status(&identity)))
         }
         DaemonCommand::Stop => {
             runtime.block_on(crate::clientd::daemon::stop(&identity, &version_string()))?;
@@ -1602,7 +1668,44 @@ mod tests {
             error.to_string().contains("gregg daemon status"),
             "the error must name the failing command: {error}"
         );
+        assert!(
+            error.downcast_ref::<DaemonAbsent>().is_some(),
+            "plain absence must be a typed absence error: {error}"
+        );
+        assert_eq!(
+            exit_code_for_error(error.as_ref()),
+            ExitCode::NotFound,
+            "definite client-daemon absence maps to exit 4"
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_status_probe_uncertainty_uses_the_dedicated_exit_code() {
+        let error = map_daemon_status(Err(crate::clientd::AttachError::HandshakeTimeout))
+            .expect_err("an ambiguous status probe must not report success");
+        assert!(
+            error.downcast_ref::<DaemonStatusUncertain>().is_some(),
+            "an ambiguous probe must be a typed uncertainty error: {error}"
+        );
+        assert_eq!(
+            exit_code_for_error(error.as_ref()),
+            ExitCode::DaemonStatusUncertain,
+            "an ambiguous status probe maps to exit 6, not definite absence"
+        );
+    }
+
+    #[test]
+    fn daemon_status_success_is_reported_as_success() {
+        let status = crate::clientd::DaemonStatus {
+            daemon_id: "daemon-id".to_owned(),
+            running: true,
+            version: Some("9.9.9".to_owned()),
+            protocol_version: Some(1),
+            endpoint: PathBuf::from("/tmp/gregg.sock"),
+            detail: None,
+        };
+        assert!(map_daemon_status(Ok(status)).is_ok());
     }
 
     #[test]

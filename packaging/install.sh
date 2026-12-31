@@ -585,15 +585,26 @@ capture_user_local_clientd() {
   local dest="$1"
   local program="$2"
   local scope="$3"
+  local status_code=0
   USER_LOCAL_CLIENTD_RUNNING=false
   if [[ "$program" != "gregg" || "$scope" != "replace" || $EUID -eq 0 ]]; then
     return 0
   fi
   # `daemon status` establishes identity by completing the local protocol
-  # handshake, not by finding a process with a similar name.
-  if "$dest" daemon status >/dev/null 2>&1; then
-    USER_LOCAL_CLIENTD_RUNNING=true
-  fi
+  # handshake, not by finding a process with a similar name. Exit 0 is running;
+  # 4 is the current definite-absence code and 3 is the legacy one. Anything
+  # else is an uncertain probe, which must fail closed before the binary is
+  # replaced rather than be mistaken for "not running".
+  "$dest" daemon status >/dev/null 2>&1 || status_code=$?
+  case "$status_code" in
+    0) USER_LOCAL_CLIENTD_RUNNING=true ;;
+    3|4) ;;
+    *)
+      echo "error: could not determine whether the client daemon for ${dest} is running (daemon status exited ${status_code})." >&2
+      echo "The binary was not replaced. Retry: \"${dest}\" daemon status" >&2
+      return 1
+      ;;
+  esac
 }
 
 transition_user_local_clientd() {
@@ -880,8 +891,9 @@ install_program() {
   fi
   capture_user_local_running "$dest" "$program" "$scope"
   # Plan 165: the client daemon runs from this very executable, so its state is
-  # captured before replacement and transitioned afterwards.
-  capture_user_local_clientd "$dest" "$program" "$scope"
+  # captured before replacement and transitioned afterwards. An uncertain status
+  # probe aborts before any binary mutation.
+  capture_user_local_clientd "$dest" "$program" "$scope" || return 1
 
   # Source-only hosts go directly to Cargo fallback
   if [[ -z "$TARGET" || "$SUPPORTED_BINARY" != "true" ]]; then

@@ -13,6 +13,25 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-8 correctness fixes (Plan 199):** the optional Slint
+  GUI commits an unselected selection to the first rendered host while keeping
+  an existing stale host id, releases the selected cron display intent on every
+  exit from the detail/job state (including form open/cancel and successful
+  mutation or removal), fixes the AddHost hint spacing, and keeps action-link
+  focus out delivery while gating navigation, click, and activation plus form
+  button focus ownership; the `gregg` client daemon validates non-UTF-8 and
+  XML-1.0-invalid startup paths before reading or writing artifacts, preserves
+  ordered control/acknowledgement frames ahead of coalesced state and shutdown
+  frames in its outbound queue, documents the daemon-status exit contract
+  (running 0, definite absence 4, uncertain probe 6), and makes the Unix and
+  Windows installers fail closed on uncertain status before mutating; `greggd`
+  absolutizes a relative explicit `--config` path once at startup; release
+  preflight reports a missing dependency version instead of exiting silently,
+  release asset checks require the exact single checksum line for the expected
+  asset, and workspace, daemon, development, CI, protocol-fixture, and skill
+  documentation matches EggServe 0.5, shellcheck/GUI CI coverage, and the
+  macOS swap fixture.
+
 - **Repository audit cycle-7 correctness fixes (Plan 198):** the optional Slint
   GUI renders cron records in a content-sized wrapping layout cell instead of a
   zero-height rectangle, shows `—` rather than a fabricated `0ms` when a

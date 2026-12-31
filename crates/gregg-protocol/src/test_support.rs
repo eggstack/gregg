@@ -693,9 +693,10 @@ impl WindowsSnapshotV2Builder {
 
 /// Builder for a v2 macOS snapshot.
 ///
-/// macOS is the only supported platform that reports load averages while
-/// reporting neither CPU i/o-wait nor swap, so it needs its own builder to
-/// exercise that capability combination.
+/// macOS reports load averages without CPU i/o-wait, so it needs its own
+/// builder to exercise that capability combination. This fixture is the
+/// test-only swap-absent edge (`swap: false`); native `gregg-host` macOS and
+/// `macos-v2.json` report `swap: true` from `vm.swapusage`.
 #[derive(Debug, Clone)]
 pub struct MacosSnapshotV2Builder {
     identity: IdentityFixture,

@@ -24,6 +24,39 @@ fi
 
 missing=0
 checked=0
+
+# Validate one checksum file: exactly one line of the form
+# `<64 lowercase hex>  <expected asset>` (a single trailing newline is
+# allowed, as sha256sum emits). Comparing the name as a literal string keeps
+# regex metacharacters in asset names from weakening the check.
+validate_checksum_file() {
+  local file="$1"
+  local expected="$2"
+  local content
+
+  content="$(cat "$file" && printf x)" || return 1
+  content="${content%x}"
+  if [[ "$content" == *$'\n' ]]; then
+    content="${content%$'\n'}"
+  fi
+  if [[ "$content" == *$'\n'* ]]; then
+    return 1
+  fi
+  if [[ ${#content} -ne $((66 + ${#expected})) ]]; then
+    return 1
+  fi
+
+  local digest="${content:0:64}"
+  local separator="${content:64:2}"
+  local name="${content:66}"
+  if [[ "$separator" != "  " || "$name" != "$expected" ]]; then
+    return 1
+  fi
+  case "$digest" in
+    *[!0123456789abcdef]*) return 1 ;;
+  esac
+  return 0
+}
 while IFS= read -r line || [[ -n "$line" ]]; do
   # Strip comments and blank lines.
   row="${line%%#*}"
@@ -41,8 +74,8 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       else
         echo "OK: $f"
         if [[ "$f" == *.sha256 ]]; then
-          if ! grep -qE '^[a-f0-9]{64}  ' "$DIST/$f"; then
-            echo "  bad checksum format: $f" >&2
+          if ! validate_checksum_file "$DIST/$f" "$asset"; then
+            echo "  bad checksum format: $f (expected '<64 lowercase hex>  $asset')" >&2
             missing=1
           fi
         fi

@@ -1507,3 +1507,5 @@ Plans 010-035 describing retired staged release/evidence work remain archived un
 [Plan 197: reusable Linux tray probe worker](197-reusable-linux-tray-probe.md) — in progress; native sender/lifecycle and resource evidence pending.
 
 [Plan 198: cycle 7 repository bug audit corrective pass](198-cycle-7-repository-bugfix-corrective-pass.md) — complete at `ea9ed0c` (merged-tree verification at `c28ebbb`); closes the 16 confirmed cycle-7 findings.
+
+[Plan 199: cycle 8 repository bug audit corrective pass](199-cycle-8-repository-bugfix-corrective-pass.md) — in progress; closes the 14 confirmed cycle-8 findings.

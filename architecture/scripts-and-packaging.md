@@ -108,7 +108,7 @@ exits nonzero with a clear error when run under non-bash `sh`).
 - reruns classify the destination first (`absent`/`replace`/`foreign`) via the existing binary's `version` command: first install vs identified replacement is reported with versions, and a foreign executable is never overwritten (hard error, no `--force`); scope never crosses privilege boundaries;
 - after a verified `greggd` install, whether prebuilt or staged Cargo, delegates startup to `greggd startup install` (auto) so systemd/launchd/cron logic lives in the binary: privileged runs `daemon-reload`/`enable`/`start`/`restart` or `bootstrap`/`kickstart -k` or idempotent crontab; unprivileged on systemd/launchd prints exact `sudo <exe> startup install --method <...>` without silent cron fallback; on cron hosts installs user-local crontab without elevation.
 - **Plan 165: after a verified *user-local* `gregg` install**, delegates the client daemon's startup registration to `gregg daemon startup install` — a `systemctl --user` unit, a `~/Library/LaunchAgents` agent, a current-user Startup-folder entry, or a managed user crontab watchdog. It is deliberately **user-scoped**: the client daemon reads one user's config, so a system service or `LocalService` SCM entry for it would be a privilege inversion, and a root install therefore registers nothing (each user gets lazy activation plus their own `daemon startup install`). A registration failure is a warning plus the exact `daemon startup instructions` command, never a failed install, because bare `gregg` lazily starts the daemon either way.
-- **Plan 165: a same-scope user-local `gregg` replacement transitions the client daemon** the way it already transitions `greggd`: `daemon status` establishes identity by local protocol handshake (never process discovery) and exits zero only when an identified daemon is running, including an owned daemon that speaks an older local protocol. A running daemon is then stopped and restarted against the new binary; a definite absence leaves the daemon stopped (no stop/restart transition) while still registering the startup entry, and an uncertain or foreign status fails closed rather than being treated as absent. Acquisition completes before any of this, so a failed download never costs the operator their background polling. `scripts/tests/test-install-rerun.sh` exercises both stopped and running replacement paths with a fake whose `daemon status` exit code follows that contract.
+- **Plan 165: a same-scope user-local `gregg` replacement transitions the client daemon** the way it already transitions `greggd`: `daemon status` establishes identity by local protocol handshake (never process discovery) and exits zero only when an identified daemon is running, including an owned daemon that speaks an older local protocol; exit (4) is definite absence (and exit (3) from legacy binaries is accepted as the same definite absence). A running daemon is then stopped and restarted against the new binary; a definite absence leaves the daemon stopped (no stop/restart transition) while still registering the startup entry, and any other nonzero exit is an uncertain probe that fails closed before the binary is replaced, with the status exit and retry command reported; it is never treated as absent. Acquisition completes before any of this, so a failed download never costs the operator their background polling. `scripts/tests/test-install-rerun.sh` exercises both stopped and running replacement paths with a fake whose `daemon status` exit code follows that contract.
 - **Every acquisition path reaches the identical Plan 165 finalization.** Prebuilt asset, the HTTP-404 `cargo install` fallback (a designed, reachable outcome — `only HTTP 404 falls back`), and the source-only-host fallback all end in the same `finalize_gregg_install` / `Transition-UserLocalClientd` call. This is load-bearing rather than tidiness: the client daemon runs *from the installed executable*, so on Unix a path that captures `daemon status` and then skips the transition leaves the daemon executing the replaced-out inode indefinitely, and registers no startup entry either. The `greggd` half of the same branch was already covered; a path that finalizes only the daemon and skips the client is an asymmetry, not a policy.
 - for a non-root same-scope `greggd` replacement, captures valid default-config health before overwriting and, only when previously running, performs the new binary's config-specific `stop` + `croncheck` after shared finalization; first installs and stopped daemons remain stopped, and activation failure after replacement is nonzero with an exact retry command.
 
@@ -119,7 +119,7 @@ exits nonzero with a clear error when run under non-bash `sh`).
 - constructs the same `latest/download` / `download/vX.Y.Z` URLs for `gregg-<target>.exe` / `greggd-<target>.exe` and `.sha256`;
 - `Invoke-WebRequest` to a private temp dir, `Get-FileHash -Algorithm SHA256` verification, candidate `version` check; `-Version` accepts strict `X.Y.Z` only (same early prerelease rejection as `install.sh`); the Cargo staging root is removed in a `finally` block;
 - installs `gregg` user-local where appropriate and `greggd` to `%ProgramFiles%\Gregg` when Administrator (preserving `%ProgramData%\gregg\greggd.toml`), with SCM registration (`LocalService`, `auto` start, failure restart) owned by the installer; `startup install` on Windows is state-reporting only (`startup instructions` prints SCM commands) and there is a single canonical SCM implementation;
-- **Plan 165: the `LocalService` SCM registration is `greggd`'s alone.** A non-Administrator `gregg` install registers the client daemon's current-user Startup-folder entry via `gregg daemon startup install`; an Administrator install registers nothing, because a client daemon must never run as a service account. A same-scope replacement transitions an identified client daemon before registering, so a Startup entry never points at a replaced image; `Install-VerifiedCandidate` stops an owned running user-local client daemon before overwriting `gregg.exe` (recording that it stopped it), restores the old daemon if the copy fails, and passes the stopped state to the post-copy transition so it restarts against the new binary without a duplicate stop;
+- **Plan 165: the `LocalService` SCM registration is `greggd`'s alone.** A non-Administrator `gregg` install registers the client daemon's current-user Startup-folder entry via `gregg daemon startup install`; an Administrator install registers nothing, because a client daemon must never run as a service account. A same-scope replacement transitions an identified client daemon before registering, so a Startup entry never points at a replaced image; `Install-VerifiedCandidate` probes `daemon status` before copying, stops an owned running user-local client daemon before overwriting `gregg.exe` (recording that it stopped it), restores the old daemon if the copy fails, and passes the stopped state to the post-copy transition so it restarts against the new binary without a duplicate stop. The pre-copy probe throws before `Copy-Item` and the post-copy transition throws after replacement with retry guidance on any exit other than 0 (running), 4, or legacy 3 (definite absence), so uncertainty never replaces a binary behind a possibly running daemon;
 - same destination classification (`absent`/`replace`/`foreign`) and install-vs-update reporting as Unix, with staging-only Cargo fallback (temp `--root`, verified staged binary, copy-then-cleanup). As on Unix, **the Cargo fallback performs the Plan 165 client-daemon transition, not just the Startup-folder registration** — the two were previously split, so a staged candidate registered an entry for a replacement whose running daemon was left un-transitioned. Both acquisition paths now call one `Transition-UserLocalClientd`.
 
 Raw executables are published, not per-target tarballs/zip files; Windows `.exe` is already directly executable.
@@ -249,9 +249,10 @@ survives. Config preserved by default.
 GitHub Actions CI (`.github/workflows/ci.yml`) runs on push to `main` and
 pull requests:
 
-- **Linux**: fmt, clippy, and full workspace tests
+- **Linux**: fmt, full-workspace Clippy (`--all-targets --all-features --
+  -D warnings`), and full workspace tests
 - **Scripts** (`ubuntu-latest`): `shellcheck -x` over `scripts/*.sh`,
-  `packaging/*.sh`, and `scripts/tests/*.sh`, plus
+  `packaging/*.sh`, `scripts/tests/*.sh`, and `apps/gregg-gui/native/*.sh`, plus
   `python3 -m pytest scripts/tests`. Both are **blocking**: the Rust gates
   cannot see the installer, the maintenance scripts, or the Python harness
   that drives the TUI test drivers, so this job is the only thing standing
@@ -259,8 +260,16 @@ pull requests:
   toolchain because one pytest case shells out to the sustained runner, which
   builds the gregg test binary first.
 - **macOS**: native workspace check + native macOS collector smoke (arm64 + Intel matrix)
-- **Windows** (`windows-2022`): all-target, all-feature workspace tests, release
-  `greggd` **and** `gregg` builds (component-safety uninstall proof), and the bounded SCM lifecycle smoke
+- **Windows** (`windows-2022`): full-workspace Clippy (`--all-targets
+  --all-features -- -D warnings`), all-target/all-feature workspace tests,
+  release `greggd` **and** `gregg` builds (component-safety uninstall proof),
+  and the bounded SCM lifecycle smoke
+- **GUI** (`ubuntu-latest`, `macos-15`, `windows-2022`): the separate
+  `apps/gregg-gui` workspace's `scripts/check-gui.sh` (fmt, Clippy `-D
+  warnings`, tests, release build) plus native tray exercises — a Linux
+  StatusNotifierItem host under `xvfb-run` and a native Windows window/tray
+  start — with Linux build/runtime dependencies (including pkg-config,
+  fontconfig, and xkbcommon) installed first
 - **FreeBSD**: `gregg-host` native qualification on a 14.2 VM (full `greggd` remains Linux/macOS/Windows)
 - **MSRV**: full workspace test run with Rust 1.89
 
@@ -284,10 +293,11 @@ Release-only workflow (`.github/workflows/release-binaries.yml`) runs only on
   (`--clobber` on rerun, hard failure if already published), never calling
   `cargo publish`, `git tag`, or auto-publishing.
 
-Local default verification is the short routine loop. Documentation and full
-Clippy are release-preflight work, not ordinary CI work. The Windows SCM smoke
-is the authoritative operational proof for the native dispatcher and service
-lifecycle. Ordinary CI remains read-only, nonpublishing, and artifact-free; the
+Local default verification is the short routine loop. Documentation builds are
+release-preflight work, not ordinary CI work; full workspace Clippy `-D
+warnings` *is* an ordinary CI gate on both Linux and Windows. The Windows SCM
+smoke is the authoritative operational proof for the native dispatcher and
+service lifecycle. Ordinary CI remains read-only, nonpublishing, and artifact-free; the
 tagged release workflow is the one narrow exception that may create a draft
 release from prebuilt binaries.
 

@@ -55,8 +55,12 @@ IPv6.
 
 The client daemon starts on demand and continues polling after the last TUI
 window closes. `gregg daemon status` exits zero only when this config's daemon
-is identified as running, and `gregg daemon stop` handles an owned older-protocol
-daemon across the mismatch while refusing another config's daemon. It does not
+is identified as running, `4` for definite absence, and `6` when the probe is
+uncertain (a foreign peer, timeout, disconnect, malformed frame, or
+permission-denied connect); the bootstrap installers fail closed on an
+uncertain probe rather than replacing a binary behind a possibly running
+daemon. `gregg daemon stop` handles an owned older-protocol daemon across the
+mismatch while refusing another config's daemon. It does not
 fall back to polling directly if it cannot connect. `gregg daemon startup
 install` registers the per-user startup entry and exits nonzero with manual
 instructions if registration fails; `gregg daemon startup instructions` prints

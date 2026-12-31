@@ -68,23 +68,7 @@ fn main() {
         Some(command) => {
             if let Err(e) = cli::dispatch(command, &store) {
                 eprintln!("error: {e}");
-                let code = if let Some(ce) = e.downcast_ref::<gregg::config::ConfigError>() {
-                    cli::ExitCode::from(ce)
-                } else if let Some(ee) = e.downcast_ref::<gregg::endpoint::EndpointError>() {
-                    cli::ExitCode::from(ee)
-                } else if let Some(ee) =
-                    e.downcast_ref::<gregg::eggpool_endpoint::EggpoolEndpointError>()
-                {
-                    cli::ExitCode::from(ee)
-                } else if let Some(ue) = e.downcast_ref::<gregg::uninstall::UninstallError>() {
-                    // The client has no permission-specific exit; uninstall
-                    // permission failures surface as operational errors with
-                    // the exact elevated rerun already in the message.
-                    let _ = ue;
-                    cli::ExitCode::OperationError
-                } else {
-                    cli::ExitCode::OperationError
-                };
+                let code = cli::exit_code_for_error(e.as_ref());
                 std::process::exit(code as i32);
             }
         }

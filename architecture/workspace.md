@@ -73,8 +73,8 @@ defined in `collector/mod.rs` (re-exporting `gregg_host::DriveRefreshCache`). On
 
 ## HTTP server module
 
-The daemon uses EggServe 0.4's direct H1 runtime (`eggserve-server = "0.4"`)
-and canonical transport values from `eggserve-primitives = "0.2.2"`; it does
+The daemon uses EggServe 0.5's direct H1 runtime (`eggserve-server = "0.5.4"`)
+and canonical transport values from `eggserve-primitives = "0.2.6"`; it does
 not depend on EggServe core/static compatibility crates or direct Hyper. The
 server lives under `crates/greggd/src/server/` and serves seven read-only
 endpoints:

@@ -111,6 +111,14 @@ pub enum StartupError {
     /// A manager binary is not on this host.
     #[error("{0} is not installed on this system")]
     MissingManager(&'static str),
+    /// A target path cannot be represented losslessly by the chosen manager.
+    #[error("cannot register {method} startup: {reason}")]
+    UnrepresentablePath {
+        /// The startup method whose artifact would carry the path.
+        method: StartupMethod,
+        /// Why the executable or config path cannot be represented.
+        reason: String,
+    },
 }
 
 /// How many manager invocations may block.
@@ -1203,11 +1211,72 @@ pub fn install(target: &StartupTarget) -> Result<Installed, StartupError> {
     install_with(target, method)
 }
 
+/// XML 1.0 `Char` production: tab, LF, CR, printable ASCII and above, minus
+/// the noncharacters U+FFFE/U+FFFF (Rust `char` cannot hold surrogates).
+fn is_xml_1_0_char(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\r'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+/// Validate that both target paths can be rendered losslessly before any
+/// startup artifact is read or written.
+///
+/// Every renderer needs valid UTF-8 instead of a lossy replacement that would
+/// point the manager at a different path, and launchd's XML plist additionally
+/// cannot carry XML 1.0 control characters.
+fn validate_startup_paths(
+    target: &StartupTarget,
+    method: StartupMethod,
+) -> Result<(), StartupError> {
+    let executable =
+        target
+            .executable
+            .to_str()
+            .ok_or_else(|| StartupError::UnrepresentablePath {
+                method,
+                reason: format!(
+                    "the executable path {} is not valid UTF-8",
+                    target.executable.display()
+                ),
+            })?;
+    let config = target
+        .config
+        .to_str()
+        .ok_or_else(|| StartupError::UnrepresentablePath {
+            method,
+            reason: format!(
+                "the config path {} is not valid UTF-8",
+                target.config.display()
+            ),
+        })?;
+    if method == StartupMethod::LaunchdUser {
+        for (field, value) in [("executable", executable), ("config", config)] {
+            if let Some(invalid) = value.chars().find(|c| !is_xml_1_0_char(*c)) {
+                return Err(StartupError::UnrepresentablePath {
+                    method,
+                    reason: format!(
+                        "the {field} path contains XML-1.0-invalid control character U+{:04X} and cannot be rendered into the launchd plist",
+                        u32::from(invalid)
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Install using a specific method, so the choice is testable.
 pub fn install_with(
     target: &StartupTarget,
     method: StartupMethod,
 ) -> Result<Installed, StartupError> {
+    validate_startup_paths(target, method)?;
     match method {
         StartupMethod::SystemdUser => install_systemd_user(target),
         StartupMethod::LaunchdUser => install_launchagent(target),
@@ -1384,6 +1453,7 @@ fn install_cron_with(
     read_crontab: &dyn Fn() -> Result<String, StartupError>,
     write_crontab: &dyn Fn(&str) -> Result<(), StartupError>,
 ) -> Result<Installed, StartupError> {
+    validate_startup_paths(target, StartupMethod::Cron)?;
     let existing = read_crontab()?;
     let ownership = cron_block_ownership(&existing, &target.executable, &target.config);
     if !cron_install_may_merge(&ownership) {
@@ -3262,6 +3332,78 @@ mod tests {
                 0,
                 "nothing is written when the rendered block cannot be merged"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_startup_paths_fail_before_any_cron_access() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        for in_executable in [false, true] {
+            let mut odd = target("0123456789abcdef");
+            let bad = PathBuf::from(OsString::from_vec(b"/home/ann/bad-\xff.toml".to_vec()));
+            if in_executable {
+                odd.executable = bad;
+            } else {
+                odd.config = bad;
+            }
+            let reads = std::cell::Cell::new(0usize);
+            let writes = std::cell::Cell::new(0usize);
+            let result = install_cron_with(
+                &odd,
+                &|| {
+                    reads.set(reads.get() + 1);
+                    Ok(String::new())
+                },
+                &|_contents| {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                },
+            );
+            let error = result.expect_err("a non-UTF-8 path must fail before cron access");
+            let message = error.to_string();
+            assert!(message.contains("not valid UTF-8"), "{message}");
+            assert_eq!(reads.get(), 0, "crontab must not be read");
+            assert_eq!(writes.get(), 0, "crontab must not be written");
+        }
+    }
+
+    #[test]
+    fn xml_invalid_launchd_paths_fail_before_the_plist_is_written() {
+        for in_executable in [false, true] {
+            let identity = format!("cycle8xml{}-{in_executable}", std::process::id());
+            let mut odd = StartupTarget::new(
+                Path::new("/home/ann/bin/gregg"),
+                Path::new("/home/ann/.config/gregg/gregg.toml"),
+                &identity,
+            );
+            if in_executable {
+                odd.executable = PathBuf::from("/home/ann/bin/gregg-\u{1}");
+            } else {
+                odd.config = PathBuf::from("/home/ann/bad-\u{1}.toml");
+            }
+            let artifact = launchagent_path(&odd);
+            let _ = std::fs::remove_file(&artifact);
+            assert!(!artifact.exists());
+            let error = install_with(&odd, StartupMethod::LaunchdUser)
+                .expect_err("an XML-1.0-invalid path must not write a plist");
+            let message = error.to_string();
+            assert!(message.contains("XML-1.0-invalid"), "{message}");
+            assert!(
+                message.contains(if in_executable {
+                    "executable"
+                } else {
+                    "config"
+                }),
+                "the error names the offending path: {message}"
+            );
+            let written = artifact.exists();
+            if written {
+                let _ = std::fs::remove_file(&artifact);
+            }
+            assert!(!written, "nothing is written before validation");
         }
     }
 

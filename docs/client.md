@@ -91,10 +91,13 @@ gregg daemon restart   Restart it and check readiness
 
 `gregg daemon status` exits zero only when an identified daemon for this
 config is running, including an owned daemon that speaks an older local
-protocol; it prints a diagnostic and returns nonzero when no daemon is running
-or when the endpoint cannot be identified. `gregg daemon stop` also stops an
-owned daemon across a local-protocol mismatch, but refuses a daemon that
-belongs to another config.
+protocol. It exits `4` when no daemon is running (definite absence) and `6`
+when the probe cannot determine the state (a foreign peer, handshake timeout,
+disconnect, malformed frame, or permission-denied connect). `gregg daemon stop`
+also stops an owned daemon across a local-protocol mismatch, but refuses a
+daemon that belongs to another config. The bootstrap installers treat an
+uncertain status probe as fail-closed: they abort without replacing the binary
+and print the status exit and retry command.
 
 To keep the client daemon running when no TUI is open, register a user startup
 entry:

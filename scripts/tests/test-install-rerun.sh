@@ -85,7 +85,7 @@ fi
 if [[ "\${1:-}" == "daemon" ]]; then
   echo "${program} \${*}" >> "\${DAEMON_LOG:?}"
   if [[ "\${2:-}" == "status" && "${program}" == "gregg" && "\${FAKE_CLIENTD_RUNNING:-0}" != "1" ]]; then
-    exit 1
+    exit "\${FAKE_CLIENTD_STATUS_EXIT:-4}"
   fi
   exit 0
 fi
@@ -161,7 +161,7 @@ fi
 if [[ "\${1:-}" == "daemon" ]]; then
   echo "${program} \${*}" >> "\${DAEMON_LOG:?}"
   if [[ "\${2:-}" == "status" && "${program}" == "gregg" && "\${FAKE_CLIENTD_RUNNING:-0}" != "1" ]]; then
-    exit 1
+    exit "\${FAKE_CLIENTD_STATUS_EXIT:-4}"
   fi
   exit 0
 fi
@@ -216,7 +216,7 @@ fi
 if [[ "\${1:-}" == "daemon" ]]; then
   echo "${program} \${*}" >> "\${DAEMON_LOG:?}"
   if [[ "\${2:-}" == "status" && "${program}" == "gregg" && "\${FAKE_CLIENTD_RUNNING:-0}" != "1" ]]; then
-    exit 1
+    exit "\${FAKE_CLIENTD_STATUS_EXIT:-4}"
   fi
   exit 0
 fi
@@ -306,7 +306,7 @@ fi
 if [[ "\${1:-}" == "daemon" ]]; then
   echo "${program} \${*}" >> "\${DAEMON_LOG:?}"
   if [[ "\${2:-}" == "status" && "${program}" == "gregg" && "\${FAKE_CLIENTD_RUNNING:-0}" != "1" ]]; then
-    exit 1
+    exit "\${FAKE_CLIENTD_STATUS_EXIT:-4}"
   fi
   exit 0
 fi
@@ -639,6 +639,30 @@ if grep -q '^gregg daemon startup install$' "$DAEMON_LOG"; then
 else
   fail "stopped client startup registration (daemon log: $(tr '\n' ';' < "$DAEMON_LOG"))"
 fi
+
+# An uncertain status probe (any exit other than 0, 4, or legacy 3) must fail
+# closed before replacing the binary: treating it as "not running" could leave
+# an old daemon executing a replaced image.
+BEFORE_VERSION="$("${DEST_DIR}/gregg" version 2>&1)"
+FAKE_VERSION="9.9.10"
+FAKE_CLIENTD_RUNNING="0"
+FAKE_CLIENTD_STATUS_EXIT="6"
+export FAKE_VERSION FAKE_CLIENTD_RUNNING FAKE_CLIENTD_STATUS_EXIT
+: > "$DAEMON_LOG"
+run_install gregg
+AFTER_VERSION="$("${DEST_DIR}/gregg" version 2>&1)"
+if [[ $STATUS -ne 0 ]] \
+  && [[ "$AFTER_VERSION" == "$BEFORE_VERSION" ]] \
+  && grep -q '^gregg daemon status$' "$DAEMON_LOG"; then
+  ok "uncertain client-daemon status fails closed before replacing the binary"
+else
+  fail "uncertain client-daemon status (status=$STATUS, before=$BEFORE_VERSION, after=$AFTER_VERSION, out=$OUT)"
+fi
+expect_contains "$OUT" "could not determine whether the client daemon" "uncertain client-daemon status explains the failure"
+expect_contains "$OUT" "binary was not replaced" "uncertain client-daemon status says the binary was not replaced"
+unset FAKE_CLIENTD_STATUS_EXIT
+FAKE_VERSION="9.9.9"
+export FAKE_VERSION
 
 # --- 8. Plan 130 user-local PATH activation ---------------------------------------
 #

@@ -31,7 +31,7 @@ Fast routine check (format + workspace tests):
 The shell and Python surfaces have their own gates, both blocking in CI:
 
 ```bash
-shellcheck -x scripts/*.sh packaging/*.sh scripts/tests/*.sh
+shellcheck -x scripts/*.sh packaging/*.sh scripts/tests/*.sh apps/gregg-gui/native/*.sh
 python3 -m pytest scripts/tests -q
 ```
 

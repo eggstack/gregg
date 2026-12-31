@@ -205,11 +205,16 @@ component Link inherits Rectangle {
             root.activated();
         }
     }
+    // The scope stays enabled even when the link is hidden or disabled so
+    // Slint always delivers FocusOut; disabling the scope makes it ignore
+    // that event and leaves `has-focus` stuck true. Navigation and activation
+    // are gated by the link's own enabled/visible state instead.
     link-focus := FocusScope {
         width: 0px;
-        enabled: root.enabled && root.visible;
+        focus-on-tab-navigation: root.enabled && root.visible;
+        focus-on-click: root.enabled && root.visible;
         key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) {
+            if (root.enabled && (event.text == Key.Space || event.text == Key.Return)) {
                 root.activated();
                 return accept;
             }
@@ -682,18 +687,22 @@ export component Pulldown inherits Window {
     /// Whether the pulldown holds the keyboard focus.
     ///
     /// The window losing its activation takes the focus away from whatever
-    /// held it — the scope that handles the keys, or a field of the form —
+    /// held it — the key scope, a form field or button, or an action link —
     /// and this says whether the pulldown still holds it. It is the
     /// pulldown's own answer to "did the operator click away?".
     ///
-    /// The form's fields are named here, which is why the form's pane is
-    /// always in the tree and only its visibility changes: a field inside a
-    /// conditional block cannot be named from the top.
+    /// The form's fields and buttons are named here, which is why the form's
+    /// pane is always in the tree and only its visibility changes: a control
+    /// inside a conditional block cannot be named from the top.
     out property <bool> holds-focus: key-handler.has-focus
         || add-endpoint-field.has-focus
         || add-name-field.has-focus
+        || add-cancel-button.has-focus
+        || add-apply-button.has-focus
         || edit-endpoint-field.has-focus
         || edit-name-field.has-focus
+        || edit-cancel-button.has-focus
+        || edit-apply-button.has-focus
         || view-link.has-focus || add-link.has-focus || edit-link.has-focus
         || remove-link.has-focus || eggpool-link.has-focus || reload-link.has-focus
         || reset-link.has-focus || about-link.has-focus || quit-link.has-focus;
@@ -1414,13 +1423,13 @@ export component Pulldown inherits Window {
                                 alignment: end;
                                 spacing: 8px;
 
-                                Button {
+                                add-cancel-button := Button {
                                     text: "Cancel";
                                     clicked => {
                                         root.form-cancelled();
                                     }
                                 }
-                                Button {
+                                add-apply-button := Button {
                                     text: root.form-apply-text;
                                     enabled: root.form-can-apply;
                                     primary: true;
@@ -1500,13 +1509,13 @@ export component Pulldown inherits Window {
                                 alignment: end;
                                 spacing: 8px;
 
-                                Button {
+                                edit-cancel-button := Button {
                                     text: "Cancel";
                                     clicked => {
                                         root.form-cancelled();
                                     }
                                 }
-                                Button {
+                                edit-apply-button := Button {
                                     text: root.form-apply-text;
                                     enabled: root.form-can-apply;
                                     primary: true;

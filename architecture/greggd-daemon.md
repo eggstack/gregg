@@ -78,8 +78,8 @@ fits inside Gregg's outer ten-second cleanup deadline. The H1 runtime explicitly
 keeps connection and request admission at semaphore maximums, sets 100 header
 fields and a 417,792-byte parser/header ceiling, and bounds total connection
 lifetime so a keep-alive connection cannot remain indefinitely.
-EggServe 0.4 uses the direct H1 service boundary with `eggserve-primitives`
-0.2.2. Gregg's explicit limits include a 300-second connection lifetime and a
+EggServe 0.5 uses the direct H1 service boundary with `eggserve-primitives`
+0.2.6. Gregg's explicit limits include a 300-second connection lifetime and a
 1000-request per-connection cap. EggServe requires finite header, handler,
 body, idle-keepalive, and response-write deadlines; the selected values are
 10, 30, 30, 60, and 30 seconds. GET bodies are ignored up to 64 KiB. These
@@ -529,6 +529,9 @@ Platform defaults:
 When `host` or `port` is run without `--config`, a missing default file is
 initialized from `Config::default()`. A missing explicitly supplied path is a
 configuration error and is neither written nor followed by process management.
+`resolve_config_path` makes a relative explicit path absolute once at the
+binary boundary (mirroring the client), so the daemon, config mutations, and
+generated startup artifacts agree even if a process changes directory later.
 
 ### CLI subcommands
 
