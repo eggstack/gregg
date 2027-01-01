@@ -1025,13 +1025,14 @@ fn create_panel(ctx: &PanelContext, slot: &Arc<Mutex<Option<slint::Weak<Pulldown
         let Some(selected) = state.selection.selected_id.clone() else {
             return;
         };
-        state.selection.cron_job = Some((selected.clone(), job.to_string()));
+        let job = job.to_string();
+        state.selection.cron_job = Some((selected.clone(), job.clone()));
         // The cron intent is published for the *open* job only. A closed
         // view releases it, so a retained record nobody is looking at stops
         // being transmitted.
         callback_bridge.set_cron_intent(Some(CronDesired {
             system_id: selected,
-            job: job.to_string(),
+            job,
             display_history: CRON_DISPLAY_HISTORY,
         }));
         // The selected job is marked now; the records follow from the daemon.
@@ -2015,6 +2016,29 @@ fn commit_initial_selection(state: &mut UiState, selected_id: Option<&str>) {
     }
 }
 
+/// Build the scheduler rows from the projected cron plane.
+///
+/// The exact remote job name is the row's identity for selection; the
+/// bounded display label is only what the row draws.
+fn scheduler_job_rows(cron: Option<&model::CronView>, selection: &Selection) -> Vec<JobRow> {
+    cron.map(|cron| {
+        cron.jobs
+            .iter()
+            .map(|job| JobRow {
+                id: job.id.clone().into(),
+                name: job.name.clone().into(),
+                state: job.state.clone().into(),
+                outcome: job.outcome.clone().into(),
+                selected: selection
+                    .cron_job
+                    .as_ref()
+                    .is_some_and(|(_, open)| open == &job.id),
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// Push the current model into the panel.
 fn render_panel(state: &mut UiState, panel: Option<&slint::Weak<Pulldown>>) {
     let Some(panel) = panel.and_then(|panel| panel.upgrade()) else {
@@ -2095,25 +2119,7 @@ fn render_panel(state: &mut UiState, panel: Option<&slint::Weak<Pulldown>>) {
     );
     panel.set_eggpool_height(placement::eggpool_plane_height(plane_rows));
 
-    let jobs: Vec<JobRow> = model
-        .cron
-        .as_ref()
-        .map(|cron| {
-            cron.jobs
-                .iter()
-                .map(|job| JobRow {
-                    name: job.name.clone().into(),
-                    state: job.state.clone().into(),
-                    outcome: job.outcome.clone().into(),
-                    selected: state
-                        .selection
-                        .cron_job
-                        .as_ref()
-                        .is_some_and(|(_, open)| open == &job.name),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let jobs = scheduler_job_rows(model.cron.as_ref(), &state.selection);
     panel.set_jobs(slint::ModelRc::from(jobs.as_slice()));
 
     let records = model
@@ -3037,6 +3043,54 @@ mod tests {
         );
         dismiss_state(&mut open);
         assert!(!open.about_visible, "a dismissal closes the attribution");
+    }
+
+    #[test]
+    fn scheduler_job_rows_key_selection_on_the_exact_job_name() {
+        let stem = "nightly-database-backup-with-offsite-retention";
+        let first = format!("{stem}-alpha");
+        let second = format!("{stem}-beta");
+        let display = model::truncate(&first, model::MAX_NAME_CHARS);
+        let cron = model::CronView {
+            supported: true,
+            jobs: vec![
+                model::CronJobRow {
+                    id: first.clone(),
+                    name: display.clone(),
+                    state: "idle".to_owned(),
+                    outcome: "success".to_owned(),
+                    load_gate: None,
+                    running: false,
+                    deferred: false,
+                },
+                model::CronJobRow {
+                    id: second.clone(),
+                    name: display,
+                    state: "idle".to_owned(),
+                    outcome: "success".to_owned(),
+                    load_gate: None,
+                    running: false,
+                    deferred: false,
+                },
+            ],
+            records: Vec::new(),
+            stale: false,
+        };
+        let selection = Selection {
+            selected_id: Some("system-0".to_owned()),
+            cron_job: Some(("system-0".to_owned(), second.clone())),
+        };
+        let rows = scheduler_job_rows(Some(&cron), &selection);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id.as_str(), first.as_str());
+        assert_eq!(rows[1].id.as_str(), second.as_str());
+        assert_eq!(rows[0].name, rows[1].name);
+        assert!(!rows[0].selected);
+        assert!(rows[1].selected, "selection matches the exact job identity");
+        assert!(
+            include_str!("ui/main.slint").contains("root.job-selected(job.id);"),
+            "the Slint row forwards the exact identity, not the display label"
+        );
     }
 
     #[test]

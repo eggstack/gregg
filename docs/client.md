@@ -188,7 +188,10 @@ refreshes when the displayed age advances, even if no new result arrives.
 Press `c` to open scheduled-job details for the selected host. Use
 `Shift-J` and `Shift-K` to select a job. The summary updates every 30 seconds;
 run history is fetched when it changes. The client daemon keeps a bounded,
-memory-only history cache, which is lost when that daemon restarts.
+memory-only history cache, which is lost when that daemon restarts. In the optional desktop
+GUI, clicking a scheduler job selects it by the exact remote job name while the
+row label may be truncated for display, so long same-prefix jobs keep distinct
+selection and records.
 
 A daemon that does not support the scheduler routes is shown as unsupported,
 not offline. Scheduler read failures keep the last data and mark it stale.

@@ -153,7 +153,9 @@ unavailable rather than shown as zero. Older daemons remain usable.
 
 Optional `greggd` scheduled jobs run local maintenance commands from cron
 schedules. The client can display their state and recent output, including the
-actual load reading that admitted a running job or decided an expiry. Scheduler
+actual load reading that admitted a running job or decided an expiry and
+load-delayed retry countdowns that advance on time even while another job holds
+the slot. Scheduler
 output is available to any client that can reach the unauthenticated daemon
 listener, so keep that listener on a trusted network. See [Daemon](docs/daemon.md).
 

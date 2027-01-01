@@ -309,7 +309,7 @@ outcomes, and the exact shape of the line a CI job asserts on.
 | Tray | **Click the icon** | Opens the pulldown, or dismisses it if it is already open. |
 | Tray | Right-click → `Quit Gregg` | Ends the GUI. The client daemon keeps running. |
 | Pulldown | Click a host row | Selects that host. The selection is keyed by the stable system id, so a host that reorders does not move the selection. |
-| Pulldown | Click a scheduler job | Opens that job's retained records. Only an open job asks the daemon for history; closing the view releases the intent. |
+| Pulldown | Click a scheduler job | Opens that job's retained records. Selection and history use the exact remote job name; the bounded row label is display-only. Only an open job asks the daemon for history; closing the view releases the intent. |
 | Pulldown | `Detail` (or `Fleet`, in the detail) | Moves between the two views: the fleet's blocks, one per host, and the selected host's own numbers. |
 | Pulldown | `Reload` | The `Ctrl-R` boundary: the daemon re-reads its configuration and polls immediately. |
 | Pulldown | `Add host` | Opens the form that adds a host. |

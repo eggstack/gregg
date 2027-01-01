@@ -338,7 +338,9 @@ pub struct CronView {
 /// One cron job's row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronJobRow {
-    /// The job's name.
+    /// The job's exact remote name, used as its identity for selection.
+    pub id: String,
+    /// The job's display name, bounded for the row.
     pub name: String,
     /// The job's current scheduling state, in the shared words.
     pub state: String,
@@ -1141,6 +1143,7 @@ fn cron_view(entry: &SystemCronDto, selection: &Selection, now_unix_ms: u64) -> 
                 .jobs
                 .iter()
                 .map(|job| CronJobRow {
+                    id: job.name.clone(),
                     name: truncate(&job.name, MAX_NAME_CHARS),
                     // The state word and the outcome word are the *shared*
                     // ones, so the GUI cannot drift from the TUI about what
@@ -2422,6 +2425,77 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("the cleanup ran")),
             "a job nobody opened must not show its records: {:?}",
+            cron.records
+        );
+    }
+
+    #[test]
+    fn a_long_job_name_keeps_its_exact_identity_and_records() {
+        let stem = "nightly-database-backup-with-offsite-retention";
+        assert!(stem.chars().count() > MAX_NAME_CHARS);
+        let first = format!("{stem}-alpha");
+        let second = format!("{stem}-beta");
+        let snapshot = with_cron(cron_entry(
+            "system-0",
+            CronCapability::Supported,
+            Some(cron_summary(vec![
+                cron_job(&first, SchedulerJobStateV2::Idle),
+                cron_job(&second, SchedulerJobStateV2::Idle),
+            ])),
+            vec![
+                CronJobHistoryDto {
+                    job: first.clone(),
+                    records: vec![cron_record(
+                        1,
+                        SchedulerOutcomeV2::Success,
+                        output("the long backup ran"),
+                        output(""),
+                    )],
+                },
+                CronJobHistoryDto {
+                    job: second.clone(),
+                    records: vec![cron_record(
+                        2,
+                        SchedulerOutcomeV2::Failed,
+                        output("the sibling ran"),
+                        output(""),
+                    )],
+                },
+            ],
+            None,
+        ));
+        let selection = Selection {
+            selected_id: Some("system-0".to_owned()),
+            cron_job: Some(("system-0".to_owned(), first.clone())),
+        };
+        let model = project(&snapshot, &selection, &connected(), 1_000);
+        let cron = model.cron.expect("a cron plane");
+        assert_eq!(cron.jobs.len(), 2);
+        assert_eq!(cron.jobs[0].id, first);
+        assert_eq!(cron.jobs[1].id, second);
+        assert_eq!(
+            cron.jobs[0].name, cron.jobs[1].name,
+            "jobs sharing a prefix longer than the budget render the same label"
+        );
+        assert_eq!(
+            cron.jobs[0].name.chars().count(),
+            MAX_NAME_CHARS,
+            "the display label stays bounded"
+        );
+        assert_ne!(cron.jobs[0].name, cron.jobs[0].id);
+        assert!(
+            cron.records
+                .iter()
+                .any(|line| line.contains("the long backup ran")),
+            "the exact job name still finds its records: {:?}",
+            cron.records
+        );
+        assert!(
+            !cron
+                .records
+                .iter()
+                .any(|line| line.contains("the sibling ran")),
+            "the same-prefix sibling must not share the open job's records: {:?}",
             cron.records
         );
     }

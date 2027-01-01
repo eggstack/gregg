@@ -53,7 +53,10 @@ service lifecycle. For platform metric collection itself, use the
   at `min(semantic deadline, now + 60s)` so wall-clock jumps reconcile within
   about a minute (forward jumps coalesce and report `coalesced`, backward jumps
   never launch early, and fall-back runs both repeated instances in order). A
-  blocked retry keeps its monotonic deadline but reprojects
+  future load-retry deadline remains a wake deadline even while another job
+  holds the single child slot; only an elapsed retry is skipped as a wake
+  candidate so the loop cannot spin, and the tick refreshes the gate relation
+  before publishing. A blocked retry keeps its monotonic deadline but reprojects
   `retry_at_unix_ms` from the current wall clock every tick. Never add an
   implicit shell, secret
   environment map, missed-job replay, remote execution route, or sandbox

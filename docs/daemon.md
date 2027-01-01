@@ -92,7 +92,9 @@ maximum wait is at most seven days, and the retry interval cannot exceed it.
 Load thresholds are inclusive. Repeated occurrences coalesce while a job is
 pending, and every scheduler tick refreshes each pending gate so a deferred job
 reports the actual relation (`>` or `<=`) and a future retry countdown rather
-than a stale elapsed retry; a running job keeps the admission gate that
+than a stale elapsed retry. A future load-retry deadline remains a wake deadline
+even while another job holds the single child slot; only an elapsed retry is
+skipped so the loop cannot spin. A running job keeps the admission gate that
 launched it (`start load15m ...`) while other rows label a retained gate as
 `last gate ...`, an expired occurrence publishes the reading that decided
 expiry, and a job waiting only for the child slot is reported as slot-waiting,

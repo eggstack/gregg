@@ -408,9 +408,11 @@ rechecks the latest cached load, and **every** load-blocked occurrence is
 rescheduled whether or not a winner was chosen: a job that becomes due while
 the gate is closed must never keep an elapsed `retry_at`, or that past instant
 would become the `sleep_until` deadline and the loop would spin. A wake
-deadline is therefore only ever a retry that is still in the future, and a
-load-delayed job is published as load-delayed for its whole wait with a real
-`next_retry_unix_ms` countdown. "For its whole wait" is load-bearing: a civil
+deadline is therefore only ever a retry that is still in the future, and that
+future retry remains a wake deadline even while another job holds the single
+child slot: the tick refreshes the gate and advances a still-blocking retry on
+time, so a load-delayed job is published as load-delayed for its whole wait
+with a real `next_retry_unix_ms` countdown. "For its whole wait" is load-bearing: a civil
 occurrence arriving while the gate still holds a pending one coalesces into that
 pending occurrence rather than starting a new one, and **coalescing must not
 clear the gate reading**. The occurrence is the same one, so the reading that

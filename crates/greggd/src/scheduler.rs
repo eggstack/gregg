@@ -520,12 +520,7 @@ impl<'a> Engine<'a> {
         }))
     }
 
-    fn next_deadline(
-        &self,
-        wall_now: DateTime<Local>,
-        now: Instant,
-        slot_available: bool,
-    ) -> Instant {
+    fn next_deadline(&self, wall_now: DateTime<Local>, now: Instant) -> Instant {
         let mut deadline = None;
         for (index, state) in self.states.iter().enumerate() {
             let config = &self.configs[index];
@@ -535,11 +530,15 @@ impl<'a> Engine<'a> {
             let candidate = now + until_due;
             deadline = Some(deadline.map_or(candidate, |current: Instant| current.min(candidate)));
             if let Some(pending) = &state.pending {
-                // An elapsed `retry_at` describes work the tick in front of
-                // this call already decided against, so folding it in would
-                // park `sleep_until` on the past and spin the loop. Only a
-                // retry that is genuinely still in the future is a deadline.
-                if slot_available && pending.retry_at > now {
+                // A pending load retry is a wake deadline even while
+                // another job holds the single child slot: the retry tick
+                // refreshes the gate relation and advances a still-blocking
+                // retry, so the published countdown cannot lapse. An elapsed
+                // `retry_at` describes work the tick in front of this call
+                // already decided against, so folding it in would park
+                // `sleep_until` on the past and spin the loop. Only a retry
+                // that is genuinely still in the future is a deadline.
+                if pending.retry_at > now {
                     deadline = Some(deadline.map_or(pending.retry_at, |current: Instant| {
                         current.min(pending.retry_at)
                     }));
@@ -1004,7 +1003,7 @@ pub(crate) async fn run(
             )
             .await;
 
-        let semantic_deadline = engine.next_deadline(wall_now, Instant::now(), active.is_none());
+        let semantic_deadline = engine.next_deadline(wall_now, Instant::now());
         // Re-reading civil time at least once per minute bounds how long a
         // forward wall-clock jump can hide behind a stale monotonic sleep.
         // The wake itself performs the existing bounded scan only: no host
@@ -1365,7 +1364,7 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(engine.pending_count(), 2);
-        assert!(engine.next_deadline(due, mono, false) > mono);
+        assert!(engine.next_deadline(due, mono) > mono);
         let second = engine
             .tick(due, mono, LoadGateState::UNAVAILABLE, true)
             .unwrap()
@@ -1529,7 +1528,7 @@ mod tests {
             .as_ref()
             .expect("a gated occurrence stays pending");
         assert_eq!(pending.retry_at, mono + Duration::from_millis(10_000));
-        assert!(engine.next_deadline(due, mono, true) > mono);
+        assert!(engine.next_deadline(due, mono) > mono);
         // The gate is still closed long after that retry elapsed: the retry is
         // pushed forward again instead of parking the wake on the past.
         let later = mono + Duration::from_secs(30);
@@ -1538,7 +1537,7 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(engine.states[0].pending.as_ref().unwrap().retry_at > later);
-        assert!(engine.next_deadline(due, later, true) > later);
+        assert!(engine.next_deadline(due, later) > later);
     }
 
     /// A pending that outlives its own `max_wait` must not pin the wake on the
@@ -1570,7 +1569,7 @@ mod tests {
         let later = mono + Duration::from_secs(600);
         assert!(engine.states[0].pending.is_some());
         assert!(engine
-            .next_deadline(due, later, true)
+            .next_deadline(due, later)
             .checked_duration_since(later)
             .is_some_and(|ahead| !ahead.is_zero()));
     }
@@ -1739,6 +1738,82 @@ mod tests {
             row.last.as_ref().map(|last| last.outcome),
             Some(SchedulerOutcomeV2::LoadExpired)
         );
+    }
+
+    /// A future load retry is a wake deadline even while another job holds
+    /// the single child slot, so the published countdown and gate relation
+    /// stay current instead of waiting for the civil recheck bound.
+    #[tokio::test]
+    async fn a_load_deferred_retry_deadline_is_honored_while_the_slot_is_busy() {
+        let wall = wall_time();
+        let mut config = job("gated", Some(8.0));
+        config.retry_interval_ms = Some(10_000);
+        config.max_wait_ms = Some(600_000);
+        let publisher = SchedulerPublisher::empty();
+        let mut engine =
+            Engine::new(std::slice::from_ref(&config), wall, 5, publisher.clone()).unwrap();
+        let due = engine.states[0].next_due;
+        let mono = Instant::now();
+        // The occurrence becomes due and is load-blocked while another job
+        // owns the only child slot.
+        assert!(engine
+            .tick(due, mono, ready(9.0, 9.0, 9.0), false)
+            .unwrap()
+            .is_none());
+        let retry = engine.states[0]
+            .pending
+            .as_ref()
+            .expect("the load gate defers the job")
+            .retry_at;
+        assert_eq!(retry, mono + Duration::from_millis(10_000));
+        assert_eq!(
+            engine.next_deadline(due, mono),
+            retry,
+            "the future retry must be the wake deadline even with a busy slot"
+        );
+        // A still-blocking gate at that deadline advances the retry instead
+        // of leaving an elapsed timestamp published.
+        assert!(engine
+            .tick(due, retry, ready(9.0, 9.0, 9.0), false)
+            .unwrap()
+            .is_none());
+        let next_retry = engine.states[0]
+            .pending
+            .as_ref()
+            .expect("still pending")
+            .retry_at;
+        assert_eq!(next_retry, retry + Duration::from_millis(10_000));
+        assert_eq!(engine.next_deadline(due, retry), next_retry);
+        engine.publish(due, None).await;
+        let publication = publisher.current().await;
+        let summary: SchedulerSummaryV2 =
+            serde_json::from_slice(&publication.summary_bytes).expect("valid summary");
+        summary.validate().expect("summary validates");
+        let row = &summary.jobs[0];
+        assert_eq!(row.state, SchedulerJobStateV2::LoadHigh);
+        let published_retry = row
+            .next_retry_unix_ms
+            .expect("a load-deferred job publishes a retry");
+        assert!(
+            published_retry > summary.generated_at_unix_ms,
+            "the published retry must stay in the future"
+        );
+        // Once the gate allows while the slot is still busy, the wake at the
+        // retry instant republishes the row as waiting for the slot with no
+        // retry countdown.
+        assert!(engine
+            .tick(due, next_retry, ready(1.0, 1.0, 1.0), false)
+            .unwrap()
+            .is_none());
+        engine.publish(due, None).await;
+        let publication = publisher.current().await;
+        let summary: SchedulerSummaryV2 =
+            serde_json::from_slice(&publication.summary_bytes).expect("valid summary");
+        summary.validate().expect("summary validates");
+        let row = &summary.jobs[0];
+        assert_eq!(row.state, SchedulerJobStateV2::WaitingForSlot);
+        assert_eq!(row.load.as_ref().and_then(|gate| gate.observed), Some(1.0));
+        assert_eq!(row.next_retry_unix_ms, None);
     }
 
     /// The published retry is a real countdown, not the second the tick began.
@@ -1987,13 +2062,13 @@ mod tests {
         )
         .unwrap();
         let mono = Instant::now();
-        let semantic = engine.next_deadline(wall, mono, true);
+        let semantic = engine.next_deadline(wall, mono);
         assert!(semantic > mono, "a daily job is not due immediately");
         let wake = bounded_wake_deadline(semantic, mono);
         assert!(wake <= mono + MAX_CIVIL_RECHECK);
         // The engine itself still reports the true civil deadline; only the
         // event-loop sleep is capped.
-        assert_eq!(engine.next_deadline(wall, mono, true), semantic);
+        assert_eq!(engine.next_deadline(wall, mono), semantic);
     }
 
     #[test]
@@ -2032,7 +2107,7 @@ mod tests {
         let stored = engine.states[0].next_due;
         assert!(stored > wall);
         let mono = Instant::now();
-        let semantic = engine.next_deadline(wall, mono, true);
+        let semantic = engine.next_deadline(wall, mono);
         // The long monotonic sleep is capped at one reconciliation interval.
         assert_eq!(
             bounded_wake_deadline(semantic, mono),
@@ -2104,7 +2179,7 @@ mod tests {
         // Shortly before the occurrence the bounded wake retains the near
         // semantic deadline instead of rounding out to the cap.
         let before = due - chrono::Duration::seconds(30);
-        let semantic = engine.next_deadline(before, mono, true);
+        let semantic = engine.next_deadline(before, mono);
         assert_eq!(semantic, mono + Duration::from_secs(30));
         assert_eq!(bounded_wake_deadline(semantic, mono), semantic);
         // The old monotonic estimate fires while wall time has moved backward:
@@ -2121,7 +2196,7 @@ mod tests {
         // Subsequent wakes from the moved-back wall stay capped at the
         // reconciliation bound even though the semantic deadline is minutes
         // away.
-        let semantic_after = engine.next_deadline(moved_back, fired, true);
+        let semantic_after = engine.next_deadline(moved_back, fired);
         assert!(semantic_after > fired + MAX_CIVIL_RECHECK);
         assert_eq!(
             bounded_wake_deadline(semantic_after, fired),

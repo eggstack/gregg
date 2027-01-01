@@ -13,6 +13,16 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-11 correctness fixes (Plan 202):** the optional
+  desktop GUI selects scheduler jobs, requests their retained history, and
+  marks the active row by the exact remote job name while keeping the row's
+  40-character label display-only, so long or same-prefix jobs keep their own
+  records; the `greggd` scheduler treats a future load-retry deadline as a wake
+  deadline even while another job holds the single child slot (still skipping
+  elapsed retries to avoid spinning), so a published countdown and gate
+  relation cannot go stale; and the `gregg-host` README now matches exact,
+  untrimmed drive-name deduplication.
+
 - **Repository audit cycle-10 correctness fixes (Plan 201):** the Windows
   release workflow writes each `.sha256` as a single LF-terminated ASCII line
   (instead of `Set-Content` CRLF) and Windows CI parses `packaging/install.ps1`

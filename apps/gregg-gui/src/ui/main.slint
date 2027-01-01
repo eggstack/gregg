@@ -140,7 +140,9 @@ export struct DetailSection {
 
 /// One scheduler job, as the cron pane shows it.
 export struct JobRow {
-    /// The job's name.
+    /// The job's exact name, used as its identity when selected.
+    id: string,
+    /// The job's display name, bounded for the row.
     name: string,
     /// The job's current scheduling state.
     state: string,
@@ -723,7 +725,7 @@ export component Pulldown inherits Window {
     /// host, or the fleet again.
     callback view-toggled();
 
-    /// The operator selected a scheduler job, by name.
+    /// The operator selected a scheduler job, by exact name.
     callback job-selected(string);
 
     /// The operator asked for the about and attribution text.
@@ -1291,7 +1293,7 @@ export component Pulldown inherits Window {
 
                                     TouchArea {
                                         clicked => {
-                                            root.job-selected(job.name);
+                                            root.job-selected(job.id);
                                         }
                                     }
 

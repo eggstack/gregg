@@ -868,7 +868,7 @@ notation rather than being stripped, escaping happens at the `adopt_snapshot`
 chokepoint *and* locally in the renderer, and the line bound in `sanitize` is
 never used to shorten stored data — only the viewport may truncate.
 
-The optional source-only tray frontend lives in `apps/gregg-gui` with an independent lock/toolchain. Use the same local client daemon and configuration mutation APIs; never create a second polling plane. Desired-state intents carry monotonic revisions consumed by the bridge worker: EggPool/cron revisions reset on a new attachment for a full republish, the reload revision persists so a delivered reload is not replayed, and a rejected write keeps its undelivered revision. Native GUI CI and visible desktop acceptance are separate gates.
+The optional source-only tray frontend lives in `apps/gregg-gui` with an independent lock/toolchain. Use the same local client daemon and configuration mutation APIs; never create a second polling plane. Desired-state intents carry monotonic revisions consumed by the bridge worker: EggPool/cron revisions reset on a new attachment for a full republish, the reload revision persists so a delivered reload is not replayed, and a rejected write keeps its undelivered revision. Native GUI CI and visible desktop acceptance are separate gates. Scheduler job rows keep the exact remote job name as selection and history identity while truncating only the display label.
 
 Keep the tray a compact popup, with bounded shared-panel sizing and focus-aware action links. On daemon reattachment, clear previous snapshot content in the renderer but retain internal stable selection. A software-rendered fixture proves UI state and palette layout, not native interactive desktop placement.
 

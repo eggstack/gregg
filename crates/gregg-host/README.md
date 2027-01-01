@@ -61,7 +61,9 @@ error on every backend. Three Linux edges this crate holds that line on:
   capacities are clamped into the validated wire bounds. Empty or whitespace
   kernel identity/architecture fields fall back to documented non-empty defaults
   on Linux and macOS. Stacked mounts on one Linux mount point keep only the
-  topmost mount, and shared normalization deduplicates trimmed drive names.
+  topmost mount, and shared normalization deduplicates exact drive names
+  (names are never trimmed), matching v2 validation and the renderer's exact
+  disk-I/O association.
 - **Text limits and counter edges are enforced at the shared boundary.**
   Drive/interface names and display names are clipped on a UTF-8 boundary to
   `CollectionLimits` (whitespace-only display names fall back to the hostname on
