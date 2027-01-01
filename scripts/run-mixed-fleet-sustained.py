@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import resource
 import shutil
@@ -194,6 +195,10 @@ def validate_sampling_schedule(requested_secs: float, sample_interval_secs: floa
     exit. If even that sample falls before the coverage threshold, no valid
     invocation can satisfy the evidence contract.
     """
+    if not math.isfinite(requested_secs):
+        raise SustainedEvidenceError("requested duration must be finite")
+    if not math.isfinite(sample_interval_secs):
+        raise SustainedEvidenceError("sample interval must be finite")
     if requested_secs <= 0:
         raise SustainedEvidenceError("requested duration must be positive")
     if sample_interval_secs <= 0:

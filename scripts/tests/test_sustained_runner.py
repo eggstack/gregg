@@ -362,6 +362,21 @@ class SamplingScheduleValidationTests(unittest.TestCase):
                     runner_mod.validate_sampling_schedule(requested, interval)
                 self.assertIn("sample interval", str(ctx.exception))
 
+    def test_schedule_validation_rejects_non_finite_values(self) -> None:
+        cases = (
+            (float("nan"), 5.0, "requested duration must be finite"),
+            (float("inf"), 5.0, "requested duration must be finite"),
+            (float("-inf"), 5.0, "requested duration must be finite"),
+            (30.0, float("nan"), "sample interval must be finite"),
+            (30.0, float("inf"), "sample interval must be finite"),
+            (30.0, float("-inf"), "sample interval must be finite"),
+        )
+        for requested, interval, expected in cases:
+            with self.subTest(requested=requested, interval=interval):
+                with self.assertRaises(runner_mod.SustainedEvidenceError) as ctx:
+                    runner_mod.validate_sampling_schedule(requested, interval)
+                self.assertIn(expected, str(ctx.exception))
+
     def test_main_rejects_incompatible_duration_interval_before_running(self) -> None:
         import io
         from contextlib import redirect_stderr
@@ -377,6 +392,35 @@ class SamplingScheduleValidationTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertIn("sample interval", stderr.getvalue())
         run.assert_not_called()
+
+    def test_main_rejects_non_finite_sample_interval_before_running(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        for value in ("nan", "inf"):
+            with self.subTest(value=value):
+                stderr = io.StringIO()
+                with patch(
+                    "sys.argv",
+                    [
+                        "runner",
+                        "--duration-seconds",
+                        "30",
+                        "--sample-interval-seconds",
+                        value,
+                    ],
+                ):
+                    with patch.object(
+                        runner_mod,
+                        "run_sustained",
+                        side_effect=AssertionError("should not run"),
+                    ) as run:
+                        with redirect_stderr(stderr):
+                            result = runner_mod.main()
+                self.assertEqual(result, 1)
+                self.assertIn("FATAL: sample interval must be finite", stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+                run.assert_not_called()
 
     def test_validate_resource_samples_accepts_achievable_ten_second_run(self) -> None:
         samples = [self._sample(0, 0.5), self._sample(1, 4.5), self._sample(2, 8.5)]

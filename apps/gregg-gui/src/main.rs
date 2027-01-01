@@ -1848,20 +1848,15 @@ fn form_view(state: &UiState) -> FormView {
     }
 }
 
-/// Push the form's state into the panel.
+/// Push the message, form fields, and view mode into the panel.
 ///
 /// The form's fields are pushed **before** the mode changes, so a text field
 /// that is created by the mode change reads the value the operator is meant
 /// to see rather than an empty one.
 ///
-/// The pulldown's size follows the view: the fleet is a list of hosts and
-/// their bars, and the detail is the selected host's own numbers, and the
-/// two are not the same height.
-fn push_view(state: &mut UiState, panel: &slint::Weak<Pulldown>) {
-    let Some(panel) = panel.upgrade() else {
-        return;
-    };
-
+/// Returns whether the Slint mode changed, so the caller can take focus back
+/// when a form or view disappears.
+fn sync_panel_view(state: &mut UiState, panel: &Pulldown) -> bool {
     panel.set_panel_message(state.panel_message.clone().into());
     panel.set_panel_message_is_error(state.panel_message_is_error);
 
@@ -1892,6 +1887,18 @@ fn push_view(state: &mut UiState, panel: &slint::Weak<Pulldown>) {
             });
         }
     }
+    panel.get_mode() != previous_mode
+}
+
+/// Push the form's state into the panel.
+///
+/// The pulldown's size follows the view: the fleet is a list of hosts and
+/// their bars, and the detail is the selected host's own numbers, and the
+/// two are not the same height.
+fn push_view(state: &mut UiState, panel: &slint::Weak<Pulldown>) {
+    let Some(panel) = panel.upgrade() else {
+        return;
+    };
 
     // A field of the form takes the keyboard focus for itself, and when the
     // form goes away the focus goes with it. The pulldown takes the focus
@@ -1899,7 +1906,7 @@ fn push_view(state: &mut UiState, panel: &slint::Weak<Pulldown>) {
     //
     // It is only done when the view itself changed: taking the focus back
     // while the operator is typing in a field would take it away from them.
-    if panel.get_mode() != previous_mode {
+    if sync_panel_view(state, &panel) {
         panel.invoke_take_focus();
     }
 
@@ -2044,6 +2051,12 @@ fn render_panel(state: &mut UiState, panel: Option<&slint::Weak<Pulldown>>) {
     let Some(panel) = panel.and_then(|panel| panel.upgrade()) else {
         return;
     };
+    // Re-sync the view chrome before any model branch: a dismissal resets
+    // the Rust view while the panel is hidden, and the next render may have
+    // no snapshot to draw. Without this the Slint side reopens stale.
+    if sync_panel_view(state, &panel) {
+        panel.invoke_take_focus();
+    }
 
     let (badge, live) = panel_connection_badge(&state.connection, state.snapshot.is_some());
     panel.set_connection_badge(badge.into());
@@ -2744,6 +2757,21 @@ mod tests {
             losses.get() > losses_before_hidden_link,
             "losing activation after a hidden link was focused is reported as a focus loss"
         );
+
+        // A dismissal resets the Rust view while the panel is hidden. The
+        // next render must reset the Slint mode and form too, or the reopened
+        // panel shows stale fields whose Apply has no Rust form behind it.
+        state.view_mode = ViewMode::AddHost;
+        state.form = HostForm::adding();
+        state.form.endpoint = "10.0.0.5:11310".to_owned();
+        push_view(&mut state, &panel.as_weak());
+        assert_eq!(panel.get_mode(), PanelMode::AddHost);
+        assert_eq!(panel.get_form_endpoint().as_str(), "10.0.0.5:11310");
+        dismiss_state(&mut state);
+        render_panel(&mut state, Some(&panel.as_weak()));
+        assert_eq!(panel.get_mode(), PanelMode::Fleet);
+        assert!(panel.get_form_endpoint().is_empty());
+        assert!(panel.get_form_name().is_empty());
     }
 
     #[test]
@@ -3090,6 +3118,27 @@ mod tests {
         assert!(
             include_str!("ui/main.slint").contains("root.job-selected(job.id);"),
             "the Slint row forwards the exact identity, not the display label"
+        );
+    }
+
+    #[test]
+    fn header_drag_requires_a_left_press() {
+        let source = include_str!("ui/main.slint");
+        let moved = source
+            .find("moved => {")
+            .expect("the header has a moved handler");
+        let after = &source[moved..];
+        let end = after
+            .find("pointer-event")
+            .expect("pointer-event follows moved");
+        let handler = &after[..end];
+        assert!(
+            handler.contains("if (self.pressed)"),
+            "only a left-button press moves the panel: {handler}"
+        );
+        assert!(
+            handler.contains("root.dragged("),
+            "the header still emits its drag delta: {handler}"
         );
     }
 

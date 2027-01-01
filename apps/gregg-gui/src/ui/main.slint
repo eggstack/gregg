@@ -1021,7 +1021,11 @@ export component Pulldown inherits Window {
                     // summary still gets its click.
                     TouchArea {
                         moved => {
-                            root.dragged(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                            // Slint grabs on every pointer button but records
+                            // the press origin only for the left button.
+                            if (self.pressed) {
+                                root.dragged(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                            }
                         }
                         pointer-event(event) => {
                             if (event.kind == PointerEventKind.up) {

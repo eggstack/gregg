@@ -1264,20 +1264,27 @@ ARCHBIN="${SANDBOX}/archbin"
 mkdir -p "$ARCHBIN"
 cat > "${ARCHBIN}/file" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "${FAKE_FILE_OUT:-}"
+# Mimic real `file`: -b prints only the description, otherwise the output is
+# "<pathname>: <description>".
+if [[ "${1:-}" == "-b" ]]; then
+  printf '%s\n' "${FAKE_FILE_OUT:-}"
+else
+  printf '%s: %s\n' "${1:-}" "${FAKE_FILE_OUT:-}"
+fi
 EOF
 chmod +x "${ARCHBIN}/file"
 ARCH_BINARY="${SANDBOX}/arch-binary"
 : > "$ARCH_BINARY"
 
 run_linux_arch_check() {
-  # run_linux_arch_check <host_arch> <file_output> — run only the preflight.
+  # run_linux_arch_check <host_arch> <file_output> [binary_path] — run only the preflight.
   local host_arch="$1"
   local file_out="$2"
+  local binary="${3:-$ARCH_BINARY}"
   set +e
   ARCH_OUT="$(PATH="${ARCHBIN}:${PATH}" FAKE_FILE_OUT="$file_out" \
     GREGG_INSTALL_LINUX_TEST_ARCH=1 GREGG_TEST_HOST_ARCH="$host_arch" \
-    bash "${REPO_ROOT}/packaging/install-linux.sh" "$ARCH_BINARY" 2>&1)"
+    bash "${REPO_ROOT}/packaging/install-linux.sh" "$binary" 2>&1)"
   ARCH_STATUS=$?
   set -e
 }
@@ -1301,6 +1308,16 @@ if [[ $ARCH_STATUS -eq 0 ]]; then
   ok "ARM aarch64 output does not misclassify as 32-bit ARM"
 else
   fail "ARM aarch64 classification (status=$ARCH_STATUS, out=$ARCH_OUT)"
+fi
+
+ARCH_BINARY_X86_64="${SANDBOX}/x86_64/arch-binary"
+mkdir -p "$(dirname "$ARCH_BINARY_X86_64")"
+: > "$ARCH_BINARY_X86_64"
+run_linux_arch_check aarch64 "ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV)" "$ARCH_BINARY_X86_64"
+if [[ $ARCH_STATUS -eq 0 && "$ARCH_OUT" == *"architecture check passed"* ]]; then
+  ok "file pathname tokens do not affect the Linux architecture preflight"
+else
+  fail "Linux pathname token misclassification (status=$ARCH_STATUS, out=$ARCH_OUT)"
 fi
 
 run_linux_arch_check armv7l "ELF 32-bit LSB executable, ARM, EABI5 version 1 (SYSV)"
@@ -1344,13 +1361,14 @@ fi
 # and fail on a real mismatch — without root or installation.
 
 run_macos_arch_check() {
-  # run_macos_arch_check <host_arch> <file_output> — run only the preflight.
+  # run_macos_arch_check <host_arch> <file_output> [binary_path] — run only the preflight.
   local host_arch="$1"
   local file_out="$2"
+  local binary="${3:-$ARCH_BINARY}"
   set +e
   MAC_ARCH_OUT="$(PATH="${ARCHBIN}:${PATH}" FAKE_FILE_OUT="$file_out" \
     GREGG_INSTALL_MACOS_TEST_ARCH=1 GREGG_TEST_HOST_ARCH="$host_arch" \
-    bash "${REPO_ROOT}/packaging/install-macos.sh" "$ARCH_BINARY" 2>&1)"
+    bash "${REPO_ROOT}/packaging/install-macos.sh" "$binary" 2>&1)"
   MAC_ARCH_STATUS=$?
   set -e
 }
@@ -1367,6 +1385,13 @@ if [[ $MAC_ARCH_STATUS -eq 0 ]]; then
   ok "macOS arm64 binary passes the host architecture preflight"
 else
   fail "macOS arm64 architecture preflight (status=$MAC_ARCH_STATUS, out=$MAC_ARCH_OUT)"
+fi
+
+run_macos_arch_check x86_64 "Mach-O 64-bit executable arm64" "$ARCH_BINARY_X86_64"
+if [[ $MAC_ARCH_STATUS -ne 0 && "$MAC_ARCH_OUT" == *"does not match host (x86_64)"* ]]; then
+  ok "macOS file pathname tokens do not hide an architecture mismatch"
+else
+  fail "macOS pathname token misclassification (status=$MAC_ARCH_STATUS, out=$MAC_ARCH_OUT)"
 fi
 
 run_macos_arch_check arm64 "Mach-O universal binary with 2 architectures: x86_64 arm64"
@@ -1388,6 +1413,48 @@ if [[ $MAC_ARCH_STATUS -eq 0 && "$MAC_ARCH_OUT" == *"could not determine binary 
   ok "macOS unknown file output warns instead of aborting under set -e"
 else
   fail "macOS unknown file output (status=$MAC_ARCH_STATUS, out=$MAC_ARCH_OUT)"
+fi
+
+# --- 12. Plan 203 release asset validation rejects unexpected entries ---------------
+# A complete staged set derived from scripts/release-targets.txt passes; one stray
+# file in the staged directory must fail with an UNEXPECTED diagnostic.
+
+ASSET_DIST="${SANDBOX}/release-dist"
+rm -rf "$ASSET_DIST"
+mkdir -p "$ASSET_DIST"
+RELEASE_DIGEST="0000000000000000000000000000000000000000000000000000000000000000"
+while IFS= read -r line || [[ -n "$line" ]]; do
+  row="${line%%#*}"
+  row="$(echo "$row" | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')"
+  [[ -z "$row" ]] && continue
+  target="$(echo "$row" | cut -d' ' -f1)"
+  suffix="$(echo "$row" | cut -d' ' -sf2)"
+  for program in gregg greggd; do
+    asset="${program}-${target}${suffix}"
+    : > "${ASSET_DIST}/${asset}"
+    printf '%s  %s\n' "$RELEASE_DIGEST" "$asset" > "${ASSET_DIST}/${asset}.sha256"
+  done
+done < "${REPO_ROOT}/scripts/release-targets.txt"
+
+set +e
+ASSET_OUT="$(bash "${REPO_ROOT}/scripts/release-check-assets.sh" "$ASSET_DIST" 2>&1)"
+ASSET_STATUS=$?
+set -e
+if [[ $ASSET_STATUS -eq 0 && "$ASSET_OUT" == *"All expected assets present"* ]]; then
+  ok "release asset validation accepts the complete staged set"
+else
+  fail "release asset validation valid set (status=$ASSET_STATUS, out=$ASSET_OUT)"
+fi
+
+: > "${ASSET_DIST}/extra-stray-file.txt"
+set +e
+ASSET_OUT="$(bash "${REPO_ROOT}/scripts/release-check-assets.sh" "$ASSET_DIST" 2>&1)"
+ASSET_STATUS=$?
+set -e
+if [[ $ASSET_STATUS -ne 0 && "$ASSET_OUT" == *"UNEXPECTED: extra-stray-file.txt"* ]]; then
+  ok "release asset validation rejects an unexpected staged entry"
+else
+  fail "release asset validation unexpected entry (status=$ASSET_STATUS, out=$ASSET_OUT)"
 fi
 
 # --- summary -----------------------------------------------------------------------

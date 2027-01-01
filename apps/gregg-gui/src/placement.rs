@@ -37,11 +37,11 @@
 //! # The panel can be moved
 //!
 //! The panel is borderless, so it has no title bar to drag. It carries its
-//! own: a strip across the top that moves the window, and a grip in the
-//! corner that resizes it. The operator's chosen placement and size are
-//! remembered, and the placement is re-clamped every time the panel opens, so
-//! a display that changed underneath the GUI cannot leave the panel
-//! off-screen.
+//! own: a strip across the top that moves the window. Its size follows its
+//! content — there is no resize grip — so only the operator's chosen
+//! placement offset is remembered, and the placement is re-clamped every time
+//! the panel opens, so a display that changed underneath the GUI cannot leave
+//! the panel off-screen.
 //!
 //! # What is remembered is an offset, not a position
 //!
