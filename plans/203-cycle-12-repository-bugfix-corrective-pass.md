@@ -1,6 +1,6 @@
 # Plan 203: cycle 12 repository bug audit corrective pass
 
-Status: in progress.
+Status: complete.
 
 Depends on: baseline `94ebd78` (main, Plan 202 closure).
 This is the twelfth cycle of the repeated "interrogate the repo for bugs, write
@@ -123,3 +123,102 @@ scheduler/startup tests, and the existing host normalization test. `bugs.md`
 is deleted before commit. Commit and push after all gates pass; record native
 CI/Windows/macOS limits truthfully in the closure and close this plan in the
 follow-up closure commit.
+
+## Closure record
+
+Implementation commit: `05792614667859907cebf6cc624d8f94894185fd` (`0579261`,
+`fix: close cycle-12 repository audit findings`).
+
+All 9 confirmed cycle-12 findings from the deleted `bugs.md` are fixed:
+
+- `apps/gregg-gui/src/main.rs`: extracted `sync_panel_view` and call it from
+  `render_panel` as well as `push_view`, so dismissing the panel from an
+  Add/Edit form resets the Slint `PanelMode` and form fields on the next
+  render; the software-panel test covers the dismissed AddHost form.
+- `apps/gregg-gui/src/ui/main.slint` + `main.rs`: the header `moved` handler
+  is gated on `if (self.pressed)` so right-button drags cannot subtract a
+  stale/zero press origin; a source regression test asserts the guard.
+- `apps/gregg-gui/src/placement.rs`: module documentation now describes the
+  movable header, content-derived size with no resize grip, and offset-only
+  persistence.
+- `packaging/install-linux.sh`, `packaging/install-macos.sh`: architecture
+  preflight reads `file -b` descriptions only (pathname appears in diagnostics
+  only), so path components cannot be mistaken for architecture tokens.
+- `scripts/release-check-assets.sh`: enumerates staged entries and fails with
+  `UNEXPECTED:` for any entry outside the expected asset/checksum set.
+- `scripts/run-mixed-fleet-sustained.py`: `validate_sampling_schedule` rejects
+  non-finite duration/interval values with `SustainedEvidenceError`, so the CLI
+  reports `FATAL:` without a traceback.
+- `crates/greggd/src/startup/process.rs`, `startup/install.rs`: explicit
+  `try_wait()` error arms kill and reap the child (and settle captured pipe
+  readers in the bounded helper) before returning the original error.
+- `crates/greggd/src/startup/cron.rs`: cron block removal and merge split on
+  `split_inclusive('\n')` and rejoin with `""`, preserving every retained
+  line's LF/CRLF terminator byte-for-byte; new CRLF removal/merge/idempotence
+  test.
+- `architecture/greggd-daemon.md`: display-name contract states the trimmed
+  non-empty <=128 characters / <=128 UTF-8 bytes / control-free rule and that
+  host collectors trim and clip the published override to 128 raw UTF-8 bytes
+  (removing the unsupported 128 JSON-escaped-byte claim).
+
+Documentation and skills updated: `CHANGELOG.md`, `plans/README.md`,
+`architecture/greggd-daemon.md`, `architecture/scripts-and-packaging.md`,
+`crates/greggd/README.md`, and the `greggd-daemon`/`release-process` skills.
+Regression coverage added in the existing suites: GUI software-panel
+dismissal/reopen and header-drag source test; installer pathname-token cases
+for Linux and macOS; release asset valid-set and stray-entry cases; sustained
+runner non-finite validation and CLI tests; greggd CRLF cron test.
+
+### Verification (closure tree)
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1097 passed / 2 ignored, gregg main 11, gregg lock_helper 0, gregg-host 65,
+  gregg-protocol 132 + 62 integration, gregg-update 60, greggd lib 613, greggd
+  main 3, installer rerun / linux collector / schedule validation 1 each,
+  windows_smoke 0; 2,046 passed, 0 failed, 2 ignored). Focused cron suite: 31
+  passed.
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh scripts/check-gui.sh
+  apps/gregg-gui/native/linux-tray.sh scripts/release-check-assets.sh
+  scripts/release-preflight.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=134 fail=0`.
+- `bash scripts/test-verify-installed-daemon.sh` — passed (fake-daemon path;
+  real-daemon path skipped without `GREGGD_BINARY`).
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 52 tests
+  passed.
+- `cargo fmt --manifest-path apps/gregg-gui/Cargo.toml -- --check` and
+  `cargo fmt --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml --
+  --check` — passed.
+- `cargo clippy --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml
+  --all-targets -- -D warnings` — passed; `cargo test --manifest-path
+  apps/gregg-gui/native/sni-host/Cargo.toml` — 1 test passed.
+- `PATH="/tmp/gregg-pkgshim/bin:$PATH" ./scripts/check-gui.sh` — passed (fmt,
+  Clippy `-D warnings`, 220 GUI tests, release build 17,309,840 bytes, and the
+  Linux-guarded `sni-host` checks with 1 test passed). The local host has
+  `libfontconfig.so.1` but lacks the `pkg-config` binary and fontconfig
+  development headers, so the script ran with the recorded temporary local
+  `pkg-config` shim in `PATH`; CI installs `pkg-config` and
+  `libfontconfig1-dev` normally.
+
+Reverse-check performed on temporary copies outside the repository: the
+previous installer scripts misclassified an ARM aarch64 description under an
+`x86_64` path and accepted an arm64 description under an `x86_64` path; the
+previous `scripts/release-check-assets.sh` accepted a stray staged file; the
+previous sustained-runner validator raised `ValueError` for a NaN duration and
+silently accepted an infinite sample interval. The current tree passes the
+corresponding regression tests.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`; Windows, macOS, and FreeBSD cfg-gated paths were
+source-verified only — native CI remains authority. The host lacks `shellcheck`,
+`pytest`, `pwsh`, and a systemd bus, so shellcheck, pytest, PowerShell
+execution, live systemd checks, and Windows `smoke-windows.ps1` structural
+assertions were not run locally (the Python tests ran through `unittest`).
+`bugs.md` remains deleted.

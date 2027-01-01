@@ -1532,4 +1532,4 @@ Plans 010-035 describing retired staged release/evidence work remain archived un
 
 [Plan 202: cycle 11 repository bug audit corrective pass](202-cycle-11-repository-bugfix-corrective-pass.md) — complete at `7acc4ea`; closes the 3 confirmed cycle-11 findings.
 
-[Plan 203: cycle 12 repository bug audit corrective pass](203-cycle-12-repository-bugfix-corrective-pass.md) — in progress; closes the 9 confirmed cycle-12 findings.
+[Plan 203: cycle 12 repository bug audit corrective pass](203-cycle-12-repository-bugfix-corrective-pass.md) — complete at `0579261`; closes the 9 confirmed cycle-12 findings.
