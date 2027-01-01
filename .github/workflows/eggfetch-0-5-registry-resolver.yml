@@ -1,0 +1,66 @@
+name: Gregg registry-only EggFetch resolver rehearsal
+on:
+  push:
+    branches: [work/eggfetch-0-5-registry-resolver]
+    paths: [.github/workflows/eggfetch-0-5-registry-resolver.yml]
+permissions:
+  contents: read
+jobs:
+  resolver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 94ebd78d75b384cfd87898607311db5f0e6599d7
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: "1.89.0"
+      - name: Resolve exact current feature graphs
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.92.0 --profile minimal
+          cargo +1.89.0 tree --locked -p gregg -e features -i eggfetch-core > "${RUNNER_TEMP}/root-before"
+          cargo +1.92.0 tree --locked --manifest-path apps/gregg-gui/Cargo.toml -e features -i eggfetch-core > "${RUNNER_TEMP}/gui-before"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("crates/gregg/Cargo.toml")
+          s=p.read_text()
+          old='eggfetch-core = { version = "0.2", default-features = false, features = ["standard-http1", "tls-rustls", "advanced-routing"] }'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,old.replace('"0.2"','"0.5"')))
+          PY
+          cargo +1.89.0 update -p eggfetch-core --precise 0.5.0
+          cargo +1.92.0 update --manifest-path apps/gregg-gui/Cargo.toml -p eggfetch-core --precise 0.5.0
+          cargo +1.89.0 tree --locked -p gregg -e features -i eggfetch-core > "${RUNNER_TEMP}/root-after"
+          cargo +1.92.0 tree --locked --manifest-path apps/gregg-gui/Cargo.toml -e features -i eggfetch-core > "${RUNNER_TEMP}/gui-after"
+          for graph in root gui; do
+            cat "${RUNNER_TEMP}/$graph-after"
+            diff -u <(sed 's/eggfetch-core v0\.2\.2/eggfetch-core v0.5.0/g' "${RUNNER_TEMP}/$graph-before") "${RUNNER_TEMP}/$graph-after"
+            ! grep -E 'eggfetch-core feature "(default|tls-aws-lc-pqc|tls-native-roots|http1|http2|http3|proxy|logical-retry|redirects|basic-auth|compression[^"]*)"' "${RUNNER_TEMP}/$graph-after"
+          done
+          git diff -- Cargo.lock apps/gregg-gui/Cargo.lock crates/gregg/Cargo.toml
+          sha256sum Cargo.lock apps/gregg-gui/Cargo.lock apps/gregg-gui/native/sni-host/Cargo.lock
+          python3 - <<'PY'
+          import subprocess,tomllib
+          from pathlib import Path
+          for path in ("Cargo.lock","apps/gregg-gui/Cargo.lock"):
+              before=tomllib.loads(subprocess.check_output(["git","show","HEAD:"+path]).decode())
+              after=tomllib.loads(Path(path).read_text())
+              old=[p for p in before["package"] if p["name"]=="eggfetch-core"]
+              new=[p for p in after["package"] if p["name"]=="eggfetch-core"]
+              assert len(old)==len(new)==1
+              assert old[0]["version"]=="0.2.2"
+              assert new[0]["version"]=="0.5.0"
+              assert new[0]["checksum"]=="9b7cbb546e1b770b76e5ee35f84ae502596741d018fecc4cd85efa4a6f5bfe00"
+              assert new[0]["source"]=="registry+https://github.com/rust-lang/crates.io-index"
+              old[0].update(version=new[0]["version"],checksum=new[0]["checksum"])
+              assert before==after, path+" unexpectedly changed other graph resolution"
+          print("Both Cargo-generated lock graphs differ only in EggFetch registry version and checksum.")
+          PY
+      - name: Existing local monitoring wire contracts
+        run: |
+          cargo +1.89.0 test --locked -p gregg --lib poller::tests
+          cargo +1.89.0 test --locked -p gregg --lib eggpool::tests
