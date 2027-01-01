@@ -1540,4 +1540,4 @@ Plans 010-035 describing retired staged release/evidence work remain archived un
 
 [Plan 206: native Windows verification correction](206-native-windows-verification-correction.md) — in progress; preserve updater and no-document branch verification, integrated native qualification pending.
 
-[Plan 207: cycle 15 repository bug audit corrective pass](207-cycle-15-repository-bugfix-corrective-pass.md) — in progress; closes the 2 confirmed cycle-15 findings.
+[Plan 207: cycle 15 repository bug audit corrective pass](207-cycle-15-repository-bugfix-corrective-pass.md) — complete at `437ed66`; closes the 2 confirmed cycle-15 findings.
