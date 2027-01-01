@@ -1641,6 +1641,17 @@ fn claimed_command_matches(line: &str, target: Option<(&Path, &Path)>) -> bool {
     }
 }
 
+/// One crontab line with its line terminator peeled off for matching only.
+///
+/// Retained lines are kept as raw `split_inclusive('\n')` slices so their
+/// original LF or CRLF terminator survives the rewrite byte-for-byte. Matching
+/// still sees the bare line, including a CRLF-terminated unmarked owned
+/// command, which `.lines()` used to hide from the exact comparison.
+fn cron_line_text(line: &str) -> &str {
+    line.strip_suffix('\n')
+        .map_or(line, |text| text.strip_suffix('\r').unwrap_or(text))
+}
+
 /// Remove this target's marker block and exact unmarked owned command lines
 /// while preserving every unrelated line and every other managed block.
 ///
@@ -1652,19 +1663,21 @@ fn strip_owned_cron_lines<'a>(
     marker: &str,
     target: Option<(&Path, &Path)>,
 ) -> (Vec<&'a str>, bool) {
-    let lines: Vec<&str> = existing.lines().collect();
+    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
     let mut kept = Vec::new();
     let mut removed = false;
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        if is_gregg_cron_marker(line) {
+        let text = cron_line_text(line);
+        if is_gregg_cron_marker(text) {
             let next_is_command =
-                index + 1 < lines.len() && !is_gregg_cron_marker(lines[index + 1]);
-            if line.trim_end() == marker {
+                index + 1 < lines.len() && !is_gregg_cron_marker(cron_line_text(lines[index + 1]));
+            if text.trim_end() == marker {
                 removed = true;
                 index += 1;
-                if next_is_command && claimed_command_matches(lines[index], target) {
+                if next_is_command && claimed_command_matches(cron_line_text(lines[index]), target)
+                {
                     index += 1;
                 }
                 continue;
@@ -1680,7 +1693,7 @@ fn strip_owned_cron_lines<'a>(
             continue;
         }
         if target
-            .is_some_and(|(executable, config)| is_owned_cron_command(line, executable, config))
+            .is_some_and(|(executable, config)| is_owned_cron_command(text, executable, config))
         {
             removed = true;
             index += 1;
@@ -1710,11 +1723,11 @@ fn merge_cron_block_inner(
     config: &Path,
 ) -> String {
     let (kept, _removed) = strip_owned_cron_lines(existing, marker, Some((executable, config)));
-    let mut merged = kept.join("\n");
-    while merged.ends_with('\n') {
-        merged.pop();
-    }
-    if !merged.is_empty() {
+    // Retained lines carry their original terminators, so only the boundary
+    // before the rendered block may need a newline. Trailing blank lines the
+    // operator wrote are content and must survive the merge unchanged.
+    let mut merged = kept.concat();
+    if !merged.is_empty() && !merged.ends_with('\n') {
         merged.push('\n');
     }
     merged.push_str(block);
@@ -1752,11 +1765,9 @@ fn remove_cron_block_inner(
     target: Option<(&Path, &Path)>,
 ) -> (String, bool) {
     let (kept, removed) = strip_owned_cron_lines(existing, marker, target);
-    let mut output = kept.join("\n");
-    if !kept.is_empty() {
-        output.push('\n');
-    }
-    (output, removed)
+    // Byte-for-byte preservation: every retained slice still carries its own
+    // original LF or CRLF terminator.
+    (kept.concat(), removed)
 }
 
 /// The current user's uid, for the launchd `gui/<uid>` domain.
@@ -2623,6 +2634,62 @@ mod tests {
             "a rerun must not accumulate duplicate watchdog lines"
         );
         assert!(merged.contains("/usr/bin/backup"));
+    }
+
+    #[test]
+    fn crlf_crontab_lines_keep_their_terminators_through_merge_and_removal() {
+        let target = target("0123456789abcdef");
+        let unrelated = "0 5 * * * /usr/bin/backup --nightly\r\nOTHER=1\r\n\r\n";
+        let block = render_cron_watchdog(&target);
+        let merged = merge_cron_block(unrelated, &block);
+        assert!(
+            merged.starts_with(unrelated),
+            "unrelated CRLF lines and trailing blank line survive byte-for-byte: {merged:?}"
+        );
+        assert!(
+            merged.ends_with(&block),
+            "the managed block is appended: {merged:?}"
+        );
+        assert_eq!(
+            merged.matches("daemon run").count(),
+            1,
+            "the rendered block is appended once: {merged:?}"
+        );
+        let rerun = merge_cron_block(&merged, &block);
+        assert_eq!(rerun, merged, "a rerun is byte-idempotent over CRLF lines");
+        let (removed, changed) = remove_cron_block_for(&merged, &target);
+        assert!(changed);
+        assert_eq!(
+            removed, unrelated,
+            "removal restores the unrelated lines byte-for-byte"
+        );
+
+        // An unmarked managed command terminated with CRLF is recognized,
+        // replaced by the marker block, and never duplicated.
+        let backup = "0 5 * * * /usr/bin/backup\r\n";
+        let crlf_command = format!(
+            "{backup}{}\r\n",
+            cron_command_line(&target.executable, &target.config)
+        );
+        assert_eq!(
+            cron_block_ownership(&crlf_command, &target.executable, &target.config),
+            ArtifactOwnership::Owned,
+            "a CRLF-terminated exact command is ownership evidence"
+        );
+        let replaced = merge_cron_block(&crlf_command, &block);
+        assert!(
+            replaced.starts_with(backup),
+            "the unrelated CRLF line survives replacement: {replaced:?}"
+        );
+        assert_eq!(
+            replaced.matches("daemon run").count(),
+            1,
+            "the CRLF unmarked command is replaced, not duplicated: {replaced:?}"
+        );
+        assert_eq!(replaced.matches(&cron_marker(&target.identity)).count(), 1);
+        let (removed_command, changed) = remove_cron_block_for(&crlf_command, &target);
+        assert!(changed);
+        assert_eq!(removed_command, backup);
     }
 
     #[test]

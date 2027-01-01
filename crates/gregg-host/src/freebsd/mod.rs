@@ -96,8 +96,13 @@ impl<S: FreeBsdSource + Clone> FreeBsdCollector<S> {
 
 /// Build the stable host identity (non-empty, NUL-free fields).
 fn collect_identity(raw: &source::RawIdentity, display_name: Option<&str>) -> HostIdentity {
+    fn clean(value: &str) -> String {
+        // Strip NUL before trimming: removing an embedded NUL can expose
+        // whitespace at an edge that the trim must then remove.
+        value.replace('\0', "").trim().to_string()
+    }
     let clip = |value: &str| -> String {
-        let trimmed = value.trim().replace('\0', "");
+        let trimmed = clean(value);
         if trimmed.is_empty() {
             return "unknown".to_string();
         }
@@ -109,9 +114,17 @@ fn collect_identity(raw: &source::RawIdentity, display_name: Option<&str>) -> Ho
         }
         trimmed[..end].to_string()
     };
+    let hostname = clip(&raw.hostname);
+    // A whitespace-only display name falls back to the hostname, matching the
+    // Linux/macOS/Windows collectors; the override is trimmed before clipping
+    // so a whitespace prefix cannot consume the 128-byte budget.
+    let name = match display_name.map(clean) {
+        Some(cleaned) if !cleaned.is_empty() => clip(&cleaned),
+        _ => hostname.clone(),
+    };
     HostIdentity {
-        name: display_name.map_or_else(|| clip(&raw.hostname), |name| clip(name)),
-        hostname: clip(&raw.hostname),
+        name,
+        hostname,
         os_name: "freebsd".to_string(),
         os_version: clip(&raw.os_version),
         kernel_name: "FreeBSD".to_string(),

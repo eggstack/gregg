@@ -13,6 +13,16 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-13 correctness fixes (Plan 204):** the `gregg-host`
+  FreeBSD backend trims and NUL-strips the configured display name and falls
+  back to the hostname when it is blank, matching the other collectors; the
+  `greggd` Unix control-socket fallback is fixed under `/tmp` instead of
+  honoring `TMPDIR`, so a service-managed daemon and an operator's `greggd
+  stop` always agree; and the `gregg` client cron merge/removal preserves each
+  retained crontab line's original LF/CRLF terminator and trailing blank lines
+  byte-for-byte while still recognizing and replacing a CRLF-terminated
+  unmarked owned command.
+
 - **Repository audit cycle-12 correctness fixes (Plan 203):** the optional
   desktop GUI syncs the Slint panel mode and form from Rust state on every
   render so a dismissed Add/Edit/Detail view reopens clean, and the header

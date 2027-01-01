@@ -75,13 +75,13 @@ pub enum ControlSetupError {
         "could not bind a restrictive greggd control socket; \
          primary {primary:?}, fallback {fallback:?}. \
          Run greggd from a directory the daemon user can own, fix \
-         permissions on the temp directory, or use a shorter config path \
+         permissions on /tmp, or use a shorter config path \
          (sun_path holds at most {UNIX_PATH_MAX} bytes including its trailing NUL)."
     )]
     NoSecureControl {
         /// The config-adjacent candidate path, if one was computed.
         primary: Option<PathBuf>,
-        /// The temp-dir fallback candidate path, if one was computed.
+        /// The /tmp fallback candidate path, if one was computed.
         fallback: Option<PathBuf>,
     },
     /// Failed to register a Unix signal handler during shutdown-source setup.
@@ -150,7 +150,12 @@ impl ControlIdentity {
     }
 
     fn fallback(&self) -> Option<PathBuf> {
-        let path = std::env::temp_dir().join(self.socket_file_name());
+        // Use the fixed /tmp directory, never `std::env::temp_dir()`: TMPDIR
+        // is per-process, so a service-managed daemon (TMPDIR unset) and an
+        // operator's `greggd stop` with a custom TMPDIR would derive
+        // different fallback sockets and stop would falsely report the daemon
+        // as not running.
+        let path = Path::new("/tmp").join(self.socket_file_name());
         if !sun_path_fits(&path) {
             return None;
         }
@@ -216,9 +221,11 @@ pub fn primary_control_path(config_path: &Path) -> Option<PathBuf> {
 
 /// Compute the deterministic fallback control socket path.
 ///
-/// The fallback lives under the standard system temp directory and shares
-/// the same `<id>` digest as the primary, so the two paths always agree on
-/// the daemon's identity regardless of host/port edits inside the TOML.
+/// The fallback lives under `/tmp` and shares the same `<id>` digest as the
+/// primary, so the two paths always agree on the daemon's identity regardless
+/// of host/port edits inside the TOML. The location is fixed rather than
+/// derived from `TMPDIR`, so the daemon and `greggd stop` agree even when
+/// their environments differ.
 #[must_use]
 pub fn fallback_control_path(config_path: &Path) -> Option<PathBuf> {
     ControlIdentity::for_path(config_path).fallback()
@@ -511,7 +518,7 @@ pub enum ControlBind {
 /// Bind the daemon's local Unix control listener.
 ///
 /// Tries the config-adjacent path first; if that path cannot be bound or its
-/// permissions cannot be secured, falls back to the deterministic temp-dir
+/// permissions cannot be secured, falls back to the deterministic `/tmp`
 /// path. The kernel's `bind` operation reserves the final path without
 /// replacing an existing entry; the inode is then restricted to `0600` and
 /// verified before the listener is returned.
@@ -1034,12 +1041,16 @@ mod tests {
     }
 
     #[test]
-    fn fallback_path_is_deterministic_and_in_temp_dir() {
+    fn fallback_path_is_deterministic_and_uses_standard_tmp() {
         let cfg_path = temp_config_path("fallback-deterministic");
         let first = fallback_control_path(&cfg_path).unwrap();
         let second = fallback_control_path(&cfg_path).unwrap();
         assert_eq!(first, second);
-        assert!(first.starts_with(std::env::temp_dir()));
+        assert_eq!(
+            first.parent(),
+            Some(Path::new("/tmp")),
+            "fallback must not depend on TMPDIR: {first:?}"
+        );
         assert!(first.as_os_str().len() < UNIX_PATH_MAX);
         let name = first.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("greggd-"));

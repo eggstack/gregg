@@ -23,7 +23,7 @@ SCM `service` / `start` path.
 | `cli` | `src/cli.rs` | Clap CLI: `run`, `stop`, `croncheck` (bounded `/v2/healthz` watchdog; spawns `run` only on refusal), `configprint`, `status` (read-only diagnostic composition), `host`, `port`, `version`, `update` (daemon lifecycle coordination over `gregg-update`), `uninstall [--dry-run] [--purge]` (exact-exe removal + owned startup teardown, dry-run/purge), `startup install`/`instructions` (`--method auto|systemd|launchd|cron`), `restart` (universal manager-aware; SCM on Windows / direct on Unix); Windows adds `start` and hidden `service` SCM entry; global `--config/-c`; authoritative bounded health fetch (`fetch_health_bytes`) with detail (`probe_health`) and watchdog (`probe_greggd`) classifications |
 | `run` | `src/run.rs` | Foreground daemon: wiring + supervision loop; entry points `run()`, `run_with_shutdown()`, Unix `run_with_control_path()`, cross-platform `run_with_control_path_or_default()`, all funneling into the shared `run_with_shutdown_on_ready()` core (foreground passes a no-op `on_ready`; Windows SCM passes the `RUNNING` publisher invoked only after listener bind); `RunOutcome`, 10s graceful shutdown deadline, Unix control-socket + Windows SCM entry alongside SIGTERM/SIGINT |
 | `config` | `src/config.rs` | TOML config, validation, atomic writes; `ConfigViolation`, `AtomicWriteError` |
-| `control` | `src/control.rs` (Unix-only) | Unix-domain control socket for `greggd stop`; normalized config identity (FNV-1a digest) computed once per operation, config-adjacent primary + temp-dir fallback paths; `ControlSocketGuard` is owned by the caller (`run_with_control_path`) so socket-file removal happens on every exit path, including signal-driven shutdown where the stop task is still parked in `accept()` |
+| `control` | `src/control.rs` (Unix-only) | Unix-domain control socket for `greggd stop`; normalized config identity (FNV-1a digest) computed once per operation, config-adjacent primary + fixed `/tmp` fallback paths; `ControlSocketGuard` is owned by the caller (`run_with_control_path`) so socket-file removal happens on every exit path, including signal-driven shutdown where the stop task is still parked in `accept()` |
 | `net` | `src/net.rs` | Local-network address resolution for `configprint`: resolves a wildcard bind host to the primary local IP via a transient UDP `connect()` (no packets sent) |
 | `sampler` | `src/sampler.rs` | Periodic sampling loop, readiness lifecycle; `SamplerError`, `Clock`/`RealClock` (`SyntheticClock` is test-only) |
 | `scheduler` | `src/scheduler.rs`, `src/scheduler/schedule.rs` | Optional local maintenance engine: strict five-field cron wrapper, bounded pending state, cached sampler load feed, one Tokio child slot, direct-child shutdown |
@@ -592,8 +592,9 @@ different control paths (`greggd-<id>.control.sock`). Editing `host` or
 `port` inside the same TOML does not change the `<id>`, so the same daemon
 continues to advertise `greggd stop` at the same path. The socket file lives at
 the canonical config-adjacent path when that directory is writable;
-otherwise a deterministic fallback under the standard temp directory is
-used. The chosen socket is reserved by the kernel's exclusive `bind`
+otherwise a deterministic fallback under the fixed `/tmp` directory is
+used (never `TMPDIR`, so a service-managed daemon and an operator's `stop`
+agree). The chosen socket is reserved by the kernel's exclusive `bind`
 operation, then restricted to `0600` and verified before the listener is
 returned, so a concurrent creator can make the candidate fail but cannot be
 displaced by a rename. A failed `chmod` causes
@@ -614,7 +615,7 @@ the runtime is torn down, so it can never reach its own cleanup.
 identity is a function of the config *path* only (FNV-1a of the normalized
 path, never `host`/`port`), so a corrupt or unreadable TOML cannot block
 stopping a running daemon. It tries the config-adjacent path first, then the
-temp-dir fallback. It sends `STOP\n`, reads `OK\n`, and exits 0. Missing or
+fixed `/tmp` fallback. It sends `STOP\n`, reads `OK\n`, and exits 0. Missing or
 unreachable sockets result in idempotent not-running output. Permission
 errors map to exit code 4. Unexpected I/O conditions — for example a
 daemon that accepts `STOP\n` but never replies — are reported as an

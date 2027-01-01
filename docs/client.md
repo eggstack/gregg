@@ -133,7 +133,9 @@ block beside the first config's known Gregg block and any unrelated jobs.
 Managed blocks use strict two-line parsing matched by executable/config path
 equivalence; a marker owns only its announced managed command, an orphaned or
 edited marker never removes or suppresses an unrelated job, and installing
-over an existing exact owned command does not duplicate it.
+over an existing exact owned command does not duplicate it. Unrelated crontab
+lines keep their original LF/CRLF line endings and trailing blank lines
+byte-for-byte when Gregg merges or removes its block.
 
 `gregg update` updates the exact executable you invoked. It prepares and
 verifies the replacement before stopping a running client daemon, then stops

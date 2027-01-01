@@ -52,9 +52,10 @@ Identity fields are never empty: Linux treats empty or whitespace-only
 `/proc/sys/kernel/*` and architecture content as absent and falls back to the
 documented defaults (`Linux`, `unknown`), and macOS substitutes non-empty
 fallbacks for empty native hostname, OS, kernel, and architecture fields.
-Linux and Windows also fall back to the hostname when the configured display
-name is blank after trimming; Windows trims before clipping so a long
-whitespace prefix cannot consume the 128-byte budget.
+Linux, macOS, Windows, and FreeBSD all fall back to the hostname when the
+configured display name is blank after trimming; Windows and FreeBSD trim
+before clipping so a long whitespace prefix cannot consume the 128-byte
+budget, and FreeBSD also strips NUL bytes.
 
 ### CollectError taxonomy
 

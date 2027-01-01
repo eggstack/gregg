@@ -226,7 +226,10 @@ silently skipping it.
 has the managed `@reboot … daemon run` shape; marker identity is matched
 exactly (no prefix match); an unmarked line is owned only when it is exactly one
 of the rendered command forms, and uninstall removes that exact line too. An
-orphaned or edited marker never swallows the operator's next job.
+orphaned or edited marker never swallows the operator's next job. Unrelated
+lines keep their original LF or CRLF terminators and trailing blank lines
+byte-for-byte through merge and removal; a CRLF-terminated unmarked owned
+command is still recognized and replaced rather than duplicated.
 
 **A crontab is never rewritten from an unverified read.** `crontab -` replaces
 the whole table, so a manager failure must never read as "you have no jobs": only

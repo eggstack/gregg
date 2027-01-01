@@ -487,7 +487,10 @@ gregg
   exactly one of the command forms this target renders, and uninstall removes
   that exact unmarked line too. Scanning forward to a blank line instead would
   eat whatever the operator appended after it with `crontab -e` — silent,
-  unrecoverable loss of a job Gregg never owned.
+  unrecoverable loss of a job Gregg never owned. Unrelated lines keep their
+  original LF or CRLF terminators and trailing blank lines byte-for-byte
+  through merge and removal, while a CRLF-terminated unmarked owned command is
+  still recognized and replaced rather than duplicated.
   A crontab is also **never rewritten from an unverified read**: `crontab -`
   replaces the whole table, so a manager failure must not be mistaken for "you
   have no jobs". A timeout, a spawn failure, or output that is not valid UTF-8

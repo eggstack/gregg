@@ -164,6 +164,22 @@ fn identity_fields_are_nonempty() {
 }
 
 #[test]
+fn display_name_is_trimmed_and_blank_falls_back_to_hostname() {
+    let mock = MockFreeBsdSource::success();
+    let collector =
+        FreeBsdCollector::with_source(mock, Some("  configured  ")).expect("constructs");
+    let identity = collector.identity().expect("identity");
+    assert_eq!(identity.name, "configured");
+
+    let mock = MockFreeBsdSource::success();
+    let collector = FreeBsdCollector::with_source(mock, Some("   \t ")).expect("constructs");
+    let identity = collector.identity().expect("identity");
+    assert_eq!(identity.name, identity.hostname);
+    assert_ne!(identity.name, "unknown");
+    assert!(!identity.name.is_empty());
+}
+
+#[test]
 fn optional_failures_preserve_core_sample() {
     let mut mock = MockFreeBsdSource::success();
     mock.auto_increment_cpu = true;

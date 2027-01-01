@@ -189,6 +189,9 @@ cache preparation falls back to request-time serialization without panic.
   and fallback derivations, so a file appearing between calls cannot flip the
   canonical/lexical branch and a differing `cwd` cannot produce two `<id>`
   values for one spelling.
+- The fallback control path is fixed under `/tmp`, never derived from
+  `TMPDIR`, so a service-managed daemon (which may run without `TMPDIR`) and
+  an operator's `greggd stop` in a different environment always agree.
 - Sockets are bound at their final path with the kernel's exclusive `bind`,
   then set to `0600` and verified; a concurrent creator can make the candidate
   fail but cannot be displaced by a rename. A failed `chmod` discards it.
