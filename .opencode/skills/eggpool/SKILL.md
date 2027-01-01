@@ -53,7 +53,7 @@ gregg eggpool remove <host>
 
 ## Client
 
-- Dedicated `eggfetch-core` client (lean `standard-http1` 0.2 + Rustls: redirect following not compiled, two idle per host, explicit whole-request deadline with absolute `total` through response-body EOF, no retry); the crate also enables the empty `advanced-routing` flag for pinned resolved addresses on zoned IPv6 metrics/cron targets, but EggPool itself has no zone-ID support
+- Dedicated `eggfetch-core` client (lean `standard-http1` 0.5 + Rustls: redirect following not compiled, two idle per host, explicit whole-request deadline with absolute `total` through response-body EOF, no retry); the crate also enables the empty `advanced-routing` flag for pinned resolved addresses on zoned IPv6 metrics/cron targets, but EggPool itself has no zone-ID support
 - Two independent read-only planes:
   - summary: `GET /api/stats/summary?period=...` with a per-request 16 KiB cap
   - health: `GET /api/status` (Plan 152) with a per-request 1 MiB cap, the same

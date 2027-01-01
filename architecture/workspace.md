@@ -356,6 +356,17 @@ service-management) are untouched. `Cargo.lock` is intentionally
 re-resolved under the new floor and all `--locked` repository/install
 paths remain valid.
 
+### EggFetch 0.5 registry adoption
+
+The root and independent GUI lockfiles resolve published
+`eggfetch-core 0.5.0`. The declared feature-minimal client profile remains
+`standard-http1` + `tls-rustls` + `advanced-routing`, defaults disabled.
+This is a registry-version update, not activation of 0.5's default hybrid
+PQC provider, native roots, HTTP/3, retry, redirect or proxy features.
+The ring/WebPKI trust path, pinned resolved addresses, independent
+monitoring clients and existing HTTP/1 behavior remain the intended
+contract. The separate SNI host does not depend on EggFetch.
+
 ### Dependency dispositions (Plan 190, eggfetch `advanced-routing`)
 
 Plan 190 enables `eggfetch-core 0.2`'s `advanced-routing` feature in
@@ -369,8 +380,8 @@ is added, and redirect/retry/Basic/proxy/json/tracing features stay off. Plans
 
 ### Dependency dispositions (Plan 147, eggfetch 0.2 patch refresh)
 
-`Cargo.lock` now resolves published `eggfetch-core 0.2.2` while
-`crates/gregg/Cargo.toml` keeps the lean `version = "0.2"`,
+At Plan 147 closure, `Cargo.lock` resolved published `eggfetch-core 0.2.2` while
+`crates/gregg/Cargo.toml` kept the lean `version = "0.2"`,
 `default-features = false`, `standard-http1` + `tls-rustls` contract. The
 lockfile diff is one package version; three shared `windows-sys` requirement
 edges re-resolved between already-present versions and no package was added
