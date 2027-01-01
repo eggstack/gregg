@@ -1,6 +1,6 @@
 # Plan 202: cycle 11 repository bug audit corrective pass
 
-Status: in progress.
+Status: complete.
 
 Depends on: baseline `6fde4a1` (main, Plan 201 closure).
 This is the eleventh cycle of the repeated "interrogate the repo for bugs, write
@@ -97,3 +97,79 @@ existing `gregg-host` drives normalization test. `bugs.md` is deleted before
 commit. Commit and push after all gates pass; record native CI/Windows/macOS
 limits truthfully in the closure and close this plan in the follow-up closure
 commit.
+
+## Closure record
+
+Implementation commit: `7acc4eacd878a5f5643a2d005a302f2c5838ff07` (`7acc4ea`,
+`fix: close cycle-11 repository audit findings`).
+
+All 3 confirmed cycle-11 findings from the deleted `bugs.md` are fixed:
+
+- `apps/gregg-gui/src/model.rs`, `main.rs`, `ui/main.slint`: `CronJobRow` and
+  the Slint `JobRow` carry an exact remote job-name identity alongside the
+  bounded display label; `job-selected`, `Selection::cron_job`,
+  `CronDesired.job`, record lookup, and `JobRow.selected` all use the exact
+  name. Tests cover a long job retaining its records and same-prefix jobs
+  keeping distinct identities and selection.
+- `crates/greggd/src/scheduler.rs`: `Engine::next_deadline` no longer takes or
+  checks `slot_available`; a future pending load-retry instant is always a wake
+  deadline even while another job holds the single child slot, while the
+  `retry_at > now` guard still skips an elapsed retry to prevent spinning. The
+  deterministic busy-slot test proves the future retry deadline, the still-
+  blocking gate advancing the retry, and the recovered gate publishing
+  `waiting_for_slot` with the observed reading and no retry countdown.
+- `crates/gregg-host/README.md`: shared normalization is documented as
+  deduplicating exact drive names (never trimming), matching `drives.rs`, v2
+  validation, and exact disk-I/O association; the existing
+  `normalization_keeps_exact_distinct_names` test locks the behavior.
+- Documentation and skills updated: `CHANGELOG.md`, `README.md`,
+  `plans/README.md`, `AGENTS.md`, `apps/gregg-gui/README.md`,
+  `docs/client.md`, `docs/daemon.md`, `architecture/gregg-client.md`,
+  `architecture/greggd-daemon.md`, and the `gregg-client`/`greggd-daemon`
+  skills.
+
+### Verification (closure tree)
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (gregg lib
+  1097 passed / 2 ignored, gregg main 11, gregg lock_helper 0, gregg-host 65,
+  gregg-protocol 132 + 62 integration, gregg-update 60, greggd lib 612, greggd
+  main 3, installer rerun / linux collector / schedule validation 1 each,
+  windows_smoke 0; 2,045 passed, 0 failed, 2 ignored). Focused scheduler suite:
+  33 passed.
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh scripts/check-gui.sh
+  apps/gregg-gui/native/linux-tray.sh scripts/release-check-assets.sh
+  scripts/release-preflight.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=130 fail=0`.
+- `bash scripts/test-verify-installed-daemon.sh` — passed (fake-daemon path;
+  real-daemon path skipped without `GREGGD_BINARY`).
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 50 tests
+  passed.
+- `cargo fmt --manifest-path apps/gregg-gui/Cargo.toml -- --check` and
+  `cargo fmt --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml --
+  --check` — passed.
+- `cargo clippy --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml
+  --all-targets -- -D warnings` — passed; `cargo test --manifest-path
+  apps/gregg-gui/native/sni-host/Cargo.toml` — 1 test passed.
+- `PATH="/tmp/gregg-pkgshim/bin:$PATH" ./scripts/check-gui.sh` — passed (fmt,
+  Clippy `-D warnings`, 219 GUI tests, release build 17,309,840 bytes, and the
+  Linux-guarded `sni-host` checks with 1 test passed). The local host has
+  `libfontconfig.so.1` but lacks the `pkg-config` binary and fontconfig
+  development headers, so the script ran with the recorded temporary local
+  `pkg-config` shim in `PATH`; CI installs `pkg-config` and
+  `libfontconfig1-dev` normally.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`; Windows, macOS, and FreeBSD cfg-gated paths were
+source-verified only — native CI remains authority. The host lacks `shellcheck`,
+`pytest`, `pwsh`, and a systemd bus, so shellcheck, pytest, PowerShell
+execution, live systemd checks, and Windows `smoke-windows.ps1` structural
+assertions were not run locally (the Python tests ran through `unittest`).
+`bugs.md` remains deleted.
