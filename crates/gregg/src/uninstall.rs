@@ -1531,7 +1531,7 @@ mod lifecycle_tests {
             "quiesce_for_update must report whether it actually stopped a daemon"
         );
         assert!(
-            quiesce_body.contains("daemon::stop(&identity, version)"),
+            quiesce_body.contains("daemon::stop_with_endpoint(&identity, version)"),
             "quiesce_for_update must stop the identified daemon under the launch lock"
         );
     }

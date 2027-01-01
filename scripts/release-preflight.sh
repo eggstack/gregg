@@ -20,22 +20,25 @@ INPUT_TAG=""
 CHECK_REGISTRY=0
 SKIP_GIT_CHECKS=0
 
+# Value-taking options accept an explicit empty argument: the release workflow
+# always passes `--input-tag "${DISPATCH_TAG}"`, which is empty on tag-push
+# events. Only a missing following token is an error.
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tag)
-      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+      if [[ $# -lt 2 ]]; then
         echo "error: --tag requires a value" >&2
         exit 1
       fi
       TAG="$2"; shift 2 ;;
     --github-ref)
-      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+      if [[ $# -lt 2 ]]; then
         echo "error: --github-ref requires a value" >&2
         exit 1
       fi
       GITHUB_REF="$2"; shift 2 ;;
     --input-tag)
-      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+      if [[ $# -lt 2 ]]; then
         echo "error: --input-tag requires a value" >&2
         exit 1
       fi

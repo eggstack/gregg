@@ -93,7 +93,10 @@ reads no config file and opens no network connection.
   `stop` identify their target without a PID file. An owned protocol mismatch
   reports `VersionMismatch` with the answering endpoint; `daemon stop`
   reconnects at the daemon's protocol version and re-verifies `Hello.daemon_id`
-  before sending shutdown. `daemon status` reports compatible and owned
+  before sending shutdown. After acknowledgement, stop and launch's post-stop
+  wait observe only that answering endpoint — never every candidate — so a
+  stale socket at an unused fallback cannot fail stop or consume the rotation
+  timeout. `daemon status` reports compatible and owned
   mismatched daemons as running, definite absence as not running, and every
   uncertain or foreign outcome as an error; the CLI exits 0 when running, 4
   (`ExitCode::NotFound`) for definite absence via `DaemonAbsent`, and 6

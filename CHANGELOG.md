@@ -13,6 +13,15 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-15 correctness fixes (Plan 207):** `gregg daemon
+  stop` and the launch/update quiesce waits now observe only the candidate
+  endpoint that actually answered the handshake, so a stale unconnected socket
+  at an unused alternate candidate cannot turn a successful stop into a false
+  "still listening" failure or make restart/update wait out the full rotation
+  timeout; and `scripts/release-preflight.sh` accepts the release workflow's
+  explicit empty `--input-tag ""` on tag pushes while still rejecting a
+  value-taking option with no following argument.
+
 - **Repository audit cycle-14 correctness fixes (Plan 205):** the `gregg`
   frontend keeps exact remote cron job names as selection, intent, and history
   identity while escaping only the rendered job rows/header (so names with

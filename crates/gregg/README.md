@@ -62,7 +62,9 @@ uncertain (a foreign peer, timeout, disconnect, malformed frame, or
 permission-denied connect); the bootstrap installers fail closed on an
 uncertain probe rather than replacing a binary behind a possibly running
 daemon. `gregg daemon stop` handles an owned older-protocol daemon across the
-mismatch while refusing another config's daemon. It does not
+mismatch while refusing another config's daemon, and waits only on the endpoint
+that actually answered so a stale socket at an unused fallback cannot make a
+successful stop or restart report failure. It does not
 fall back to polling directly if it cannot connect. `gregg daemon startup
 install` registers the per-user startup entry and exits nonzero with manual
 instructions if registration fails; `gregg daemon startup instructions` prints

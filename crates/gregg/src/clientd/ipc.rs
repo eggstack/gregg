@@ -902,10 +902,12 @@ mod imp {
         let _ = std::fs::remove_file(path);
     }
 
-    /// True while a daemon is still holding this endpoint.
+    /// True while this endpoint's socket path still exists.
     ///
-    /// A socket file outlives a crashed daemon, so its presence is the honest
-    /// answer to "is anything still bound here".
+    /// A socket file outlives a crashed daemon, so a stale path can remain at
+    /// an unused candidate. Callers waiting for a specific daemon's shutdown
+    /// must probe the endpoint that actually answered the handshake rather
+    /// than every candidate.
     pub fn endpoint_is_live(path: &Path) -> bool {
         path.exists()
     }

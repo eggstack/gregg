@@ -299,7 +299,9 @@ Release-only workflow (`.github/workflows/release-binaries.yml`) runs only on
 - mandatory preflight via `scripts/release-preflight.sh`: workspace/member
   version equality (including the `gregg-update`/`gregg-host` internal dependencies),
   tag points at HEAD, clean checkout, crates.io visibility for
-  `gregg-protocol`/`gregg-update`/`gregg-host`/`gregg`/`greggd`;
+  `gregg-protocol`/`gregg-update`/`gregg-host`/`gregg`/`greggd`; value-taking
+  options accept an explicit empty argument (the workflow always passes an
+  empty `--input-tag` on tag pushes) while still rejecting a missing argument;
 - five jobs (Linux x86_64/aarch64 with glibc 2.17 via `cargo-zigbuild` + Zig
   installed by `scripts/release-install-zig.sh`, macOS Intel/ARM64 native,
   Windows x86_64 native) each build both binaries, run `version`/`--help`,

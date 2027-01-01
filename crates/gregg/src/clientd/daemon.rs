@@ -1700,6 +1700,19 @@ pub async fn status(identity: &ClientDaemonIdentity) -> Result<DaemonStatus, Att
 /// daemon's own protocol version so the stop request can be delivered, and its
 /// identity is re-verified on that handshake.
 pub async fn stop(identity: &ClientDaemonIdentity, version: &str) -> Result<(), AttachError> {
+    stop_with_endpoint(identity, version).await.map(|_| ())
+}
+
+/// Stop the matching client daemon and return the candidate endpoint that
+/// actually answered and is now gone.
+///
+/// Launch waits on this returned endpoint instead of re-probing every
+/// candidate: a stale socket file at an unused alternate location must not be
+/// mistaken for the stopped daemon.
+pub(crate) async fn stop_with_endpoint(
+    identity: &ClientDaemonIdentity,
+    version: &str,
+) -> Result<PathBuf, AttachError> {
     let attachment = match attach_attempt(identity, version).await {
         AttachAttempt::Ready(attachment) => attachment,
         AttachAttempt::Mismatch {
@@ -1707,7 +1720,9 @@ pub async fn stop(identity: &ClientDaemonIdentity, version: &str) -> Result<(), 
         } => stop_attachment_after_mismatch(identity, version, daemon, &endpoint).await?,
         AttachAttempt::Failed { error, .. } => return Err(error),
     };
-    request_shutdown(identity, attachment).await
+    let endpoint = attachment.endpoint.clone();
+    request_shutdown(attachment).await?;
+    Ok(endpoint)
 }
 
 /// Reconnect at the daemon's announced protocol version and require a matching
@@ -1727,12 +1742,9 @@ async fn stop_attachment_after_mismatch(
     }
 }
 
-/// Send `Shutdown` over an identified attachment and wait for the endpoint to
-/// go away.
-async fn request_shutdown(
-    identity: &ClientDaemonIdentity,
-    mut attachment: Attachment,
-) -> Result<(), AttachError> {
+/// Send `Shutdown` over an identified attachment and wait for the endpoint
+/// that answered to go away.
+async fn request_shutdown(mut attachment: Attachment) -> Result<(), AttachError> {
     attachment
         .frontend
         .request_shutdown(1)
@@ -1781,15 +1793,13 @@ async fn request_shutdown(
         }
     }?;
 
-    // Wait for the endpoint to go away. Returning on the acknowledgement alone
-    // would report success for a daemon that is still unwinding, and the very
-    // next command would find it still listening.
+    // Wait for the endpoint that answered to go away. Returning on the
+    // acknowledgement alone would report success for a daemon that is still
+    // unwinding, and the very next command would find it still listening.
+    // Checking every candidate instead would let a stale socket file at an
+    // unused alternate location turn a successful stop into a false failure.
     for _ in 0..200 {
-        if identity
-            .candidates()
-            .iter()
-            .all(|path| !ipc::endpoint_is_live(path))
-        {
+        if !ipc::endpoint_is_live(&attachment.endpoint) {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3798,6 +3808,59 @@ mod tests {
             !dir.socket_path().exists(),
             "the endpoint must be unlinked on an orderly exit"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_waits_only_for_the_endpoint_that_answered() {
+        struct RemoveFile(std::path::PathBuf);
+        impl Drop for RemoveFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let dir = TempDir::new("stop-stale-candidate");
+        let running = Running::start(&dir, write_empty_config(&dir));
+        running.ready().await;
+
+        let candidates = running.identity.candidates();
+        assert!(
+            candidates.len() >= 2,
+            "expected a primary and fallback candidate: {candidates:?}"
+        );
+        let answered = candidates[0].clone();
+        let stale_candidate = candidates[1].clone();
+        assert!(
+            ipc::endpoint_is_live(&answered),
+            "the daemon must bind the primary candidate in this test"
+        );
+        let _ = std::fs::remove_file(&stale_candidate);
+        let stale = std::os::unix::net::UnixListener::bind(&stale_candidate)
+            .expect("binds a stale alternate socket");
+        drop(stale);
+        assert!(
+            ipc::endpoint_is_live(&stale_candidate),
+            "the stale socket file must still exist"
+        );
+        let _cleanup = RemoveFile(stale_candidate.clone());
+
+        let started = std::time::Instant::now();
+        stop(&running.identity, "test")
+            .await
+            .expect("a stale alternate candidate must not fail a successful stop");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stop must only observe the answered endpoint: {elapsed:?}"
+        );
+        assert!(!ipc::endpoint_is_live(&answered));
+        assert!(
+            ipc::endpoint_is_live(&stale_candidate),
+            "the stale socket is not the stopped daemon's to remove"
+        );
+        running.shutdown().await;
     }
 
     #[tokio::test]

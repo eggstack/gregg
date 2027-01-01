@@ -1483,6 +1483,30 @@ else
 fi
 
 reset_preflight_tree
+PF_VERSION="$(awk '
+  /^\[workspace\.package\][[:space:]]*$/ { in_package=1; next }
+  in_package && /^\[/ { exit }
+  in_package && /^[[:space:]]*version[[:space:]]*=/ {
+    if (match($0, /"[^"]+"/)) {
+      print substr($0, RSTART + 1, RLENGTH - 2)
+      exit
+    }
+  }
+' "${PF_DIR}/Cargo.toml")"
+set +e
+PF_OUT="$(cd "${PF_DIR}" && bash scripts/release-preflight.sh \
+  --github-ref "refs/tags/v${PF_VERSION}" \
+  --input-tag "" \
+  --skip-git-checks 2>&1)"
+PF_STATUS=$?
+set -e
+if [[ $PF_STATUS -eq 0 && "${PF_OUT}" == *"Derived TAG=v${PF_VERSION} VERSION=${PF_VERSION}"* && "${PF_OUT}" == *"Release preflight OK"* ]]; then
+  ok "release preflight accepts an explicit empty dispatch tag from the workflow"
+else
+  fail "release preflight empty dispatch tag (status=$PF_STATUS, out=$PF_OUT)"
+fi
+
+reset_preflight_tree
 sed 's/^version\.workspace = true$/version.workspace = true # inherited/' \
   "${PF_DIR}/crates/gregg-protocol/Cargo.toml" > "${PF_DIR}/crates/gregg-protocol/Cargo.toml.tmp"
 mv "${PF_DIR}/crates/gregg-protocol/Cargo.toml.tmp" "${PF_DIR}/crates/gregg-protocol/Cargo.toml"

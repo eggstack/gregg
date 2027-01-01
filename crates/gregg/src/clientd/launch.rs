@@ -426,28 +426,30 @@ fn classify(error: &AttachError) -> Classification {
 /// name matching, no PID scanning, and no signal sent to an unverified
 /// process.
 async fn rotate(identity: &ClientDaemonIdentity, version: &str) -> Result<(), EnsureError> {
-    daemon::stop(identity, version)
+    let endpoint = daemon::stop_with_endpoint(identity, version)
         .await
         .map_err(EnsureError::Transport)?;
-    wait_gone(identity, ROTATE_STOP_TIMEOUT).await;
+    wait_gone(&endpoint, ROTATE_STOP_TIMEOUT).await;
     Ok(())
 }
 
-/// Wait, bounded, for the endpoint to stop being served.
+/// Wait, bounded, for the endpoint that answered the stop to stop being
+/// served.
+///
+/// Only that returned endpoint is probed: an alternate candidate can hold a
+/// stale socket file left by an older crashed daemon, and scanning every
+/// candidate would wait out the whole timeout for a daemon that is already
+/// gone.
 ///
 /// [`crate::clientd::ipc::endpoint_is_live`] rather than `Path::exists()`: a
 /// Windows named pipe is never a filesystem entry, so a plain existence check
 /// answers "no" for a daemon that is still running and this would return on its
 /// first iteration, handing the caller a daemon that has not finished
 /// unwinding. That is the same hazard the helper's own documentation calls out.
-async fn wait_gone(identity: &ClientDaemonIdentity, timeout: Duration) {
+async fn wait_gone(endpoint: &Path, timeout: Duration) {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        if !identity
-            .candidates()
-            .iter()
-            .any(|candidate| crate::clientd::ipc::endpoint_is_live(candidate))
-        {
+        if !crate::clientd::ipc::endpoint_is_live(endpoint) {
             return;
         }
         tokio::time::sleep(READY_POLL_INTERVAL).await;
@@ -880,10 +882,10 @@ pub async fn quiesce_for_update(store: &ConfigStore) -> Result<UpdateQuiesce, En
     let lock = acquire_launch_lock(&identity).await?;
     let stopped_running = daemon::status(&identity).await?.running;
     if stopped_running {
-        daemon::stop(&identity, version)
+        let endpoint = daemon::stop_with_endpoint(&identity, version)
             .await
             .map_err(EnsureError::Transport)?;
-        wait_gone(&identity, ROTATE_STOP_TIMEOUT).await;
+        wait_gone(&endpoint, ROTATE_STOP_TIMEOUT).await;
     }
     Ok(UpdateQuiesce {
         lock,
@@ -1378,6 +1380,82 @@ mod tests {
                     .expect("status")
                     .running,
                 "the stopped daemon must be gone before replacement"
+            );
+            drop(quiesced);
+
+            cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(10), daemon_task).await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quiescing_a_running_daemon_ignores_a_stale_alternate_candidate() {
+        struct RemoveFile(PathBuf);
+        impl Drop for RemoveFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let dir = TempDir::new("quiesce-stale-candidate");
+        let store = store_for(&dir);
+        let identity = ClientDaemonIdentity::for_path(store.path());
+
+        runtime().block_on(async {
+            let cancel = CancellationToken::new();
+            let daemon_task = tokio::spawn(run_daemon(
+                ConfigStore::new(store.path().to_path_buf()),
+                identity.clone(),
+                cancel.clone(),
+            ));
+            let mut ready = false;
+            for _ in 0..400 {
+                if crate::clientd::daemon::status(&identity)
+                    .await
+                    .is_ok_and(|status| status.running)
+                {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(ready, "daemon never became ready");
+
+            let candidates = identity.candidates();
+            assert!(
+                candidates.len() >= 2,
+                "expected a primary and fallback candidate: {candidates:?}"
+            );
+            let answered = candidates[0].clone();
+            let stale_candidate = candidates[1].clone();
+            assert!(
+                crate::clientd::ipc::endpoint_is_live(&answered),
+                "the daemon must bind the primary candidate in this test"
+            );
+            let _ = std::fs::remove_file(&stale_candidate);
+            let stale = std::os::unix::net::UnixListener::bind(&stale_candidate)
+                .expect("binds a stale alternate socket");
+            drop(stale);
+            let _cleanup = RemoveFile(stale_candidate.clone());
+
+            let started = std::time::Instant::now();
+            let quiesced = quiesce_for_update(&store)
+                .await
+                .expect("a stale alternate candidate must not fail quiesce");
+            let elapsed = started.elapsed();
+            assert!(
+                quiesced.stopped_running(),
+                "a daemon running at quiesce time must be reported stopped"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "quiesce must not wait out ROTATE_STOP_TIMEOUT for a stale candidate: {elapsed:?}"
+            );
+            assert!(!crate::clientd::ipc::endpoint_is_live(&answered));
+            assert!(
+                crate::clientd::ipc::endpoint_is_live(&stale_candidate),
+                "the stale socket is not the stopped daemon's to remove"
             );
             drop(quiesced);
 

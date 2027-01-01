@@ -164,7 +164,10 @@ Frontend B ─┴─────────────────────
   `daemon::stop` stops a positively identified owned daemon even when the
   first handshake disagrees on protocol: it reconnects to that endpoint at the
   daemon's protocol version, re-verifies `Hello.daemon_id`, sends
-  `Shutdown`, and requires the endpoint to release.
+  `Shutdown`, and requires the endpoint to release. That wait observes only
+  the answered candidate endpoint, never every candidate path: a stale socket
+  file at an unused alternate location must not make a successful stop report
+  still listening or make launch/update quiesce wait out the rotation timeout.
 - **Fan-out.** `watch`, not a queue: a frontend that cannot keep up observes a
   newer generation and skips the ones it missed, which is safe because every
   document is complete. Each document is serialized **once** and every frontend
@@ -439,7 +442,10 @@ gregg
   be a worse failure than an error message. Waiting for the old daemon to release
   the endpoint asks the transport, never the filesystem: a Windows named pipe is
   never a path that exists, so a path-existence check reports the endpoint as
-  already free and the replacement races a daemon that is still unwinding.
+  already free and the replacement races a daemon that is still unwinding. It
+  waits only on the endpoint that answered the stop — not every candidate,
+  which would let a stale alternate socket file consume the full rotation
+  timeout.
   After a successful rotation the launcher spawns a fresh daemon and confirms
   readiness **under the same lock**; attaching to the endpoint it just stopped
   would fail, and releasing the lock before the spawn would let a second launcher

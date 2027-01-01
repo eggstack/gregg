@@ -98,7 +98,10 @@ protocol. It exits `4` when no daemon is running (definite absence) and `6`
 when the probe cannot determine the state (a foreign peer, handshake timeout,
 disconnect, malformed frame, or permission-denied connect). `gregg daemon stop`
 also stops an owned daemon across a local-protocol mismatch, but refuses a
-daemon that belongs to another config. The bootstrap installers treat an
+daemon that belongs to another config. It waits for shutdown only on the
+endpoint that actually answered, so a stale socket file left at an unused
+fallback location cannot make a successful stop or restart report failure. The
+bootstrap installers treat an
 uncertain status probe as fail-closed: they abort without replacing the binary
 and print the status exit and retry command.
 
