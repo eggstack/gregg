@@ -37,7 +37,7 @@ greggd configprint
 a configuration file. The default config paths and service setup are described
 in the [daemon guide](https://github.com/eggstack/gregg/blob/main/docs/daemon.md).
 
-For automatic startup on Unix, use `greggd startup install`; cron startup preserves unrelated entries and reports a non-UTF-8 crontab instead of rewriting it. On Windows, the
+For automatic startup on Unix, use `greggd startup install`; cron startup preserves unrelated entries byte-for-byte (including CRLF line terminators) and reports a non-UTF-8 crontab instead of rewriting it. On Windows, the
 PowerShell installer registers the service when run as Administrator. The
 Windows `greggd startup install` command reports service state but does not
 create the registration.

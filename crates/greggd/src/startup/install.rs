@@ -745,13 +745,21 @@ fn restart_cron_direct(exe: &Path, config_path: &Path, explicit: bool) -> Result
                     ));
                 }
                 _ => {
-                    if let Some(status) = child.try_wait().map_err(|source| InstallError::Io {
-                        path: PathBuf::from("greggd run"),
-                        source,
-                    })? {
-                        return Err(InstallError::Other(format!(
-                            "greggd restart child exited before readiness: {status}"
-                        )));
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            return Err(InstallError::Other(format!(
+                                "greggd restart child exited before readiness: {status}"
+                            )));
+                        }
+                        Ok(None) => {}
+                        Err(source) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(InstallError::Io {
+                                path: PathBuf::from("greggd run"),
+                                source,
+                            });
+                        }
                     }
                     thread::sleep(Duration::from_millis(50));
                 }

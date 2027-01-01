@@ -68,9 +68,9 @@ pub(crate) fn run_bounded_command_with_stdin(
     let stderr = child.stderr.take().map(read_pipe);
     let stdin_result = spawn_stdin_writer(&mut child, stdin_data);
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = join_pipe(stdout);
@@ -80,7 +80,17 @@ pub(crate) fn run_bounded_command_with_stdin(
                     format!("{program} timed out after {}s", timeout.as_secs()),
                 ));
             }
-            None => thread::sleep(CHILD_POLL_INTERVAL),
+            Ok(None) => thread::sleep(CHILD_POLL_INTERVAL),
+            Err(error) => {
+                // A failed wait must not bypass the bound: kill and reap the
+                // child, then settle its pipe readers before returning the
+                // original error.
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = join_pipe(stdout);
+                let _ = join_pipe(stderr);
+                return Err(error);
+            }
         }
     };
     let output = Output {

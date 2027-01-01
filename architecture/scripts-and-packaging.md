@@ -308,7 +308,9 @@ Release-only workflow (`.github/workflows/release-binaries.yml`) runs only on
 - assemble job validates the ten executables + ten `.sha256` stable names
   via `scripts/release-check-assets.sh` (derived from the single
   `scripts/release-targets.txt` table, which the `gregg-update` drift test
-  also checks against the Rust updater constants), checks `install.sh`
+  also checks against the Rust updater constants; the staged directory must
+  contain exactly that set, with any unexpected entry rejected because the
+  workflow uploads `dist/*`), checks `install.sh`
   syntax, and creates/updates a **draft** GitHub Release via `gh`
   (`--clobber` on rerun, hard failure if already published), never calling
   `cargo publish`, `git tag`, or auto-publishing;

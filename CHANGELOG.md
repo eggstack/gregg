@@ -13,6 +13,21 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-12 correctness fixes (Plan 203):** the optional
+  desktop GUI syncs the Slint panel mode and form from Rust state on every
+  render so a dismissed Add/Edit/Detail view reopens clean, and the header
+  drag handler ignores non-left presses; the legacy Linux and macOS installers
+  read only `file -b` descriptions so pathname components cannot trick
+  architecture matching; `scripts/release-check-assets.sh` rejects unexpected
+  entries in the staged directory; the sustained mixed-fleet runner rejects
+  non-finite timing arguments instead of crashing or accepting them; `greggd`
+  startup cleans up the manager child and its pipes on `try_wait` errors,
+  preserves CRLF terminators on unrelated crontab lines during cron block
+  removal and merge, and documents the trimmed 128-character/128-byte
+  display-name contract that the host collectors enforce; and the GUI
+  placement module documentation matches the movable header with no resize
+  grip.
+
 - **Repository audit cycle-11 correctness fixes (Plan 202):** the optional
   desktop GUI selects scheduler jobs, requests their retained history, and
   marks the active row by the exact remote job name while keeping the row's

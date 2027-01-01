@@ -365,7 +365,9 @@ pub fn cron_block_with_config(exe: &Path, config: &Path) -> Result<String, Shell
 /// `croncheck` after the block is preserved. Byte-for-byte preservation of
 /// unrelated lines is the goal.
 pub fn remove_managed_cron_block(crontab: &str) -> String {
-    let lines: Vec<&str> = crontab.lines().collect();
+    // Keep each line's original terminator; unrelated lines must survive
+    // byte-for-byte, including CRLF crontabs.
+    let lines: Vec<&str> = crontab.split_inclusive('\n').collect();
     let mut removed = vec![false; lines.len()];
     for block in scan_cron_blocks(&lines) {
         for slot in &mut removed[block.marker..block.end] {
@@ -401,13 +403,7 @@ pub fn remove_managed_cron_block(crontab: &str) -> String {
         .filter(|(index, _)| !removed[*index])
         .map(|(_, line)| *line)
         .collect();
-    // Reconstruct with trailing newline handling: preserve original's final
-    // newline semantics, but ensure we don't produce spurious blank lines at end.
-    let mut result = out.join("\n");
-    if !crontab.is_empty() && crontab.ends_with('\n') && !result.is_empty() {
-        result.push('\n');
-    }
-    result
+    out.join("")
 }
 
 /// True when this managed block is well-formed and invokes `exe` with the
@@ -428,7 +424,8 @@ fn remove_cron_blocks_with(
     crontab: &str,
     mut should_remove: impl FnMut(&[&str]) -> bool,
 ) -> String {
-    let lines: Vec<&str> = crontab.lines().collect();
+    // Preserve every retained line's original terminator, not just its text.
+    let lines: Vec<&str> = crontab.split_inclusive('\n').collect();
     let blocks = scan_cron_blocks(&lines);
     let mut out: Vec<&str> = Vec::new();
     let mut cursor = 0;
@@ -440,11 +437,7 @@ fn remove_cron_blocks_with(
         cursor = block.end;
     }
     out.extend_from_slice(&lines[cursor..]);
-    let mut result = out.join("\n");
-    if !crontab.is_empty() && crontab.ends_with('\n') && !result.is_empty() {
-        result.push('\n');
-    }
-    result
+    out.join("")
 }
 
 /// Remove only the managed block that names `exe` with the selected config
@@ -964,6 +957,35 @@ mod tests {
             remove_managed_cron_block(&existing),
             expected_remaining,
             "legacy removal must use the same bounded scanner"
+        );
+    }
+
+    #[test]
+    fn crlf_unrelated_lines_survive_removal_and_merge_byte_for_byte() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let cfg = Path::new("/etc/gregg/greggd.toml");
+        let block = cron_block_with_config(exe, cfg).unwrap();
+        let unrelated = "FOO=bar\r\nOTHER=1\r\n";
+        let existing = format!("{unrelated}{block}");
+
+        assert_eq!(
+            remove_managed_cron_block_for_config(&existing, exe, cfg, true),
+            unrelated,
+            "config-scoped removal must keep CRLF terminators on unrelated lines"
+        );
+        assert_eq!(
+            remove_managed_cron_block(&existing),
+            unrelated,
+            "legacy removal must keep CRLF terminators on unrelated lines"
+        );
+
+        let merged = merge_crontab(&existing, &block, exe, cfg, true);
+        assert!(merged.starts_with(unrelated), "{merged:?}");
+        assert_eq!(merged.matches(CRON_MANAGED_MARKER).count(), 1, "{merged:?}");
+        assert_eq!(
+            merge_crontab(&merged, &block, exe, cfg, true),
+            merged,
+            "merging a CRLF table again must stay idempotent"
         );
     }
 

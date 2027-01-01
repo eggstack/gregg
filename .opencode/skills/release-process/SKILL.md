@@ -113,6 +113,9 @@ macOS Intel/ARM64, Windows x86_64), runs `version`/`--help` and a loopback
 `install.ps1`. The workflow creates a draft or `--clobber`-updates an existing
 draft and hard-fails if the release is already published; it never calls
 `cargo publish`, `git tag`, or pushes commits, and never auto-publishes.
+`scripts/release-check-assets.sh` validates that the staged directory contains
+exactly the expected executables and `.sha256` files and rejects any
+unexpected entry, because the workflow uploads `dist/*` wholesale.
 Each `.sha256` asset is exactly one ASCII LF-terminated `<hash>  <asset>`
 line (the workflow uses `[System.IO.File]::WriteAllText`, never
 `Set-Content`, whose CRLF fails `scripts/release-check-assets.sh`), and the

@@ -6,6 +6,8 @@
 # The expected asset set is derived from the single target table, so a
 # target added to the table but missing from the staged directory (or vice
 # versa) fails loudly here instead of shipping a partial draft release.
+# Unexpected entries in the staged directory are rejected because the release
+# workflow uploads dist/* wholesale, which would publish a stray file.
 # Checksum files must contain a lowercase hex digest and the asset name.
 set -euo pipefail
 
@@ -14,6 +16,10 @@ if [[ $# -ne 1 ]]; then
   exit 1
 fi
 DIST="$1"
+if [[ ! -d "$DIST" ]]; then
+  echo "error: staged directory $DIST not found" >&2
+  exit 1
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TARGETS_FILE="$SCRIPT_DIR/release-targets.txt"
@@ -23,7 +29,9 @@ if [[ ! -f "$TARGETS_FILE" ]]; then
 fi
 
 missing=0
+unexpected=0
 checked=0
+expected_files=""
 
 # Validate one checksum file: exactly one line of the form
 # `<64 lowercase hex>  <expected asset>` (a single trailing newline is
@@ -68,6 +76,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     asset="${program}-${target}${suffix}"
     for f in "$asset" "$asset.sha256"; do
       checked=$((checked + 1))
+      expected_files+="$f"$'\n'
       if [[ ! -f "$DIST/$f" ]]; then
         echo "MISSING: $f" >&2
         missing=1
@@ -84,12 +93,28 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   done
 done < "$TARGETS_FILE"
 
+# Every top-level entry in the staged directory must be one of the expected
+# assets or checksum files; the release workflow uploads dist/* wholesale.
+entries="$(find "$DIST" -mindepth 1 -maxdepth 1 -print | LC_ALL=C sort)"
+while IFS= read -r entry; do
+  [[ -z "$entry" ]] && continue
+  name="${entry##*/}"
+  if ! grep -Fxq -- "$name" <<< "$expected_files"; then
+    echo "UNEXPECTED: $name" >&2
+    unexpected=1
+  fi
+done <<< "$entries"
+
 if [[ "$checked" -eq 0 ]]; then
   echo "error: target table produced no expected assets" >&2
   exit 1
 fi
 if [[ "$missing" -ne 0 ]]; then
   echo "error: one or more expected assets missing or malformed" >&2
+  exit 1
+fi
+if [[ "$unexpected" -ne 0 ]]; then
+  echo "error: unexpected entries in $DIST" >&2
   exit 1
 fi
 echo "All expected assets present ($checked files)"

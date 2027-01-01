@@ -80,7 +80,9 @@ arch_preflight() {
     local expected file_out file_arch
     expected="$(host_arch_family "$host_arch")"
     if command -v file >/dev/null 2>&1; then
-        file_out="$(file "$binary" 2>/dev/null || true)"
+        # -b omits the leading pathname so path components cannot be mistaken
+        # for architecture tokens.
+        file_out="$(file -b "$binary" 2>/dev/null || true)"
         file_arch="$(file_arch_family "$file_out")"
     else
         file_out=""
@@ -93,7 +95,7 @@ arch_preflight() {
     if [[ -z "$file_arch" ]]; then
         echo "warning: could not determine binary architecture; continuing" >&2
     elif [[ "$file_arch" != "$expected" ]]; then
-        die "binary architecture ($file_arch from '$file_out') does not match host ($host_arch)"
+        die "binary architecture ($file_arch from '$file_out') for '$binary' does not match host ($host_arch)"
     fi
 }
 

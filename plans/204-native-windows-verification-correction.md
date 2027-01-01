@@ -1,6 +1,8 @@
-# Plan 203 — Native Windows verification correction
+# Plan 204 — Native Windows verification correction
 
-Status: in progress. Baseline `94ebd78d75b384cfd87898607311db5f0e6599d7`.
+Status: in progress. Initial baseline `94ebd78d75b384cfd87898607311db5f0e6599d7`.
+Reconciled onto owner main `1b7630178fd6e56ac5119ce9c65aee08c8adea7c`;
+owner Plan 203 is preserved, and the original test-only scope is unchanged.
 
 The ordinary main run 53079191401 failed native Windows Clippy
 (job 164364627284) and GUI Windows tests (job 164364627703). The
