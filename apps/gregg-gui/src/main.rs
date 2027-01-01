@@ -3177,16 +3177,8 @@ mod tests {
     /// a reattach must not leave the previous daemon's fleet on screen.
     #[test]
     fn a_panel_with_no_document_clears_every_fleet_property() {
-        let source = include_str!("main.rs");
-        let start = source
-            .find("let Some(model) = model else {")
-            .expect("the no-document branch is in render_panel");
-        let end = source[start..]
-            .find("return;\n    };")
-            .expect("the no-document branch returns early")
-            + start;
-        let branch = &source[start..end];
-        for property in [
+        const MARKER: &str = "let Some(model) = model else {";
+        const PROPERTIES: [&str; 13] = [
             "set_hosts(",
             "set_detail_host(",
             "set_detail_sections(",
@@ -3200,12 +3192,43 @@ mod tests {
             "set_pane_box_height(",
             "set_form_height(",
             "resize_panel(",
-        ] {
-            assert!(
-                branch.contains(property),
-                "the no-document branch pushes `{property}`: {branch}"
-            );
+        ];
+
+        fn check(source: &str) -> Result<(), String> {
+            let source = source.replace("\r\n", "\n");
+            let (_, body) = source
+                .split_once(MARKER)
+                .ok_or("the no-document branch is in render_panel")?;
+            let (branch, _) = body
+                .split_once("\n    };")
+                .ok_or("the no-document branch closes")?;
+            let branch = branch
+                .strip_suffix("\n        return;")
+                .ok_or("the no-document branch returns early")?;
+            for property in PROPERTIES {
+                if !branch.contains(property) {
+                    return Err(format!(
+                        "the no-document branch pushes `{property}`: {branch}"
+                    ));
+                }
+            }
+            Ok(())
         }
+
+        let source = include_str!("main.rs").replace("\r\n", "\n");
+        check(&source).expect("LF source clears every fleet property");
+        check(&source.replace('\n', "\r\n")).expect("CRLF source clears every fleet property");
+
+        let (_, body) = source.split_once(MARKER).unwrap();
+        let (branch, _) = body.split_once("\n    };").unwrap();
+        let fixture = format!("{MARKER}{branch}\n    }};");
+        for property in PROPERTIES {
+            let missing = fixture.replace(property, "removed(");
+            assert!(check(&missing).is_err(), "missing {property} must fail");
+            assert!(check(&format!("{missing}\n{property}")).is_err());
+            assert!(check(&missing.replace('\n', "\r\n")).is_err());
+        }
+        assert!(check(&fixture.replace("\n        return;\n    };", "\n    };")).is_err());
     }
 
     /// The local-only callbacks redraw immediately instead of waiting for the

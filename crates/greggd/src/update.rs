@@ -882,12 +882,28 @@ mod tests {
         let cfg = Path::new(r"C:\Program Data\greggd.toml");
         assert_eq!(
             rerun_restart_command(exe, cfg, false),
-            r#"run from an Administrator terminal/PowerShell: & 'C:\Program Files\greggd.exe' restart"#
+            r"run from an Administrator terminal/PowerShell: & 'C:\Program Files\greggd.exe' restart"
         );
         assert_eq!(
             rerun_restart_command(exe, cfg, true),
-            r#"run from an Administrator terminal/PowerShell: & 'C:\Program Files\greggd.exe' restart --config 'C:\Program Data\greggd.toml'"#
+            r"run from an Administrator terminal/PowerShell: & 'C:\Program Files\greggd.exe' --config 'C:\Program Data\greggd.toml' restart"
         );
+    }
+
+    #[test]
+    fn restart_accepts_config_in_either_global_argument_position() {
+        use clap::Parser;
+
+        let exe = r"C:\Program Files\greggd.exe";
+        let config = r"C:\Program Data\greggd.toml";
+        for argv in [
+            [exe, "--config", config, "restart"],
+            [exe, "restart", "--config", config],
+        ] {
+            let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+            assert_eq!(cli.config.as_deref(), Some(Path::new(config)));
+            assert!(matches!(cli.command, crate::cli::Command::Restart));
+        }
     }
 
     #[test]
@@ -1551,12 +1567,9 @@ mod tests {
         let cfg = Path::new(r"C:\Program Data\greggd.toml");
         let hint = windows_update_hint(exe, Some(cfg));
         assert!(hint.contains("Administrator"), "{hint}");
+        assert!(hint.contains(r"& 'C:\Program Files\greggd.exe'"), "{hint}");
         assert!(
-            hint.contains(r#"& 'C:\Program Files\greggd.exe'"#),
-            "{hint}"
-        );
-        assert!(
-            hint.contains(r#"--config 'C:\Program Data\greggd.toml'"#),
+            hint.contains(r"--config 'C:\Program Data\greggd.toml'"),
             "{hint}"
         );
         assert!(hint.ends_with(" update"), "{hint}");
@@ -1566,7 +1579,7 @@ mod tests {
         );
         assert_eq!(
             windows_update_hint(exe, None),
-            r#"run from an Administrator terminal/PowerShell: & 'C:\Program Files\greggd.exe' update"#
+            r"run from an Administrator terminal/PowerShell: & 'C:\Program Files\greggd.exe' update"
         );
     }
 }
