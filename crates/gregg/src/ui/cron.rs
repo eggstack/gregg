@@ -9,7 +9,7 @@ use gregg_protocol::{SchedulerJobStateV2, SchedulerJobV2, SchedulerOutcomeV2};
 
 use crate::clientd::snapshot::SystemCronDto;
 use crate::cron::{CronCapability, CronRecord};
-use crate::sanitize::sanitize;
+use crate::sanitize::{sanitize, sanitize_single_line};
 use crate::state::AppState;
 use crate::ui::bar::render_text_line;
 use crate::ui::text::truncate_width;
@@ -713,11 +713,13 @@ fn plain(label: &str, value: &str) -> String {
     format!("{label}  {value}")
 }
 
-/// Make a remote string inert for cell construction.
+/// Make a one-row remote string inert for cell construction.
 fn inert(text: &str) -> String {
-    // Unbounded: this is escaping, not a viewport decision. The row itself is
-    // clipped to the terminal width by `truncate_width` at the call site.
-    sanitize(text, usize::MAX).text
+    // One-row mode: a newline inside a job name, schedule, or notice is an
+    // anomaly rendered `^J`, never a line split. Unbounded: this is escaping,
+    // not a viewport decision. The row itself is clipped to the terminal width
+    // by `truncate_width` at the call site.
+    sanitize_single_line(text).text
 }
 
 #[cfg(test)]
@@ -1034,6 +1036,33 @@ mod tests {
                 "a control character survived into a job row: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn escaped_job_names_keep_their_records_and_render_inert() {
+        let raw = "back\u{202e}up";
+        let state = state_with_cron(
+            &[(raw, SchedulerJobStateV2::Idle)],
+            raw,
+            vec![record(1, "ran ok", "")],
+        );
+        assert_eq!(state.selected_cron_job(), Some(raw));
+        let rendered = text(&drawn(&state, 120, 10));
+        let escaped = crate::sanitize::sanitize_single_line(raw).text;
+        assert!(rendered.contains(&escaped), "{rendered:?}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+        assert!(rendered.contains("1 most recent"), "{rendered:?}");
+        assert!(rendered.contains("ran ok"), "{rendered:?}");
+        assert!(
+            !rendered.contains("no terminal records yet"),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn one_row_cron_fields_escape_an_embedded_newline_instead_of_splitting() {
+        assert_eq!(inert("a\nb"), "a^Jb");
+        assert_eq!(schedule_label("a\nb"), "a^Jb");
     }
 
     /// A record costs exactly the rows its own output renders as.

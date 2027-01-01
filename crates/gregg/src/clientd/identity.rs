@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Unix `sockaddr_un.sun_path` is 108 bytes including the NUL terminator, so a
 /// socket path must leave room for the whole name. Anything longer is reported
-/// as unbindable and the caller falls back to the system temp directory.
+/// as unbindable and the caller falls back to the fixed `/tmp` directory.
 ///
 /// Windows has no equivalent constraint: the name is a pipe name, not a socket
 /// path, and is bounded only by the fixed digest length below.
@@ -72,12 +72,16 @@ impl ClientDaemonIdentity {
         self.join(self.normalized.parent())
     }
 
-    /// Deterministic fallback under the system temp directory, used when the
+    /// Deterministic fallback under the fixed `/tmp` directory, used when the
     /// config's directory is not writable by the current principal (a shared
-    /// or read-only config location).
+    /// or read-only config location) or the primary path is too long.
+    ///
+    /// Deliberately not `std::env::temp_dir()`: a daemon started by a service
+    /// manager and an operator's CLI can have different `TMPDIR` values, and
+    /// both must still agree on the fallback endpoint and launch lock.
     #[cfg(unix)]
     pub(crate) fn fallback(&self) -> Option<PathBuf> {
-        self.join(Some(std::env::temp_dir().as_path()))
+        self.join(Some(Path::new("/tmp")))
     }
 
     #[cfg(unix)]
@@ -172,7 +176,7 @@ pub fn primary_socket_path(config_path: &Path) -> Option<PathBuf> {
         .next()
 }
 
-/// Deterministic fallback endpoint path under the system temp directory.
+/// Deterministic fallback endpoint path under the fixed `/tmp` directory.
 ///
 /// Windows named pipes have no directory to fall back to — the `\\.\pipe\`
 /// namespace is flat and never unwritable — so this is always `None` there.
@@ -268,10 +272,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_fallback_lives_under_the_temp_directory() {
+    fn the_fallback_lives_under_fixed_tmp() {
+        // Deliberately not `std::env::temp_dir()`: a service-managed daemon and
+        // an operator CLI can have different `TMPDIR` values and must still
+        // agree on the fallback endpoint and launch lock.
         let identity = ClientDaemonIdentity::for_path(Path::new("/tmp/gregg-adjacent/gregg.toml"));
         let fallback = identity.fallback().expect("fallback path");
-        assert_eq!(fallback.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(fallback.parent(), Some(Path::new("/tmp")));
     }
 
     #[cfg(unix)]
@@ -282,9 +289,11 @@ mod tests {
         let long = PathBuf::from(format!("/tmp/{}/gregg.toml", "d".repeat(200)));
         let identity = ClientDaemonIdentity::for_path(&long);
         assert_eq!(identity.primary(), None);
-        // The fallback is short, so one usable candidate always remains.
-        assert!(identity.candidates().len() <= 1);
-        assert_ne!(identity.candidates().len(), 0);
+        // The fallback is short and fixed under /tmp, so one usable candidate
+        // always remains regardless of TMPDIR.
+        let fallback = identity.fallback().expect("fixed fallback remains");
+        assert_eq!(fallback.parent(), Some(Path::new("/tmp")));
+        assert_eq!(identity.candidates(), vec![fallback]);
     }
 
     #[cfg(unix)]

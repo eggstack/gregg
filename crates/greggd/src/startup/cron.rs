@@ -462,9 +462,10 @@ pub fn remove_managed_cron_block_for_config(
 
 /// Merge an existing crontab with a new canonical block idempotently.
 ///
-/// Preserves unrelated entries byte-for-byte where practical, and ensures
-/// exactly one block *for this config* at the end. Any other config's managed
-/// block survives. `existing` may be empty (no crontab).
+/// Preserves unrelated entries byte-for-byte — including each retained line's
+/// LF/CRLF terminator and trailing blank lines — and ensures exactly one block
+/// *for this config* at the end. Any other config's managed block survives.
+/// `existing` may be empty (no crontab).
 ///
 /// Removal is scoped through [`remove_managed_cron_block_for_config`] rather
 /// than by marker, so installing one config's watchdog can never delete
@@ -477,20 +478,15 @@ pub fn merge_crontab(
     explicit: bool,
 ) -> String {
     let stripped = remove_managed_cron_block_for_config(existing, exe, config, explicit);
-    let stripped_trim = stripped.trim_end_matches('\n');
-    if stripped_trim.is_empty() {
-        // No existing content: just the new block.
-        let mut s = new_block.to_string();
-        if !s.ends_with('\n') {
-            s.push('\n');
-        }
-        return s;
+    // Retained lines carry their original terminators, so preserve every
+    // retained byte (including trailing blank lines) and only add the boundary
+    // newline when the remaining content does not end with one.
+    let mut out = stripped;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
     }
-    // Existing content plus exactly one blank separator if needed, then new block.
-    let mut out = String::new();
-    out.push_str(stripped_trim);
-    out.push('\n');
-    // Ensure exactly one newline separation; new_block already starts with marker.
+    // Ensure exactly one block for this config at the end; new_block already
+    // starts with its marker.
     out.push_str(new_block);
     if !out.ends_with('\n') {
         out.push('\n');
@@ -986,6 +982,45 @@ mod tests {
             merge_crontab(&merged, &block, exe, cfg, true),
             merged,
             "merging a CRLF table again must stay idempotent"
+        );
+    }
+
+    #[test]
+    fn trailing_lf_blank_lines_survive_merge_byte_for_byte() {
+        let exe = Path::new("/usr/local/bin/greggd");
+        let cfg = Path::new("/etc/gregg/greggd.toml");
+        let block = cron_block_with_config(exe, cfg).unwrap();
+        let unrelated = "FOO=bar\n\n\n";
+        let existing = format!("{unrelated}{block}");
+
+        assert_eq!(
+            remove_managed_cron_block_for_config(&existing, exe, cfg, true),
+            unrelated,
+            "config-scoped removal keeps trailing LF blank lines"
+        );
+        let merged = merge_crontab(&existing, &block, exe, cfg, true);
+        assert!(
+            merged.starts_with(unrelated),
+            "trailing LF blank lines survive byte-for-byte: {merged:?}"
+        );
+        assert_eq!(merged.matches(CRON_MANAGED_MARKER).count(), 1, "{merged:?}");
+        assert_eq!(
+            merge_crontab(&merged, &block, exe, cfg, true),
+            merged,
+            "merging again must stay byte-idempotent"
+        );
+
+        // A table that is only blank lines still keeps them ahead of the block.
+        let blank_only = "\n\n";
+        let merged_blank = merge_crontab(blank_only, &block, exe, cfg, true);
+        assert!(
+            merged_blank.starts_with(blank_only),
+            "blank-only content is preserved: {merged_blank:?}"
+        );
+        assert_eq!(
+            merge_crontab(&merged_blank, &block, exe, cfg, true),
+            merged_blank,
+            "merging a blank-only table again stays byte-idempotent"
         );
     }
 

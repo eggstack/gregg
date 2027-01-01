@@ -936,19 +936,18 @@ fn clean_snapshot(snapshot: &mut NormalizedSnapshot) {
 
 /// Strip terminal controls from one published scheduler document.
 ///
-/// Job names and schedule strings come from a remote configuration, and record
-/// output is by definition arbitrary program output, so all of it is treated as
-/// hostile. The record text keeps its line structure; only the viewport bound
-/// shortens it, and that happens in the renderer.
+/// Schedule strings and record output are display text and are sanitized here.
+/// Job names are deliberately left exact: they are the selection, intent, and
+/// history identity, so sanitizing them would make the frontend ask the daemon
+/// for a key that does not exist and could collapse two distinct names onto one
+/// selection. The renderer escapes job names locally with its one-row mode.
 fn clean_cron(entry: &mut SystemCronDto) {
     if let Some(summary) = entry.summary.as_mut() {
         for job in &mut summary.jobs {
-            job.name = clean(&job.name);
             job.schedule = clean(&job.schedule);
         }
     }
     for job in &mut entry.history {
-        job.job = clean(&job.job);
         for record in &mut job.records {
             record.record.stdout.text = clean(&record.record.stdout.text);
             record.record.stderr.text = clean(&record.record.stderr.text);
@@ -1414,6 +1413,41 @@ mod cron_intent_tests {
         let document = fleet.to_dto_for(std::time::Instant::now(), 1, 1, &intents);
         let cron = document.cron_for("sys-a").expect("an entry per system");
         assert_eq!(cron.history, Vec::new());
+    }
+
+    /// A remote job name that the sanitizer rewrites must still be the exact
+    /// selection and history identity: the frontend's intent is what the daemon
+    /// looks up in its raw-keyed cache, so sanitizing it at adoption made the
+    /// requested history vanish.
+    #[test]
+    fn an_escaped_job_name_still_round_trips_as_the_history_identity() {
+        let raw = "back\u{202e}up";
+        let fleet = fleet_with_cron(raw, 3);
+
+        let initial = fleet.to_dto(std::time::Instant::now(), 1, 1);
+        let mut app = AppState::from_snapshot(&initial);
+        app.cron_expanded = true;
+        app.repair_cron_selection();
+        assert_eq!(app.cron_job_names(), vec![raw]);
+        assert_eq!(app.selected_cron_job(), Some(raw));
+        assert_eq!(app.cron_job.as_deref(), Some(raw));
+
+        let mut intents = CronIntents::default();
+        intents.set(1, open("sys-a", raw, 5));
+        let document = fleet.to_dto_for(std::time::Instant::now(), 1, 2, &intents);
+        let cron = document.cron_for("sys-a").expect("an entry per system");
+        assert_eq!(cron.history.len(), 1);
+        assert_eq!(cron.history[0].job, raw);
+        assert_eq!(cron.history[0].records.len(), 3);
+
+        let _ = app.adopt_snapshot(&document);
+        let cron = app.selected_cron().expect("selected scheduler state");
+        assert_eq!(cron.job_records(raw).len(), 3);
+        assert_eq!(
+            app.selected_cron_job(),
+            Some(raw),
+            "adoption must not sanitize the identity out from under the selection"
+        );
     }
 
     // --- Actions ---
@@ -2567,8 +2601,9 @@ impl AppState {
         }
         self.last_snapshot_generation = snapshot.generation;
 
-        // Cron arrives through the same document, sanitized at the same single
-        // boundary as the metrics it sits beside.
+        // Cron arrives through the same document; display text is sanitized at
+        // the same single boundary as the metrics it sits beside, while job
+        // names stay exact as selection/history identity for the renderer.
         let mut new_cron = snapshot.cron.clone();
         for entry in &mut new_cron {
             clean_cron(entry);

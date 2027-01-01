@@ -21,7 +21,7 @@ renders a Ratatui-based terminal UI.
 | Module | File | Purpose |
 |--------|------|---------|
 | `main` | `src/main.rs` | Entry point and the TUI event loop (4 `select!` biased arms in source order: shutdown, input events, daemon frames, highlight-deadline timer — input before frames so a flood of state documents cannot starve `Quit`). Reads no config file and opens no network connection; `update` is synchronous, before Tokio |
-| `clientd/identity` | `src/clientd/identity.rs` | Per-config FNV-1a identity of the normalized config path; endpoint candidate paths (config-adjacent primary, temp-dir fallback) |
+| `clientd/identity` | `src/clientd/identity.rs` | Per-config FNV-1a identity of the normalized config path; endpoint candidate paths (config-adjacent primary, fixed `/tmp` fallback on Unix) |
 | `clientd/protocol` | `src/clientd/protocol.rs` | Local IPC wire contract: `PROTOCOL_VERSION`, 8-hex length prefix, `FrontendFrame` / `DaemonRequest`, encode/decode caps. Deliberately **not** in `gregg-protocol` — same binary, same host, version handshake instead of forward compatibility |
 | `clientd/ipc` | `src/clientd/ipc.rs` | Endpoint transport. Unix: `0600` socket (a failed chmod refuses the candidate and removes the file), non-blocking discipline, stale reclamation only when a socket's probe is plain absence (`NotFound`/`ConnectionRefused`; any other error preserves it). Windows: named pipe `\\.\pipe\gregg-client-<id>` with an owner-only SDDL, `PIPE_REJECT_REMOTE_CLIENTS`, and `FILE_FLAG_FIRST_PIPE_INSTANCE` on the listener's first instance; busy connects wait under a bounded `WaitNamedPipeW` retry; abortive clients (`ERROR_OPERATION_ABORTED`/`ERROR_NO_DATA`/`ERROR_PIPE_NOT_CONNECTED`) are transient disconnects; liveness is a `WaitNamedPipeW` probe, never a file check |
 | `clientd/snapshot` | `src/clientd/snapshot.rs` | `FrontendSnapshot` and per-system / EggPool DTOs. Timestamps cross as Unix ms because `Instant` cannot be transported |
@@ -252,7 +252,7 @@ than the two facts below, which are Windows-only and load-bearing.
 `\\.\pipe\` prefix and rejects anything else, and the `\\.\pipe\` namespace is
 flat. So Windows has one endpoint per config, `\\.\pipe\gregg-client-<id>`,
 derived from the identity digest alone: no config-adjacent location to prefer
-and no unwritable temp-directory fallback to reach for. The `sun_path` length
+and no unwritable-directory fallback to reach for. The `sun_path` length
 limit is a Unix constraint and must not suppress a Windows endpoint. Because a
 pipe is not a filesystem entry, "is a daemon still holding this?" is
 `WaitNamedPipeW(name, 0)`, not `path.exists()` — the latter answers "no" for a
@@ -388,11 +388,13 @@ gregg
   never unlinked and is never read as a signal, so a crashed launcher cannot
   leave behind something that makes the next launch believe a daemon is
   starting. There is no PID file and no registry. On Unix the lock sits beside
-  the primary endpoint and falls back to a lock beside the temp-dir endpoint
-  when the config directory cannot hold it (only a non-timeout I/O failure
-  falls back; contention on one path is never split across two); on Windows the
-  endpoint is a `\\.\pipe\` name rather than a filesystem path, so the lock is a
-  per-user temporary file carrying the config identity.
+  the primary endpoint and falls back to a lock beside the fixed `/tmp` endpoint
+  when the config directory cannot hold it or the primary path is too long
+  (only a non-timeout I/O failure falls back; contention on one path is never
+  split across two). The fallback endpoint and lock use fixed `/tmp`, never
+  `TMPDIR`, so a service-managed daemon and an operator CLI agree; on Windows
+  the endpoint is a `\\.\pipe\` name rather than a filesystem path, so the lock
+  is a per-user temporary file carrying the config identity.
 - **The lock wait runs on `spawn_blocking`.** It is a blocking sleep loop, and
   the TUI runs on a current-thread runtime, so waiting inline would starve the
   tasks that make the winner's daemon reach readiness.
@@ -1471,12 +1473,17 @@ daemon; marking it errored would badge every old system in a mixed fleet.
 `ui/cron.rs` takes whatever vertical budget `d` and `n` did not claim, and
 truncates rows from the end in display *cells* — not bytes and not `char` counts,
 which a CJK or emoji job name silently overflows. Every string that becomes a
-cell is passed through `sanitize` immediately before construction, so the
-guarantee is local to the renderer rather than dependent on a distant chokepoint
-staying correct. That includes the diagnostics pane, which renders a config
-reload error verbatim: it is the daemon's config-parser output quoted from a
-local file, so it is remote-shaped text and is escaped when the document is
-adopted, not only where a metrics string is built.
+cell is escaped immediately before construction (`sanitize_single_line` for
+one-row fields such as job rows, selected-job headers, schedules, and notices;
+multi-line `sanitize` for record bodies), so the guarantee is local to the
+renderer rather than dependent on a distant chokepoint staying correct. **Cron
+job names stay exact in `AppState` as the selection, intent, and history
+identity** — sanitizing them at adoption rewrote the key the daemon's raw-keyed
+cache and the published history use — and are escaped only when rendered. That
+includes the diagnostics pane, which renders a config reload error verbatim: it
+is the daemon's config-parser output quoted from a local file, so it is
+remote-shaped text and is escaped when the document is adopted, not only where a
+metrics string is built.
 
 **A newline means two different things, and the sanitizer has two modes for
 them.** `sanitize` treats `\n` as a *separator*, because job stdout and stderr
@@ -1489,7 +1496,10 @@ fuses into an identifier the remote never reported — `/dev/sda1\nroot` renders
 `/dev/sda1root`, a device that does not exist, with no marker that anything was
 lost. `truncate_width` is the chokepoint that applies the one-row mode, because
 every caller builds a single terminal line and that is the last point where the
-field is known to be one row.
+field is known to be one row. The cron renderer also applies it at cell
+construction (`inert`) for job rows, the selected-job header, schedules, and
+notices; cron job names themselves remain exact in stored state as the selection
+and history identity and are escaped only here.
 
 The budget is measured, not estimated. `block_rows` builds the block once, as
 ordered groups, and *both* the requested height (`desired_rows`) and the emitted
@@ -1578,8 +1588,9 @@ The renderer enforces truthfulness rules that are easy to get wrong:
 
 `c` / `Shift-J` / `Shift-K` are the whole key surface. Unshifted `j`/`k` stay
 bound to the system list, so a cron-expanded system does not change what the
-ordinary keys mean. Cron sub-selection is repaired by stable job name whenever
-the selection, the fleet, or the remote's job list changes.
+ordinary keys mean. Cron sub-selection is repaired by the exact remote job name (kept
+unsanitized as the selection/history identity and escaped only at render)
+whenever the selection, the fleet, or the remote's job list changes.
 
 ## Optional tray frontend
 

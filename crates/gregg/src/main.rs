@@ -519,8 +519,8 @@ fn forward_cron_intent(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_document, dispatch_action, forward_eggpool_intent, ControlSink, CronIntentRequest,
-        EggpoolIntentRequest,
+        apply_document, dispatch_action, forward_cron_intent, forward_eggpool_intent, ControlSink,
+        CronIntentRequest, EggpoolIntentRequest,
     };
     use gregg::action;
     use gregg::clientd::frontend::FrontError;
@@ -805,6 +805,32 @@ mod tests {
             *sink.cron_intents.borrow(),
             1,
             "an unchanged open intent is not re-sent"
+        );
+    }
+
+    /// The intent carries the exact remote job name, even when display has to
+    /// escape it: the daemon keys retained history by the raw name.
+    #[test]
+    fn an_escaped_cron_job_name_is_forwarded_verbatim() {
+        let raw = "back\u{202e}up";
+        let mut snapshot = snapshot_with_cron_job();
+        snapshot.cron[0].summary.as_mut().expect("summary").jobs[0].name = raw.to_owned();
+        let mut app_state = AppState::from_snapshot(&snapshot);
+        app_state.cron_expanded = true;
+        assert_eq!(app_state.selected_cron_job(), Some(raw));
+
+        let sink = RefusingSink::accepting();
+        let mut generation = 0_u64;
+        let mut last_cron_intent = None;
+        let _ = forward_cron_intent(&app_state, &sink, &mut generation, &mut last_cron_intent);
+        assert_eq!(*sink.cron_intents.borrow(), 1);
+        assert_eq!(
+            last_cron_intent,
+            Some(CronIntentRequest {
+                system_id: Some("system-0".to_owned()),
+                job: Some(raw.to_owned()),
+                display_history: app_state.cron_display_history,
+            })
         );
     }
 

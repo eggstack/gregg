@@ -54,7 +54,9 @@ IPv6.
 | `Ctrl-R` | Reload the Systems config or refresh the active pane |
 
 The client daemon starts on demand and continues polling after the last TUI
-window closes. `gregg daemon status` exits zero only when this config's daemon
+window closes. On Unix, when the configuration directory cannot hold the primary
+socket or the primary path is too long, the endpoint and launch lock fall back to
+fixed `/tmp` rather than `TMPDIR`. `gregg daemon status` exits zero only when this config's daemon
 is identified as running, `4` for definite absence, and `6` when the probe is
 uncertain (a foreign peer, timeout, disconnect, malformed frame, or
 permission-denied connect); the bootstrap installers fail closed on an

@@ -1457,6 +1457,83 @@ else
   fail "release asset validation unexpected entry (status=$ASSET_STATUS, out=$ASSET_OUT)"
 fi
 
+# --- release-preflight version checks -------------------------------------------------
+
+PF_DIR="${SANDBOX}/preflight"
+reset_preflight_tree() {
+  rm -rf "${PF_DIR}"
+  mkdir -p "${PF_DIR}/scripts"
+  cp "${REPO_ROOT}/scripts/release-preflight.sh" "${PF_DIR}/scripts/release-preflight.sh"
+  cp "${REPO_ROOT}/Cargo.toml" "${PF_DIR}/Cargo.toml"
+  for crate_dir in gregg-protocol gregg-update gregg-host greggd gregg; do
+    mkdir -p "${PF_DIR}/crates/${crate_dir}"
+    cp "${REPO_ROOT}/crates/${crate_dir}/Cargo.toml" "${PF_DIR}/crates/${crate_dir}/Cargo.toml"
+  done
+}
+
+reset_preflight_tree
+set +e
+PF_OUT="$(cd "${PF_DIR}" && bash scripts/release-preflight.sh 2>&1)"
+PF_STATUS=$?
+set -e
+if [[ $PF_STATUS -eq 0 && "${PF_OUT}" == *"Release preflight OK"* ]]; then
+  ok "release preflight accepts the repository manifests"
+else
+  fail "release preflight baseline (status=$PF_STATUS, out=$PF_OUT)"
+fi
+
+reset_preflight_tree
+sed 's/^version\.workspace = true$/version.workspace = true # inherited/' \
+  "${PF_DIR}/crates/gregg-protocol/Cargo.toml" > "${PF_DIR}/crates/gregg-protocol/Cargo.toml.tmp"
+mv "${PF_DIR}/crates/gregg-protocol/Cargo.toml.tmp" "${PF_DIR}/crates/gregg-protocol/Cargo.toml"
+set +e
+PF_OUT="$(cd "${PF_DIR}" && bash scripts/release-preflight.sh 2>&1)"
+PF_STATUS=$?
+set -e
+if [[ $PF_STATUS -eq 0 && "${PF_OUT}" == *"Version consistency OK"* ]]; then
+  ok "release preflight accepts a trailing comment on version.workspace"
+else
+  fail "release preflight trailing comment (status=$PF_STATUS, out=$PF_OUT)"
+fi
+
+reset_preflight_tree
+printf 'gregg-protocol = { path = "../gregg-protocol", version = "0.0.1-wrong" }\n' \
+  >> "${PF_DIR}/crates/greggd/Cargo.toml"
+set +e
+PF_OUT="$(cd "${PF_DIR}" && bash scripts/release-preflight.sh 2>&1)"
+PF_STATUS=$?
+set -e
+if [[ $PF_STATUS -ne 0 && "${PF_OUT}" == *"gregg-protocol"* && "${PF_OUT}" == *"!= workspace"* ]]; then
+  ok "release preflight checks every dependency declaration, not only the first"
+else
+  fail "release preflight duplicate declaration (status=$PF_STATUS, out=$PF_OUT)"
+fi
+
+reset_preflight_tree
+printf 'gregg-protocol = { path = "../gregg-protocol" }\n' \
+  >> "${PF_DIR}/crates/greggd/Cargo.toml"
+set +e
+PF_OUT="$(cd "${PF_DIR}" && bash scripts/release-preflight.sh 2>&1)"
+PF_STATUS=$?
+set -e
+if [[ $PF_STATUS -ne 0 && "${PF_OUT}" == *"has no registry version"* ]]; then
+  ok "release preflight reports a versionless dependency declaration clearly"
+else
+  fail "release preflight versionless declaration (status=$PF_STATUS, out=$PF_OUT)"
+fi
+
+for option in --tag --github-ref --input-tag; do
+  set +e
+  PF_OUT="$(cd "${PF_DIR}" && bash scripts/release-preflight.sh "${option}" 2>&1)"
+  PF_STATUS=$?
+  set -e
+  if [[ $PF_STATUS -ne 0 && "${PF_OUT}" == *"error: ${option} requires a value"* ]]; then
+    ok "release preflight reports a missing value for ${option}"
+  else
+    fail "release preflight missing value for ${option} (status=$PF_STATUS, out=$PF_OUT)"
+  fi
+done
+
 # --- summary -----------------------------------------------------------------------
 
 echo ""

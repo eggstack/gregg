@@ -74,7 +74,7 @@ fleet state, the `EggPool` worker, and the `Ctrl-R` reload boundary. The TUI
 reads no config file and opens no network connection.
 
 - **Identity/endpoint:** FNV-1a of the normalized config path, `0600` Unix
-  socket beside that config (temp-dir fallback; a failed chmod refuses the
+  socket beside that config (fixed `/tmp` fallback on Unix, never `TMPDIR`; a failed chmod refuses the
   candidate and removes the file), Windows named pipe with an owner-only SDDL,
   `PIPE_REJECT_REMOTE_CLIENTS`, and `FILE_FLAG_FIRST_PIPE_INSTANCE` on the
   listener's first instance (a second bind is a live-endpoint error; rotation
@@ -164,9 +164,10 @@ process first.
 
 Never add a PID file or a global daemon registry. The lock file is never unlinked
 and never read as a signal. On Unix it sits beside the primary endpoint and
-falls back beside the temp-dir endpoint only when the config directory cannot
-hold it (a non-timeout I/O failure; contention never splits across two paths);
-on Windows the endpoint is a `\\.\pipe\` name, not a filesystem path, so the lock
+falls back beside the fixed `/tmp` endpoint only when the config directory
+cannot hold it or the primary path is too long (a non-timeout I/O failure;
+contention never splits across two paths; fixed `/tmp`, never `TMPDIR`); on
+Windows the endpoint is a `\\.\pipe\` name, not a filesystem path, so the lock
 is a per-user temporary file named from the config identity.
 
 Only `NotFound` and `ConnectionRefused` are plain absence. Any other `Io`
@@ -869,7 +870,11 @@ Ten rules govern this plane and are easy to break:
 Remote text is inert before it reaches a cell: controls render in `cat -v` caret
 notation rather than being stripped, escaping happens at the `adopt_snapshot`
 chokepoint *and* locally in the renderer, and the line bound in `sanitize` is
-never used to shorten stored data — only the viewport may truncate.
+never used to shorten stored data — only the viewport may truncate. Cron job
+names stay exact in `AppState` as the selection, intent, and history identity
+(never sanitized at adoption) and are escaped only at render with one-row
+`sanitize_single_line` for job rows/header, schedule, and notices; record
+bodies keep multi-line `sanitize`.
 
 The optional source-only tray frontend lives in `apps/gregg-gui` with an independent lock/toolchain. Use the same local client daemon and configuration mutation APIs; never create a second polling plane. Desired-state intents carry monotonic revisions consumed by the bridge worker: EggPool/cron revisions reset on a new attachment for a full republish, the reload revision persists so a delivered reload is not replayed, and a rejected write keeps its undelivered revision. Native GUI CI and visible desktop acceptance are separate gates. Scheduler job rows keep the exact remote job name as selection and history identity while truncating only the display label.
 

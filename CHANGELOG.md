@@ -13,6 +13,18 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Repository audit cycle-14 correctness fixes (Plan 205):** the `gregg`
+  frontend keeps exact remote cron job names as selection, intent, and history
+  identity while escaping only the rendered job rows/header (so names with
+  bidi/Unicode line/control characters still show their retained records and
+  cannot collide after sanitization); the Unix client-daemon fallback socket
+  and launch lock use fixed `/tmp` instead of honoring `TMPDIR` so a
+  service-managed daemon and an operator's CLI agree; `greggd` cron merge
+  preserves trailing LF blank lines byte-for-byte; and
+  `scripts/release-preflight.sh` checks every internal dependency declaration
+  with clear version diagnostics, accepts trailing comments on
+  `version.workspace = true`, and reports value-taking options missing a value.
+
 - **Repository audit cycle-13 correctness fixes (Plan 204):** the `gregg-host`
   FreeBSD backend trims and NUL-strips the configured display name and falls
   back to the hostname when it is blank, matching the other collectors; the

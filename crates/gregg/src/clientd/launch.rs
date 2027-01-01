@@ -52,17 +52,20 @@ pub fn launch_lock_path(identity: &ClientDaemonIdentity) -> PathBuf {
     }
     #[cfg(not(windows))]
     {
+        // The first endpoint candidate is either the config-adjacent socket or
+        // the fixed `/tmp` fallback, so the lock always sits beside the
+        // endpoint this daemon will actually use.
         let primary = identity.candidates().first().cloned().unwrap_or_default();
         primary.with_extension("launch.lock")
     }
 }
 
-/// Fallback launch-lock path under the system temp directory.
+/// Fallback launch-lock path under the fixed `/tmp` directory.
 ///
 /// Mirrors the endpoint fallback: a config beside an unwritable or non-directory
-/// location can still host a client daemon in temp, so its launch lock must live
-/// where that daemon's endpoint does. Windows uses one temp-dir lock path
-/// already, so there is no second location.
+/// location can still host a client daemon in fixed `/tmp`, so its launch lock
+/// must live where that daemon's endpoint does. Windows uses one per-user
+/// temp-dir lock path already, so there is no second location.
 #[cfg(unix)]
 fn fallback_launch_lock_path(identity: &ClientDaemonIdentity) -> Option<PathBuf> {
     identity
@@ -1070,7 +1073,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_unwritable_config_directory_falls_back_to_the_temp_launch_lock() {
+    fn an_unwritable_config_directory_falls_back_to_the_fixed_tmp_launch_lock() {
         let dir = TempDir::new("lockfb");
         // The config's parent is a regular file, so the primary lock beside it
         // cannot be created. The endpoint already has a temp fallback for this
@@ -1082,6 +1085,11 @@ mod tests {
         let primary = launch_lock_path(&identity);
         let fallback = fallback_launch_lock_path(&identity).expect("fallback lock path");
         assert_ne!(primary, fallback);
+        assert_eq!(
+            fallback.parent(),
+            Some(Path::new("/tmp")),
+            "the fallback launch lock must be independent of TMPDIR"
+        );
 
         let guard = runtime()
             .block_on(acquire_launch_lock(&identity))

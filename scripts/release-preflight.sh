@@ -22,9 +22,24 @@ SKIP_GIT_CHECKS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --tag) TAG="${2:-}"; shift 2 ;;
-    --github-ref) GITHUB_REF="${2:-}"; shift 2 ;;
-    --input-tag) INPUT_TAG="${2:-}"; shift 2 ;;
+    --tag)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --tag requires a value" >&2
+        exit 1
+      fi
+      TAG="$2"; shift 2 ;;
+    --github-ref)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --github-ref requires a value" >&2
+        exit 1
+      fi
+      GITHUB_REF="$2"; shift 2 ;;
+    --input-tag)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "error: --input-tag requires a value" >&2
+        exit 1
+      fi
+      INPUT_TAG="$2"; shift 2 ;;
     --check-registry) CHECK_REGISTRY=1; shift ;;
     --skip-git-checks) SKIP_GIT_CHECKS=1; shift ;;
     -h|--help)
@@ -79,7 +94,7 @@ fi
 # Verify every member manifests inherit the workspace version.
 for crate in crates/gregg-protocol crates/gregg-update crates/gregg-host crates/greggd crates/gregg; do
   manifest="$crate/Cargo.toml"
-  if ! grep -Eq '^[[:space:]]*version\.workspace[[:space:]]*=[[:space:]]*true[[:space:]]*$' "$manifest"; then
+  if ! grep -Eq '^[[:space:]]*version\.workspace[[:space:]]*=[[:space:]]*true[[:space:]]*(#.*)?$' "$manifest"; then
     echo "error: $manifest missing version.workspace = true" >&2
     exit 1
   fi
@@ -88,30 +103,44 @@ done
 # Verify inter-crate dependency versions match workspace version.
 # Publication order is gregg-protocol -> gregg-update -> gregg-host -> greggd -> gregg,
 # so greggd/gregg must pin both internal dependencies exactly, plus greggd pins gregg-host.
-for dep in gregg-protocol gregg-update; do
-  for crate in crates/greggd crates/gregg; do
-    manifest="$crate/Cargo.toml"
-    dep_version="$(grep -E "^[[:space:]]*${dep}[[:space:]]*=" "$manifest" | head -1 | sed -E 's/.*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/' || true)"
-    if [[ -z "$dep_version" ]]; then
-      echo "error: $manifest has no $dep version" >&2
-      exit 1
+# Every declaration is checked, including dev-dependencies: the manifests repeat
+# gregg-protocol, and a stale version on the second line is still a broken release.
+check_internal_dependency() {
+  local manifest="$1"
+  local dep="$2"
+  local lines
+  local line
+  local dep_version
+  lines="$(grep -E "^[[:space:]]*${dep}[[:space:]]*=" "$manifest" || true)"
+  if [[ -z "$lines" ]]; then
+    echo "error: $manifest has no $dep dependency declaration" >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    if [[ "$line" =~ version[[:space:]]*=[[:space:]]*\"([^\"]+)\" ]]; then
+      dep_version="${BASH_REMATCH[1]}"
+    else
+      echo "error: $manifest $dep dependency has no registry version" >&2
+      return 1
     fi
-    dep_stripped="${dep_version#=}"
-    if [[ "$dep_stripped" != "$WORKSPACE_VERSION" ]]; then
-      echo "error: $manifest $dep dependency $dep_version != workspace $WORKSPACE_VERSION" >&2
+    dep_version="${dep_version#=}"
+    if [[ "$dep_version" != "$WORKSPACE_VERSION" ]]; then
+      echo "error: $manifest $dep dependency version ${dep_version} != workspace $WORKSPACE_VERSION" >&2
+      return 1
+    fi
+  done <<< "$lines"
+}
+
+for crate in crates/greggd crates/gregg; do
+  manifest="$crate/Cargo.toml"
+  for dep in gregg-protocol gregg-update; do
+    if ! check_internal_dependency "$manifest" "$dep"; then
       exit 1
     fi
   done
 done
-manifest="crates/greggd/Cargo.toml"
-dep_version="$(grep -E "^[[:space:]]*gregg-host[[:space:]]*=" "$manifest" | head -1 | sed -E 's/.*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/' || true)"
-if [[ -z "$dep_version" ]]; then
-  echo "error: $manifest has no gregg-host version" >&2
-  exit 1
-fi
-dep_stripped="${dep_version#=}"
-if [[ "$dep_stripped" != "$WORKSPACE_VERSION" ]]; then
-  echo "error: $manifest gregg-host dependency $dep_version != workspace $WORKSPACE_VERSION" >&2
+if ! check_internal_dependency "crates/greggd/Cargo.toml" "gregg-host"; then
   exit 1
 fi
 echo "Version consistency OK: $VERSION"

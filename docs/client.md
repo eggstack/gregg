@@ -78,7 +78,10 @@ different configuration paths have separate daemons. If a compatible daemon
 is not running, `gregg` starts one automatically when it can confirm the local
 endpoint is unused. If another or unrecognized process occupies that endpoint,
 `gregg` reports the problem instead of starting a second poller. The TUI does
-not poll remote hosts directly as a fallback.
+not poll remote hosts directly as a fallback. On Unix, when the config directory
+cannot hold the primary socket or the primary path is too long, the client
+daemon's endpoint and launch lock fall back to fixed `/tmp` rather than
+`TMPDIR`, so a service-managed daemon and an operator CLI agree.
 
 Manage the daemon directly when needed:
 
@@ -190,17 +193,18 @@ refreshes when the displayed age advances, even if no new result arrives.
 Press `c` to open scheduled-job details for the selected host. Use
 `Shift-J` and `Shift-K` to select a job. The summary updates every 30 seconds;
 run history is fetched when it changes. The client daemon keeps a bounded,
-memory-only history cache, which is lost when that daemon restarts. In the optional desktop
-GUI, clicking a scheduler job selects it by the exact remote job name while the
-row label may be truncated for display, so long same-prefix jobs keep distinct
-selection and records.
+memory-only history cache, which is lost when that daemon restarts. In both the TUI and the optional desktop
+GUI, scheduler jobs are selected by the exact remote job name while the
+displayed label may be truncated or escaped, so long, same-prefix, or
+control-bearing names keep distinct selection and records. Only the displayed
+text is sanitized, never the stored selection identity.
 
 A daemon that does not support the scheduler routes is shown as unsupported,
 not offline. Scheduler read failures keep the last data and mark it stale.
 Load-gate rows state the actual comparison (`>` or `<=`) between the observed
 load and the threshold, and a missing reading is shown as unavailable.
 Schedules use the remote host's local time. Run timestamps are UTC because the
-remote timezone is not reported. Remote command output is escaped before it is
+remote timezone is not reported. Remote command output and displayed job labels are escaped before they are
 displayed. Anyone who can reach a daemon listener can read its scheduler
 history, so keep the listener on a trusted network. See [Daemon](daemon.md#scheduled-maintenance)
 and [Display](display.md) for details.
