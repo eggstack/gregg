@@ -22,3 +22,14 @@ literal bytes; the existing native suite remains authoritative. Require
 the ordinary full native matrix, especially Windows workspace Clippy/tests,
 SCM smoke and GUI Windows source guard. Record actual CI before closure.
 No release or publication work.
+
+Follow-up: run 53109988599 confirmed the GUI Windows regression passes and
+Windows Clippy proceeds to tests. It exposed a stale restart-hint assertion:
+the shared PowerShell helper places the quoted global `--config` before
+`restart`, while the old assertion expected the equivalent opposite order.
+The actual CLI declares the option global and resolves it before dispatch.
+Preserve the helper and check both argument orders through the real Clap
+parser with the spaced path, without executing a restart. The Windows hint
+assertion now expects the canonical rendered form. The native Linux rustfmt
+hunk is applied and the exact corrected updater file passes stable rustfmt
+locally; fresh native full matrix remains required.
