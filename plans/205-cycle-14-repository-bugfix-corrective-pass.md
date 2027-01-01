@@ -1,6 +1,6 @@
 # Plan 205: cycle 14 repository bug audit corrective pass
 
-Status: in progress.
+Status: complete.
 
 Depends on: baseline `bd2dffd` (main, Plan 204 closure).
 This is the fourteenth cycle of the repeated "interrogate the repo for bugs, write
@@ -117,3 +117,104 @@ merge tests, and release-preflight sandbox cases. Perform reverse checks
 then confirm the fixed tree passes). `bugs.md` is deleted before commit. Commit
 and push after all gates pass; record native CI/Windows/macOS/FreeBSD limits
 truthfully in the closure and close this plan in the follow-up closure commit.
+
+## Closure record
+
+Implementation commit: `195edebbe78b70be99c68af231cfd02f8a915fda` (`195edeb`,
+`fix: close cycle-14 repository audit findings`).
+
+All 6 confirmed cycle-14 findings from the deleted `bugs.md` are fixed:
+
+- `crates/gregg/src/state.rs`, `crates/gregg/src/ui/cron.rs`,
+  `crates/gregg/src/main.rs`: `clean_cron` now keeps `summary.jobs[].name` and
+  `history[].job` exact as selection/intent/history identity while continuing
+  to sanitize display-only schedules and record output; `ui/cron.rs::inert`
+  uses `sanitize_single_line` so job rows, schedule, notice, and selected-job
+  header cannot split a row. New tests
+  `an_escaped_job_name_still_round_trips_as_the_history_identity`,
+  `an_escaped_cron_job_name_is_forwarded_verbatim`,
+  `escaped_job_names_keep_their_records_and_render_inert`, and
+  `one_row_cron_fields_escape_an_embedded_newline_instead_of_splitting` cover
+  the round-trip, intent, display, and newline escaping. Reverse check:
+  restoring adoption-time sanitization failed both the state and intent tests;
+  the fixed tree passes.
+- `crates/gregg/src/clientd/identity.rs`, `crates/gregg/src/clientd/launch.rs`:
+  the Unix client-daemon fallback endpoint and launch lock resolve under fixed
+  `/tmp` instead of `std::env::temp_dir()`; docs/comments state the Windows
+  named-pipe endpoint and per-user launch lock remain unchanged. Tests
+  `the_fallback_lives_under_fixed_tmp`,
+  `a_very_long_path_reports_no_unix_socket_location`,
+  `an_unwritable_config_directory_falls_back_to_the_fixed_tmp_launch_lock`, and
+  `a_config_inside_the_temp_directory_yields_one_location` assert the fixed
+  location. Reverse check under `TMPDIR=/var/tmp`: the old `temp_dir()`
+  derivation failed all four tests; the fixed tree passes. End-to-end smoke with
+  a 70-character directory under `/tmp` (primary socket > `UNIX_PATH_MAX`)
+  started `gregg daemon run` with `TMPDIR=/var/tmp`; `gregg daemon status`
+  and `daemon stop` under `TMPDIR=/tmp` succeeded, reporting
+  `/tmp/gregg-client-fc40a25ca7c129ec.sock`, and the daemon exited 0.
+- `crates/greggd/src/startup/cron.rs`: `merge_crontab` no longer trims all
+  trailing LF blank lines; it preserves the stripped prefix bytes and inserts a
+  boundary newline only when non-empty and not LF-terminated. New test
+  `trailing_lf_blank_lines_survive_merge_byte_for_byte` covers trailing blank
+  lines, blank-only content, idempotence, and exact removal; reverse check with
+  the old `trim_end_matches('\n')` failed it.
+- `scripts/release-preflight.sh`: dependency checking now iterates every
+  declaration line via `check_internal_dependency` with `BASH_REMATCH` and
+  distinguishes missing registry versions from mismatches for
+  `gregg-protocol`, `gregg-update`, and `gregg-host`; the
+  `version.workspace = true` check accepts a trailing comment; `--tag`,
+  `--github-ref`, and `--input-tag` validate a non-empty value and print
+  `error: <option> requires a value`. New sandbox cases in
+  `scripts/tests/test-install-rerun.sh` cover all three areas (suite grew from
+  134 to 141 checks). Reverse check with the pre-change script produced
+  `pass=135 fail=6`; the fixed tree produces `pass=141 fail=0`.
+
+Documentation and skills updated: `CHANGELOG.md`, `plans/README.md`,
+`AGENTS.md`, `architecture/gregg-client.md`, `architecture/greggd-daemon.md`,
+`docs/client.md`, `crates/gregg/README.md`, `crates/greggd/README.md`, and the
+`gregg-client` skill. `bugs.md` remains deleted.
+
+### Verification (closure tree)
+
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings` —
+  passed.
+- `cargo test --workspace --all-targets --all-features` — passed (2,052
+  passed, 0 failed, 2 ignored: gregg lib 1101, gregg main 12, lock_helper 0,
+  gregg-host 65, gregg-protocol 132 + 62 integration, gregg-update 60, greggd
+  lib 614, greggd main 3, installer_rerun / linux_collector /
+  schedule_validation 1 each, windows_smoke 0).
+- `cargo doc -p greggd --no-deps --all-features` — passed.
+- `./scripts/check-local.sh` — `=== all checks passed (mode: default) ===`.
+- `bash -n scripts/tests/test-install-rerun.sh packaging/install.sh
+  packaging/install-linux.sh packaging/install-macos.sh scripts/check-gui.sh
+  apps/gregg-gui/native/linux-tray.sh scripts/release-check-assets.sh
+  scripts/release-preflight.sh` — passed.
+- `bash scripts/tests/test-install-rerun.sh` — `pass=141 fail=0`.
+- `bash scripts/test-verify-installed-daemon.sh` — passed (fake-daemon path;
+  real-daemon path skipped without `GREGGD_BINARY`).
+- `python3 -m py_compile scripts/run-mixed-fleet-sustained.py
+  scripts/tests/test_sustained_runner.py` — passed.
+- `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` — 52 tests
+  passed.
+- `cargo fmt --manifest-path apps/gregg-gui/Cargo.toml -- --check` and
+  `cargo fmt --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml -- --check`
+  — passed.
+- `cargo clippy --manifest-path apps/gregg-gui/native/sni-host/Cargo.toml
+  --all-targets -- -D warnings` — passed; `cargo test --manifest-path
+  apps/gregg-gui/native/sni-host/Cargo.toml` — 1 test passed.
+- `PATH="/tmp/gregg-pkgshim/bin:$PATH" ./scripts/check-gui.sh` — passed
+  (sni-host checks with 1 test, release binary 17,309,840 bytes,
+  `=== gui checks passed ===`), using the recorded temporary local
+  `pkg-config` shim; CI installs `pkg-config` and `libfontconfig1-dev`.
+- Focused checks: `gregg` cron identity/renderer tests 7 passed plus binary
+  intent test 1 passed; `greggd` `startup::cron::tests` 32 passed; alternate
+  `TMPDIR=/var/tmp` client fallback tests 4 passed.
+
+Local verification limits, recorded truthfully: this host is Linux
+`aarch64-unknown-linux-gnu`; Windows, macOS, and FreeBSD cfg-gated paths were
+source-verified only — native CI remains authority. The host lacks
+`shellcheck`, `pytest`, `pwsh`, and a systemd bus, so shellcheck, pytest,
+PowerShell execution, live systemd checks, and Windows `smoke-windows.ps1`
+structural assertions were not run locally (the Python tests ran through
+`unittest`). `bugs.md` remains deleted.
